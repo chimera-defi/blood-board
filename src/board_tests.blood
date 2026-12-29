@@ -1,0 +1,253 @@
+namespace board;
+
+test "sequences are strictly increasing from 1" {
+    let b = Board.new()
+    assert post(mut b, mk("alice", "k1", "bob", "hi"), 10) == "1:false:10"
+    assert post(mut b, mk("alice", "k2", "bob", "again"), 11) == "2:false:11"
+    assert post(mut b, mk("bob", "k3", "alice", "yes"), 12) == "3:false:12"
+}
+
+test "blank or missing required fields are rejected" {
+    let b = Board.new()
+    assert post(mut b, mk("  ", "k", "bob", "x"), 1) == "INVALID sender: blank"
+    assert post(mut b, mk("alice", "", "bob", "x"), 1) == "INVALID key: blank"
+    assert post(mut b, mk("alice", "k", " ", "x"), 1) == "INVALID recipient: blank"
+    assert post(mut b, mk("alice", "k", "bob", "\t"), 1) == "INVALID body: blank"
+    let c = mk("alice", "k", "bob", "x")
+    c.kind = " "
+    assert post(mut b, c, 1) == "INVALID kind: blank"
+    assert events(b).len() == 0
+}
+
+test "field limits are in bytes, inclusive" {
+    let b = Board.new()
+    assert post(mut b, mk(filled(64)?, "k", "bob", "x"), 1) == "1:false:1"
+    assert post(mut b, mk(filled(65)?, "k", "bob", "x"), 1) == "INVALID sender: over limit"
+    assert post(mut b, mk("alice", filled(128)?, "bob", "x"), 1) == "2:false:1"
+    assert post(mut b, mk("alice", filled(129)?, "bob", "x"), 1) == "INVALID key: over limit"
+    assert post(mut b, mk("alice", "k3", filled(64)?, "x"), 1) == "3:false:1"
+    assert post(mut b, mk("alice", "k4", filled(65)?, "x"), 1) == "INVALID recipient: over limit"
+    assert post(mut b, mk("alice", "k5", "bob", filled(4000)?), 1) == "4:false:1"
+    assert post(mut b, mk("alice", "k6", "bob", filled(4001)?), 1) == "INVALID body: over limit"
+    let k = mk("alice", "k7", "bob", "x")
+    k.kind = filled(65)?
+    assert post(mut b, k, 1) == "INVALID kind: over limit"
+    let t = mk("alice", "k8", "bob", "x")
+    t.task_id = filled(129)?
+    assert post(mut b, t, 1) == "INVALID task_id: over limit"
+    let u = mk("alice", "k9", "bob", "x")
+    u.task_id = filled(128)?
+    assert post(mut b, u, 1) == "5:false:1"
+}
+
+test "a retry with the same content returns the original and writes nothing" {
+    let b = Board.new()
+    assert post(mut b, mk("alice", "k1", "bob", "hi"), 10) == "1:false:10"
+    assert post(mut b, mk("alice", "k1", "bob", "hi"), 99) == "1:true:10"
+    assert events(b).len() == 1
+}
+
+test "same key with any different content is a conflict and writes nothing" {
+    let b = Board.new()
+    assert post(mut b, mk("alice", "k1", "bob", "hi"), 10) == "1:false:10"
+    assert post(mut b, mk("alice", "k1", "carol", "hi"), 11) == "IDEMPOTENCY_CONFLICT"
+    assert post(mut b, mk("alice", "k1", "bob", "hey"), 11) == "IDEMPOTENCY_CONFLICT"
+    let c = mk("alice", "k1", "bob", "hi")
+    c.task_id = "t1"
+    assert post(mut b, c, 11) == "IDEMPOTENCY_CONFLICT"
+    assert events(b).len() == 1
+    assert page(b, "bob", 0, 10, true)? == "1 | next=1"
+}
+
+test "the same key from another sender is independent" {
+    let b = Board.new()
+    assert post(mut b, mk("alice", "k1", "bob", "hi"), 10) == "1:false:10"
+    assert post(mut b, mk("carol", "k1", "bob", "hi"), 11) == "2:false:11"
+}
+
+test "a retry after ack is still a duplicate with the original time" {
+    let b = Board.new()
+    assert post(mut b, mk("alice", "k1", "bob", "hi"), 10) == "1:false:10"
+    assert take(mut b, 1, "bob", "", 20) == "20:false"
+    assert post(mut b, mk("alice", "k1", "bob", "hi"), 99) == "1:true:10"
+    assert page(b, "bob", 0, 10, true)? == "1* | next=1"
+}
+
+test "read is ascending and strictly after the cursor" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    post(mut b, mk("alice", "b", "bob", "2"), 1)
+    post(mut b, mk("alice", "c", "bob", "3"), 1)
+    assert page(b, "bob", 0, 2, false)? == "1 2 | next=2"
+    assert page(b, "bob", 2, 2, false)? == "3 | next=3"
+    assert page(b, "bob", 1, 10, false)? == "2 3 | next=3"
+    assert page(b, "carol", 0, 10, false)? == " | next=0"
+}
+
+test "an empty page keeps the cursor" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    assert page(b, "bob", 1, 10, false)? == " | next=1"
+    assert page(b, "bob", 7, 10, false)? == " | next=7"
+}
+
+test "limit is clamped to 1 through 100" {
+    let b = Board.new()
+    let i: u64 = 0
+    while i < 101 {
+        post(mut b, mk("alice", "k${i}", "bob", "m"), 1)
+        i = i + 1
+    }
+    assert page(b, "bob", 0, 0, false)? == "1 | next=1"
+    assert read(b, "bob", 0, 500, false, Direction.Asc).items.len() == 100
+    assert read(b, "bob", 0, 500, false, Direction.Asc).next_cursor == 100
+}
+
+test "reads hide acked messages unless include_acked" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    post(mut b, mk("alice", "b", "bob", "2"), 1)
+    assert take(mut b, 1, "bob", "", 5) == "5:false"
+    assert page(b, "bob", 0, 10, false)? == "2 | next=2"
+    assert page(b, "bob", 0, 10, true)? == "1* 2 | next=2"
+}
+
+test "reading never acks" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    page(b, "bob", 0, 10, true)?
+    assert take(mut b, 1, "bob", "", 5) == "5:false"
+}
+
+test "ack by a non-recipient or unknown id is NOT_FOUND" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    assert take(mut b, 1, "carol", "", 5) == "NOT_FOUND"
+    assert take(mut b, 1, "alice", "", 5) == "NOT_FOUND"
+    assert take(mut b, 99, "bob", "", 5) == "NOT_FOUND"
+    assert take(mut b, 0, "bob", "", 5) == "NOT_FOUND"
+    assert page(b, "bob", 0, 10, true)? == "1 | next=1"
+}
+
+test "ack is first-wins: a repeat is a duplicate, a different note is ignored and flagged" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    assert take(mut b, 1, "bob", "seen", 20) == "20:false"
+    assert take(mut b, 1, "bob", "seen", 30) == "20:true"
+    assert take(mut b, 1, "bob", "other", 40) == "20:true:ignored"
+    assert take(mut b, 1, "bob", "", 50) == "20:true:ignored"
+    assert take(mut b, 1, "bob", filled(1001)?, 50) == "INVALID note: over limit"
+    assert events(b).len() == 2
+}
+
+test "read desc starts newest first and pages back with has_more" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    post(mut b, mk("alice", "b", "bob", "2"), 1)
+    post(mut b, mk("alice", "c", "bob", "3"), 1)
+    let p = read(b, "bob", 0, 2, false, Direction.Desc)
+    assert p.has_more
+    assert show(p)? == "3 2 | next=2"
+    let q = read(b, "bob", 2, 2, false, Direction.Desc)
+    assert !q.has_more
+    assert show(q)? == "1 | next=1"
+    assert show(read(b, "bob", 1, 10, false, Direction.Desc))? == " | next=1"
+}
+
+test "read asc sets has_more until the last visible message" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    post(mut b, mk("alice", "b", "bob", "2"), 1)
+    let p = read(b, "bob", 0, 1, false, Direction.Asc)
+    assert p.has_more
+    assert show(p)? == "1 | next=1"
+    let q = read(b, "bob", 1, 1, false, Direction.Asc)
+    assert !q.has_more
+    assert show(q)? == "2 | next=2"
+}
+
+test "has_more ignores acked messages unless include_acked" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    post(mut b, mk("alice", "b", "bob", "2"), 1)
+    take(mut b, 2, "bob", "", 5)
+    assert !read(b, "bob", 0, 1, false, Direction.Asc).has_more
+    assert read(b, "bob", 0, 1, true, Direction.Asc).has_more
+}
+
+test "store ack persists, reopen keeps the first note, and a repeat is flagged" {
+    provide { std.sys.MemFs } {
+        assert store_append("log.jsonl", mk("alice", "a", "bob", "1"), 1)?.sequence == 1
+        assert store_ack("log.jsonl", 1, "bob", "seen", 5)?.duplicate == false
+        let again = store_ack("log.jsonl", 1, "bob", "other", 6)?
+        assert again.duplicate
+        assert again.requested_note_ignored
+        assert again.at == 5
+        assert page(store_load("log.jsonl")?, "bob", 0, 10, true)? == "1* | next=1"
+    }
+}
+
+test "a torn tail is dropped by the next store write, which repairs the file" {
+    provide { std.sys.MemFs } {
+        assert store_append("log.jsonl", mk("alice", "a", "bob", "1"), 1)?.sequence == 1
+        let text = std.sys.Fs.read_text("log.jsonl")?
+        std.sys.Fs.write("log.jsonl", std.bytes.of_str("${text}{\"op\":\"append\",\"seq"))?
+        assert load_log(std.sys.Fs.read_text("log.jsonl")?)?.torn_tail
+        assert store_append("log.jsonl", mk("alice", "b", "bob", "2"), 2)?.sequence == 2
+        let fixed = load_log(std.sys.Fs.read_text("log.jsonl")?)?
+        assert !fixed.torn_tail
+        assert fixed.events.len() == 2
+    }
+}
+
+test "reply_to must name a message the replier sent or received" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "hi"), 1)
+    assert post(mut b, mkr("bob", "r1", "alice", "hey", 1), 2) == "2:false:2"
+    assert post(mut b, mkr("carol", "r2", "alice", "hey", 1), 2) == "BAD_REPLY_TO"
+    assert post(mut b, mkr("bob", "r3", "alice", "hey", 99), 2) == "BAD_REPLY_TO"
+    assert events(b).len() == 2
+}
+
+test "replay rebuilds identical reads, sequences, acks and idempotency decisions" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    post(mut b, mk("bob", "b", "alice", "2"), 2)
+    post(mut b, mkr("alice", "c", "bob", "3", 2), 3)
+    post(mut b, mk("alice", "a", "bob", "1"), 4)
+    post(mut b, mk("alice", "a", "carol", "1"), 4)
+    take(mut b, 1, "bob", "ok", 5)
+    take(mut b, 1, "bob", "ok", 6)
+    let r = replay(events(b))
+    assert page(b, "bob", 0, 10, true)? == page(r, "bob", 0, 10, true)?
+    assert page(b, "alice", 0, 10, true)? == page(r, "alice", 0, 10, true)?
+    assert page(r, "bob", 0, 10, true)? == "1* 3 | next=3"
+    assert events(r).len() == events(b).len()
+    assert post(mut r, mk("alice", "a", "bob", "1"), 9) == "1:true:1"
+    assert post(mut r, mk("alice", "a", "carol", "1"), 9) == "IDEMPOTENCY_CONFLICT"
+    assert post(mut r, mk("alice", "z", "bob", "new"), 9) == "4:false:9"
+    assert take(mut r, 1, "bob", "ok", 9) == "5:true"
+}
+
+test "a torn last record is dropped and reported; a corrupt complete line fails" {
+    let b = Board.new()
+    post(mut b, mk("alice", "a", "bob", "1"), 1)
+    post(mut b, mk("alice", "b", "bob", "2"), 2)
+    let text = encode_log(events(b))?
+    let torn = load_log("${text}{\"op\":\"append\",\"seq")?
+    assert torn.torn_tail
+    assert torn.events.len() == 2
+    assert !load_log(text)?.torn_tail
+    assert load_log(text)?.events.len() == 2
+    let got = try { load_log("garbage\n")?; "loaded" } catch { e => "rejected" }
+    assert got == "rejected"
+}
+
+test "file store round trip, duplicate and conflict, in memory fs" {
+    provide { std.sys.MemFs } {
+        assert store_append("log.jsonl", mk("alice", "a", "bob", "1"), 1)?.sequence == 1
+        assert store_append("log.jsonl", mk("alice", "a", "bob", "1"), 2)?.duplicate
+        let got = try { store_append("log.jsonl", mk("alice", "a", "carol", "1"), 2)?; "ok" } catch { BoardError.IdempotencyConflict => "conflict", e => "other" }
+        assert got == "conflict"
+    }
+}

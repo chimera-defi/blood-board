@@ -1,0 +1,216 @@
+namespace board;
+
+// Pure core. No clock, storage or I/O here: the caller passes `at` and keeps the log.
+// Every accepted write is one Event. Replaying the events rebuilds the same Board.
+// Limits are in bytes (str.len()). Absent task_id is "", absent reply_to is 0.
+
+pub enum BoardError {
+    Invalid { field: str, reason: str },
+    IdempotencyConflict,
+    NotFound,
+    BadReplyTo,
+}
+
+// Stable wire codes for callers and the demo.
+pub fn code(e: BoardError) -> str {
+    match e {
+        BoardError.Invalid { field, reason } => "INVALID $field: $reason",
+        BoardError.IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
+        BoardError.NotFound => "NOT_FOUND",
+        BoardError.BadReplyTo => "BAD_REPLY_TO",
+    }
+}
+
+@derive(std.Json)
+pub struct Event {
+    op: str,
+    sequence: u64,
+    sender: str,
+    key: str,
+    recipient: str,
+    kind: str,
+    body: str,
+    task_id: str,
+    reply_to: u64,
+    at: u64,
+    note: str,
+}
+
+pub struct Message {
+    sequence: u64,
+    sender: str,
+    key: str,
+    recipient: str,
+    kind: str,
+    body: str,
+    task_id: str,
+    reply_to: u64,
+    created_at: u64,
+}
+
+pub struct Ack { note: str, at: u64 }
+
+pub struct Board {
+    log: Vec<Event>,
+    messages: Vec<Message>,
+    scopes: Map<str, u64>,
+    acks: Map<u64, Ack>,
+}
+
+pub struct Append {
+    sender: str,
+    key: str,
+    recipient: str,
+    kind: str,
+    body: str,
+    task_id: str,
+    reply_to: u64,
+}
+
+pub struct Outcome { id: u64, sequence: u64, at: u64, duplicate: bool, requested_note_ignored: bool }
+
+// What a command would do. `write` false means nothing to persist: the outcome is an earlier fact.
+pub struct Plan { write: bool, outcome: Outcome, event: Event }
+
+pub struct Item { message: Message, acked: bool, acked_at: u64 }
+
+pub struct Page { items: Vec<Item>, next_cursor: u64, has_more: bool }
+
+pub enum Direction { Asc, Desc }
+
+pub fn Board.new() -> Board {
+    Board { log: Vec.new(), messages: Vec.new(), scopes: Map.new(), acks: Map.new() }
+}
+
+
+fn check_text(field: str, value: str, max: u64) fails { BoardError } {
+    if value.trim().len() == 0 { fail BoardError.Invalid { field: field.clone(), reason: "blank" } }
+    if value.len() > max { fail BoardError.Invalid { field: field.clone(), reason: "over limit" } }
+}
+
+fn scope_key(sender: str, key: str) -> str { "${sender.len()}:$sender:$key" }
+
+fn empty_event(move op: str) -> Event {
+    Event { op, sequence: 0, sender: "", key: "", recipient: "", kind: "", body: "", task_id: "", reply_to: 0, at: 0, note: "" }
+}
+
+// Validates, then decides. Reads only: nothing in `b` changes.
+pub fn decide_append(b: Board, move c: Append, at: u64) -> Plan fails { BoardError } {
+    check_text("sender", c.sender, 64)?
+    check_text("key", c.key, 128)?
+    check_text("recipient", c.recipient, 64)?
+    check_text("kind", c.kind, 64)?
+    check_text("body", c.body, 4000)?
+    if c.task_id.len() > 0 { check_text("task_id", c.task_id, 128)? }
+    let scope = scope_key(c.sender, c.key)
+    if c.reply_to > 0 {
+        let parent = b.messages.get_cloned(c.reply_to - 1) ?? { fail BoardError.BadReplyTo }
+        if parent.sender != c.sender && parent.recipient != c.sender { fail BoardError.BadReplyTo }
+    }
+    match b.scopes.lookup(scope) {
+        .Some(seq) => {
+            let old = b.messages.get_cloned(seq - 1) ?? { fail BoardError.NotFound }
+            if old.recipient != c.recipient || old.kind != c.kind || old.body != c.body
+                || old.task_id != c.task_id || old.reply_to != c.reply_to {
+                fail BoardError.IdempotencyConflict
+            }
+            Plan { write: false, outcome: Outcome { id: seq, sequence: seq, at: old.created_at, duplicate: true, requested_note_ignored: false }, event: empty_event("append") }
+        },
+        .None => {
+            let seq = b.messages.len() + 1
+            let e = Event { op: "append", sequence: seq, sender: c.sender, key: c.key, recipient: c.recipient, kind: c.kind, body: c.body, task_id: c.task_id, reply_to: c.reply_to, at, note: "" }
+            Plan { write: true, outcome: Outcome { id: seq, sequence: seq, at, duplicate: false, requested_note_ignored: false }, event: e }
+        },
+    }
+}
+
+// Only the recipient may ack. The first ack wins: a repeat is a duplicate with the original time and stored note,
+// and flags requested_note_ignored when its note differs. Nothing is written on a repeat.
+pub fn decide_ack(b: Board, message_id: u64, move recipient: str, move note: str, at: u64) -> Plan fails { BoardError } {
+    check_text("recipient", recipient, 64)?
+    if note.len() > 1000 { fail BoardError.Invalid { field: "note", reason: "over limit" } }
+    if message_id == 0 { fail BoardError.NotFound }
+    let m = b.messages.get_cloned(message_id - 1) ?? { fail BoardError.NotFound }
+    if m.recipient != recipient { fail BoardError.NotFound }
+    match b.acks.lookup(message_id) {
+        .Some(prev) => {
+            Plan { write: false, outcome: Outcome { id: message_id, sequence: message_id, at: prev.at, duplicate: true, requested_note_ignored: prev.note != note }, event: empty_event("ack") }
+        },
+        .None => {
+            let e = Event { op: "ack", sequence: message_id, sender: "", key: "", recipient, kind: "", body: "", task_id: "", reply_to: 0, at, note }
+            Plan { write: true, outcome: Outcome { id: message_id, sequence: message_id, at, duplicate: false, requested_note_ignored: false }, event: e }
+        },
+    }
+}
+
+// The only place state changes. Replay calls this for every logged event.
+pub fn apply(mut b: Board, move e: Event) {
+    if e.op == "append" {
+        b.scopes.insert(scope_key(e.sender, e.key), e.sequence)
+        b.messages.push(Message { sequence: e.sequence, sender: e.sender.clone(), key: e.key.clone(), recipient: e.recipient.clone(), kind: e.kind.clone(), body: e.body.clone(), task_id: e.task_id.clone(), reply_to: e.reply_to, created_at: e.at })
+    } else {
+        b.acks.insert(e.sequence, Ack { note: e.note.clone(), at: e.at })
+    }
+    b.log.push(move e)
+}
+
+// In-memory adapter: decide then apply. A caller that persists first uses decide_*, writes plan.event, then apply.
+pub fn append(mut b: Board, move c: Append, at: u64) -> Outcome fails { BoardError } {
+    let plan = decide_append(b, move c, at)?
+    let out = plan.outcome
+    if plan.write { apply(mut b, plan.event) }
+    out
+}
+
+pub fn ack(mut b: Board, message_id: u64, move recipient: str, move note: str, at: u64) -> Outcome fails { BoardError } {
+    let plan = decide_ack(b, message_id, move recipient, move note, at)?
+    let out = plan.outcome
+    if plan.write { apply(mut b, plan.event) }
+    out
+}
+
+pub fn replay(move events: Vec<Event>) -> Board {
+    let b = Board.new()
+    for e in events { apply(mut b, e.clone()) }
+    b
+}
+
+// Messages for `recipient` on the cursor side given by dir: Asc takes sequence > cursor, Desc takes sequence < cursor
+// (cursor 0 means newest first). Acked messages are hidden unless include_acked. limit is clamped to 1..100.
+// next_cursor is the last returned sequence, or `cursor` when the page is empty. has_more is set when a further
+// visible message exists beyond the page.
+pub fn read(b: Board, recipient: str, cursor: u64, limit: u64, include_acked: bool, dir: Direction) -> Page {
+    let n = std.num.clamp(limit, 1, 100)
+    let len = b.messages.len()
+    let hi = if cursor == 0 || cursor > len { len } else { cursor - 1 }
+    let count = match dir {
+        .Asc => if cursor >= len { 0 } else { len - cursor },
+        .Desc => hi,
+    }
+    let items: Vec<Item> = Vec.new()
+    let more = false
+    let k: u64 = 0
+    while k < count {
+        let s = match dir { .Asc => cursor + 1 + k, .Desc => hi - k }
+        k = k + 1
+        let m = b.messages.get_cloned(s - 1) ?? { break }
+        if m.recipient != recipient { continue }
+        let ack = b.acks.lookup(m.sequence)
+        let acked = ack.is_some()
+        if acked && !include_acked { continue }
+        if items.len() == n {
+            more = true
+            break
+        }
+        let acked_at = match ack { .Some(a) => a.at, .None => 0 }
+        items.push(Item { message: m, acked, acked_at })
+    }
+    let next = if items.len() > 0 { items[items.len() - 1].message.sequence } else { cursor }
+    Page { items, next_cursor: next, has_more: more }
+}
+
+pub fn events(b: Board) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new()
+    for e in b.log.view_of() { out.push(e.clone()) }
+    out
+}

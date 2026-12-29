@@ -1,0 +1,59 @@
+namespace conformance;
+
+// Conformance adapter for conformance/mailbox.jsonl. Usage: adapter LOG_PATH < ops.jsonl
+// One operation array per line in (bare or {"op": [...]}), one JSON value out. Strings must not contain , or ]. Every op goes through the file store, so the log file is the only
+// state: "reopen" reloads the board from it. Errors print as JSON strings; NOT_FOUND maps to COORDINATION_MESSAGE_NOT_FOUND.
+
+// Tokens of the op array on one line. Strings lose their quotes; numbers and bools stay as text.
+fn tokens(line: str) -> Vec<str> fails { std.Malformed, std.NotFound } {
+    let open = line.find("[")?
+    let close = line.find_from("]", open)?
+    let out: Vec<str> = Vec.new()
+    let body = line[open + 1..close].clone()
+    for raw in body.split(",") {
+        let t = raw.trim()
+        if t.starts_with("\"") { out.push(t[1..t.len() - 1].clone()) } else { out.push(t) }
+    }
+    out
+}
+
+fn op(path: str, t: Vec<str>, at: u64) -> str needs { std.sys.Fs } fails { board.BoardError, std.json.Bad, std.sys.IoError, std.Malformed, std.Overflow } {
+    if t[0] == "post" {
+        let o = board.store_append(path, board.Append { sender: t[1].clone(), key: t[2].clone(), recipient: t[3].clone(), kind: "note", body: t[4].clone(), task_id: "", reply_to: 0 }, at)?
+        "[${o.sequence}, ${o.duplicate}]"
+    } else if t[0] == "read" {
+        let p = board.read(board.store_load(path)?, t[1].clone(), std.num.parse_u64(t[2])?, std.num.parse_u64(t[3])?, t[4] == "true", if t[5] == "desc" { board.Direction.Desc } else { board.Direction.Asc })
+        let seqs: Vec<str> = Vec.new()
+        for it in p.items { seqs.push("${it.message.sequence}") }
+        "[[${std.text.join(seqs, ", ")}], ${p.next_cursor}, ${p.has_more}]"
+    } else if t[0] == "ack" {
+        let o = board.store_ack(path, std.num.parse_u64(t[1])?, t[2].clone(), "", at)?
+        "${o.duplicate}"
+    } else if t[0] == "reopen" {
+        board.store_load(path)?
+        "true"
+    } else {
+        "\"UNKNOWN_OP\""
+    }
+}
+
+fn run(path: str, t: Vec<str>, at: u64) -> str needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, std.Overflow } {
+    try { op(path, t, at)? } catch {
+        board.BoardError.NotFound => "\"COORDINATION_MESSAGE_NOT_FOUND\"",
+        board.BoardError.Invalid { field, reason } => "\"INVALID $field: $reason\"",
+        board.BoardError.IdempotencyConflict => "\"IDEMPOTENCY_CONFLICT\"",
+        board.BoardError.BadReplyTo => "\"BAD_REPLY_TO\"",
+        _ => ?,
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.NotFound, std.json.Bad, std.Overflow } {
+    let path = std.sys.Env.arg(0).unwrap_or("")
+    let text = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    let at: u64 = 0
+    for line in text.lines() {
+        at = at + 1
+        if line.trim().len() == 0 { continue }
+        std.sys.Stdio.write_out("${run(path, tokens(line)?, at)?}\n")?
+    }
+}

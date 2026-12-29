@@ -1,0 +1,54 @@
+namespace board;
+
+// Text helpers shared by the demo and the tests. Not part of the core.
+
+fn mk(move sender: str, move key: str, move recipient: str, move body: str) -> Append {
+    Append { sender, key, recipient, kind: "note", body, task_id: "", reply_to: 0 }
+}
+
+fn mkr(move sender: str, move key: str, move recipient: str, move body: str, reply_to: u64) -> Append {
+    Append { sender, key, recipient, kind: "note", body, task_id: "", reply_to }
+}
+
+// "seq:duplicate:at", or the error code. Failed writes leave `b` as it was.
+fn post(mut b: Board, move c: Append, at: u64) -> str {
+    try {
+        let o = append(mut b, move c, at)?
+        "${o.sequence}:${o.duplicate}:${o.at}"
+    } catch { e => code(e) }
+}
+
+// "at:duplicate", with ":ignored" when a repeat's note was not stored, or the error code.
+fn take(mut b: Board, id: u64, move who: str, move note: str, at: u64) -> str {
+    try {
+        let o = ack(mut b, id, move who, move note, at)?
+        if o.requested_note_ignored { "${o.at}:${o.duplicate}:ignored" } else { "${o.at}:${o.duplicate}" }
+    } catch { e => code(e) }
+}
+
+// "1 2* 3 | next=3": '*' marks an acked message.
+fn show(move p: Page) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for it in p.items {
+        if out.len() > 0 { out.push_str(" ") }
+        out.push_u64(it.message.sequence)
+        if it.acked { out.push_str("*") }
+    }
+    out.push_str(" | next=")
+    out.push_u64(p.next_cursor)
+    out.to_str()?
+}
+
+fn page(b: Board, who: str, after: u64, limit: u64, include: bool) -> str fails { std.Malformed } {
+    show(read(b, who, after, limit, include, Direction.Asc))?
+}
+
+fn filled(n: u64) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < n {
+        out.push_byte(120)
+        i = i + 1
+    }
+    out.to_str()?
+}

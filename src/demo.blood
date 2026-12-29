@@ -1,0 +1,42 @@
+namespace board;
+
+// Two synthetic agents, alice and bob, on one file-backed board. Usage: board-demo [LOG_PATH]
+// The log file is the only state: every operation goes through the file store and the final
+// view is rebuilt by reloading and replaying the log.
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad, BoardError } {
+    let path = std.sys.Env.arg(0) ?? "board-demo.jsonl"
+    std.sys.Fs.write(path, std.bytes.of_str(""))?
+    let r = store_append(path, mk("alice", "a1", "bob", "hello"), 100)?
+    std.sys.Stdio.write_out("send a1 alice->bob        ${r.sequence}:${r.duplicate}:${r.at}\n")?
+    std.sys.Stdio.write_out("log events after send     ${load_log(std.sys.Fs.read_text(path)?)?.events.len()}\n")?
+
+    let r = store_append(path, mk("alice", "a1", "bob", "hello"), 101)?
+    std.sys.Stdio.write_out("retry a1 (lost response)  ${r.sequence}:${r.duplicate}:${r.at}\n")?
+    std.sys.Stdio.write_out("log events after retry    ${load_log(std.sys.Fs.read_text(path)?)?.events.len()}\n")?
+
+    let conflict = try {
+        let _ = store_append(path, mk("alice", "a1", "bob", "bye"), 102)?
+        "ok"
+    } catch {
+        BoardError.IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
+        _ => ?,
+    }
+    std.sys.Stdio.write_out("conflict a1 (new body)    $conflict\n")?
+    std.sys.Stdio.write_out("log events after conflict ${load_log(std.sys.Fs.read_text(path)?)?.events.len()}\n")?
+
+    std.sys.Stdio.write_out("bob reads from cursor 0   ${page(store_load(path)?, "bob", 0, 10, false)?}\n")?
+    std.sys.Stdio.write_out("bob reads from cursor 1   ${page(store_load(path)?, "bob", 1, 10, false)?}\n")?
+
+    let a = store_ack(path, 1, "bob", "seen", 103)?
+    std.sys.Stdio.write_out("recipient bob acks 1      ${a.at}:${a.duplicate}\n")?
+    std.sys.Stdio.write_out("log events after ack      ${load_log(std.sys.Fs.read_text(path)?)?.events.len()}\n")?
+
+    std.sys.Stdio.write_out("restart: reload log file\n")?
+    let loaded = load_log(std.sys.Fs.read_text(path)?)?
+    let restarted = store_load(path)?
+    let replayed = replay(loaded.events)
+    std.sys.Stdio.write_out("bob pending view          ${page(restarted, "bob", 0, 10, false)?}\n")?
+    std.sys.Stdio.write_out("bob history (include)     ${page(restarted, "bob", 0, 10, true)?}\n")?
+    let same = page(restarted, "bob", 0, 10, true)? == page(replayed, "bob", 0, 10, true)?
+    std.sys.Stdio.write_out("restart equals replay     $same\n")?
+}

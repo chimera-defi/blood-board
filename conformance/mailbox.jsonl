@@ -1,0 +1,20 @@
+{"op": ["post", "alice", "a", "bob", "first"], "expect": [1, false]}
+{"op": ["post", "alice", "a", "bob", "first"], "expect": [1, true]}
+{"op": ["post", "alice", "a", "carol", "first"], "expect": "IDEMPOTENCY_CONFLICT"}
+{"op": ["post", "alice", "a", "bob", "changed"], "expect": "IDEMPOTENCY_CONFLICT"}
+{"op": ["post", "alice", "b", "carol", "second"], "expect": [2, false]}
+{"op": ["post", "carol", "a", "bob", "third"], "expect": [3, false]}
+{"op": ["read", "bob", 0, 1, false, "asc"], "expect": [[1], 1, true]}
+{"op": ["read", "bob", 1, 1, false, "asc"], "expect": [[3], 3, false]}
+{"op": ["read", "bob", 0, 1, true, "desc"], "expect": [[3], 3, true]}
+{"op": ["read", "bob", 3, 1, true, "desc"], "expect": [[1], 1, false]}
+{"op": ["read", "bob", 3, 2, false, "asc"], "expect": [[], 3, false]}
+{"op": ["ack", 1, "carol"], "expect": "COORDINATION_MESSAGE_NOT_FOUND"}
+{"op": ["ack", 1, "bob"], "expect": false}
+{"op": ["ack", 1, "bob"], "expect": true}
+{"op": ["read", "bob", 0, 10, false, "asc"], "expect": [[3], 3, false]}
+{"op": ["read", "bob", 0, 10, true, "asc"], "expect": [[1, 3], 3, false]}
+{"op": ["reopen"], "expect": true}
+{"op": ["post", "alice", "a", "bob", "first"], "expect": [1, true]}
+{"op": ["read", "bob", 0, 10, false, "asc"], "expect": [[3], 3, false]}
+{"op": ["read", "carol", 0, 10, false, "asc"], "expect": [[2], 2, false]}

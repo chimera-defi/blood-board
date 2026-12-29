@@ -1,0 +1,5 @@
+Package {
+    name: "board_core"
+    version: "0.1.0"
+    entry: "board.main"
+}

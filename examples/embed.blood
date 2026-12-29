@@ -1,0 +1,11 @@
+namespace embed;
+
+// Compile with the core: copy src/core.blood next to this file, set entry "embed.main".
+pub fn main() needs { std.sys.Stdio } fails { board.BoardError, std.sys.IoError } {
+    let b = board.Board.new()
+    let o = board.append(mut b, board.Append { sender: "alice", key: "a1", recipient: "bob", kind: "note", body: "hello", task_id: "", reply_to: 0 }, 100)?
+    let a = board.ack(mut b, o.sequence, "bob", "seen", 101)?
+    let rebuilt = board.replay(board.events(b))
+    let history = board.read(rebuilt, "bob", 0, 10, true, board.Direction.Asc)
+    std.sys.Stdio.write_out("acked at ${a.at}; history ${history.items.len()}\n")?
+}

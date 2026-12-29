@@ -1,0 +1,72 @@
+namespace board;
+
+// Outside the core: a JSON-lines log. One Event per line. A record counts only once its
+// newline is written, so a torn last line (no newline) is dropped on load and reported.
+// A complete line that does not decode is corruption, not a torn tail: load fails.
+
+pub struct Loaded { events: Vec<Event>, torn_tail: bool }
+
+pub fn encode_log(events: [Event]) -> str fails { std.json.Bad, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for e in events {
+        out.push_str(std.json.encode(e))
+        out.push_str("\n")
+    }
+    out.to_str()?
+}
+
+pub fn load_log(text: str) -> Loaded fails { std.json.Bad } {
+    let complete = text.is_empty() || text.ends_with("\n")
+    let lines = text.lines()
+    let n = lines.len()
+    let events: Vec<Event> = Vec.new()
+    let torn = false
+    let i = 0
+    while i < n {
+        if i == n - 1 && !complete {
+            torn = true
+        } else {
+            events.push(std.json.decode<Event>(lines[i])?)
+        }
+        i = i + 1
+    }
+    Loaded { events, torn_tail: torn }
+}
+
+// File store: the file is the source of truth. Each call replays it into a fresh Board, decides, and when a record
+// is written, rewrites the whole log with it. Nothing is kept in memory between calls. The rewrite goes through
+// std.sys.Fs.write_durable (see std.sig; body not read, no crash injected), so the old log is replaced whole, not appended.
+// A torn tail is not copied into the rewrite, so the first write after a torn load repairs the file.
+fn load_file(path: str) -> Loaded needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    load_log(text)?
+}
+
+pub fn store_load(path: str) -> Board needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    let loaded = load_file(path)?
+    replay(loaded.events)
+}
+
+fn store_commit(path: str, prefix: str, e: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = std.bytes.Bytes.new()
+    next.push_str(prefix)
+    next.push_str(std.json.encode(e))
+    next.push_str("\n")
+    std.sys.Fs.write_durable(path, next.view_of(), std.os.SyncMode.Stable)?
+}
+
+pub fn store_append(path: str, move c: Append, at: u64) -> Outcome needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, BoardError } {
+    let loaded = load_file(path)?
+    let prefix = encode_log(loaded.events.view_of())?
+    let plan = decide_append(replay(loaded.events), move c, at)?
+    if plan.write { store_commit(path, prefix, plan.event)? }
+    plan.outcome
+}
+
+pub fn store_ack(path: str, message_id: u64, move recipient: str, move note: str, at: u64) -> Outcome needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed, BoardError } {
+    let loaded = load_file(path)?
+    let prefix = encode_log(loaded.events.view_of())?
+    let plan = decide_ack(replay(loaded.events), message_id, move recipient, move note, at)?
+    if plan.write { store_commit(path, prefix, plan.event)? }
+    plan.outcome
+}
