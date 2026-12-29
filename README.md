@@ -6,7 +6,7 @@ pure. It takes the time as an argument and does no I/O. Adapters sit outside it.
 
 The repository is a set of files, not a service: there is no network API, database server or
 background process. Persistence is chosen by the caller. This folder ships a JSON-lines file store
-in Blood and a SQLite comparator in Python.
+in Blood.
 
 Everything here uses synthetic names (alice, bob, carol). The folder has no dependencies, no network
 calls and no paths outside itself. Copying this folder alone into an empty directory checks and
@@ -58,13 +58,6 @@ What the lines show:
 - Only the recipient may ACK. The ACK records event 2. Reads never acknowledge.
 - After restart the log file is loaded and replayed. Bob's pending view hides acknowledged messages;
   his history (`include_acked=true`) shows `1*`. The replayed board equals the reloaded board.
-
-A Python demo with the same scenario on the SQLite comparator prints the same lines:
-
-```sh
-cd compare/python
-uv run --frozen python demo.py
-```
 
 ## Clean setup of Blood 0.0.26 from the public release
 
@@ -121,7 +114,7 @@ From the repository root:
 blood check
 blood test
 blood build board.main -o board-demo && ./board-demo
-python3 conformance/run.py
+sh conformance/run.sh   # needs jq
 ```
 
 Expected output (the timing/cache fields can differ; the counts and lines are the check):
@@ -131,23 +124,10 @@ ok: check
 ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0
 ok: built conformance.main -> <temp>/blood-adapter
 blood: 20/20 lines match
-python: 20/20 lines match
 ```
 
-`blood test` has 23 tests in `src/board_tests.blood`. The conformance command builds
-`src/conformance.blood` and runs both adapters against `conformance/mailbox.jsonl`, comparing every
-line.
-
-The Python comparator has its own tests and demo (stdlib only, uv manages the project):
-
-```sh
-cd compare/python
-uv run --frozen python -m unittest test_board
-uv run --frozen python demo.py
-```
-
-Expected: `Ran 43 tests ... OK`, and the same demo lines shown above. `uv.lock` is committed; use
-`uv sync --frozen` if you need the environment created first.
+`blood test` has 23 tests in `src/board_tests.blood`. `conformance/run.sh` builds `src/conformance.blood`, runs
+it against `conformance/mailbox.jsonl` and compares every line.
 
 The embedding example under `examples/` is checked separately by copying `src/core.blood` next to it
 as `src/embed.blood` and building `embed.main`; it prints `acked at 101; history 1`.
@@ -162,9 +142,7 @@ src/demo.blood        two-agent file-store demo
 src/board_tests.blood 23 tests
 src/conformance.blood Blood adapter for conformance/mailbox.jsonl (entry conformance.main)
 examples/embed.blood  short embedding example (compiles with src/core.blood)
-conformance/          mailbox.jsonl and run.py: builds and compares both adapters
-compare/python/       this project's own comparator, not msgboard: same core in Python,
-                      in-memory and sqlite3 adapters, tests and conformance adapter
+conformance/          mailbox.jsonl and run.sh: builds the adapter and compares every line
 ```
 
 The core is split so the caller controls persistence:
@@ -177,8 +155,6 @@ The core is split so the caller controls persistence:
 - The file adapter loads the whole log, replays, decides, and when needed rewrites the whole log
   with the new event appended (durable write). A torn last line without a newline is dropped on
   load; the next write rewrites the log without it.
-- `conformance` runs the same operations through both stores and compares exact JSON lines.
-
 ### Embedding example that compiles
 
 `examples/embed.blood` (shown in full):
@@ -243,8 +219,6 @@ State these plainly when evaluating this project:
 - **Crash safety is untested.** The Blood file path calls `std.sys.Fs.write_durable(path, bytes,
   SyncMode.Stable)`. Its signature says durable; its body was not read and no crash or power loss
   was injected. Tests exercise the file store with `MemFs` and real temporary files, not crashes.
-  The SQLite comparator uses WAL, `synchronous=FULL` and `BEGIN IMMEDIATE`, and its uncommitted-write
-  test covers rollback, not a power cut.
 - **Conformance adapter parser is limited.** The Blood adapter in `src/conformance.blood` parses the
   operation arrays by hand: it splits on `,` and closes at the first `]`. Strings containing `,` or
   `]` are not supported by that adapter. The core and file store do not have that restriction; the
@@ -290,16 +264,14 @@ This is not a claim of parity, durability, size or speed.
 `read [recipient,cursor,limit,include_acked,direction]` -> `[[sequences], next_cursor, has_more]`;
 `ack [sequence,recipient]` -> duplicate bool; `reopen` -> true.
 
-Both adapters read one op per stdin line and print one JSON value per line. The Blood adapter
-(`conformance.main`, args: log path) runs every op through the file store. The Python adapter
-(`conformance_adapter.py`, args: sqlite path) keeps a sqlite connection, and `reopen` closes it and
-opens it again. The core error `NOT_FOUND` prints as `COORDINATION_MESSAGE_NOT_FOUND`, the wire name
-in the expectations (both adapters map it). The adapters supply `at` from the line number, which no
-expectation shows.
+The adapter (`conformance.main`, args: log path) reads one op per stdin line, runs it through the file
+store and prints one JSON value per line. The core error `NOT_FOUND` prints as
+`COORDINATION_MESSAGE_NOT_FOUND`, the wire name in the expectations. It supplies `at` from the line
+number, which no expectation shows.
 
-Result on this checkout with Blood 0.0.26: `blood: 20/20 lines match`, `python: 20/20 lines match`.
+Result with Blood 0.0.26: `blood: 20/20 lines match`.
 
-Not covered: the adapters are driven only by this file. The Blood adapter keeps no state, so
+Not covered: the adapter is driven only by this file. It keeps no state, so
 `reopen` only checks that the log loads.
 
 ## Test coverage and gaps
@@ -315,14 +287,9 @@ acknowledged unless `include_acked`; the store ack round trip in `MemFs`; torn t
 next store write in `MemFs`; torn tail and corrupt complete line in the codec; file-store round trip
 in `MemFs`.
 
-Python, `unittest` (43 passed): the shared cases run against the in-memory board and against sqlite,
-plus a replay-events check on the in-memory board, plus sqlite-only cases (reopen keeps state,
-uncommitted row invisible, rejected write rolls back, bad `reply_to` writes nothing), plus
-descending and `has_more` cases.
-
 Not covered: concurrency between processes or writers, real crashes or power loss, large logs,
 performance, and a compile test for `examples/embed.blood` inside `blood test` (it was checked
-separately). The Python folder is this project's comparator, not msgboard.
+separately).
 
 ## Blood notes
 
