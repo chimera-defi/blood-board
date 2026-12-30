@@ -79,6 +79,36 @@ test "msg/store-migrate: v0 initialises v1, newer version refused" {
     }
 }
 
+test "msg/store-upgrade-backup: existing v0 data is backed up before automatic migration" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-upgrade-bak")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+        let _ = sql.exec("CREATE TABLE pre_v0_marker(id INTEGER PRIMARY KEY, note TEXT NOT NULL)", [])?
+        let _ = sql.exec("INSERT INTO pre_v0_marker(id, note) VALUES(1, 'keep me')", [])?
+        assert board.schema.schema_version()? == 0
+    }
+    provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        assert board.schema.schema_version()? == 1
+        assert std.sys.Fs.exists("${db}.pre-v1.bak")?
+    }
+    provide { sql.sqlite.Open("${db}.pre-v1.bak", trusted: true, busy_ms: 30000) } {
+        assert board.schema.integrity_ok()?
+        let note = sql.scalar<str>("SELECT note FROM pre_v0_marker WHERE id = 1", [])?
+        assert note == "keep me"
+        assert board.schema.schema_version()? == 0
+    }
+    let fresh = t.join("fresh.db")?
+    provide { sql.sqlite.Open(fresh.clone(), trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        assert board.schema.schema_version()? == 1
+        assert !std.sys.Fs.exists("${fresh}.pre-v1.bak")?
+    }
+    }
+}
+
 test "msg/store-idempotent: repeat ensure_schema keeps one migration" {
     provide { std.sys.Host } {
     let t = std.r#test.TempDir.with_prefix("board-idem")?

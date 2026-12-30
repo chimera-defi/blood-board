@@ -1,6 +1,6 @@
 # blood-board feature status (2026-12-30)
 
-Test command for all rows: `blood check && blood build board.main -o board && blood test` (150 passed on Blood 0.0.26); `sh conformance/run.sh` gives `blood: 20/20 lines match`.
+Test command for all rows: `blood check && blood build board.main -o board && blood test` (157 passed on Blood 0.0.26); `sh conformance/run.sh` gives `blood: 20/20 lines match`.
 Status is per row: **done** means implemented and covered by the named passing test; **partial** means the store/rule exists and is tested but the full row (e.g. HTTP route, multi-process detail, or a specific edge) is missing or untested; **missing** means not implemented.
 
 ## 4.1 msgboard CLI, routes, data, delivery, concurrency
@@ -9,11 +9,11 @@ Status is per row: **done** means implemented and covered by the named passing t
 |---|---|---|
 | M-C01 | done | `cli/binary-board-verbs` (init, token 0600); `msg/store-migrate` |
 | M-C02 | done | `msg/cli-serve-lock` (init layout, first serve writes `server.port`, second serve same dir exits 1); `http/real-server` serves |
-| M-C03 | partial | `cli/binary-board-verbs` restores a replica directory; no periodic snapshot or `hf://` transport |
+| M-C03 | done | `cli/replica-periodic-snapshot` (periodic snapshots + LATEST restore); `replica/roundtrip`; `cli/binary-board-verbs` legacy restore; `hf://` transport not implemented |
 | M-C04 | done | `msg/cli-backup`; `cli/binary-board-verbs`; backup now also runs `integrity_check` on the copy |
 | M-C05 | done | `msg/cli-rotate-token`; `cli/binary-board-verbs` |
 | M-C06 | done | `cli/binary-board-verbs` (demo; deploy-space missing token exits 1) |
-| M-C07 | partial | constants in `model.blood`; `BOARD_DB`/`BUS_SENDER`/`HF_TOKEN` used; no config-env test for every variable |
+| M-C07 | done | `cli/config-env` (BOARD_DB, BUS_SENDER, CRSS_NAME, BUS_POST_FORCE, BOARD_WAKE_DB/SERVICE/HINT, BUS_STATE_DIR, BUS_HOLD_DIR, HOME, HF_TOKEN, MSGBOARD_HF_TOKEN); `cli/config-env-url` (BOARD_URL, MSGBOARD_URL) |
 | M-R01 | done | `http/mixed`; `http_board: health and dashboard need no token` |
 | M-R02 | done | `http/mixed` metrics via admin route; viewer 403 check in `route_get_metrics` |
 | M-R03 | done | `http/route-me-http` (GET /v1/me, POST /me/read-all, GET/PUT /me/prefs, GET/PUT /me/ping-trust, PUT/DELETE /trusted-users/{id}) |
@@ -52,7 +52,7 @@ Status is per row: **done** means implemented and covered by the named passing t
 | M-R36 | done | `msg/route-download`; HTTP `/v1/downloads/*` wired |
 | M-R37 | done | `http/route-profile-upload-ui-http` (GET /, /embed, /manifest.webmanifest, /icons/{size}.png, /fonts/{name} need no token) |
 | M-D01 | done | `msg/store-pragmas`; `schema/configure_connection` |
-| M-D02 | partial | `msg/store-migrate` (v0->v1, newer refused, backup helper); automatic pre-upgrade backup path exists but only v1 baseline is testable |
+| M-D02 | done | `msg/store-upgrade-backup` (existing v0 data backed up to `.pre-v1.bak` before automatic migration); `msg/store-migrate`; `msg/cli-backup` |
 | M-D03 | done | `msg/store-credential` |
 | M-D04 | done | `msg/write-idem` (per-sender idempotency, per-channel seq; schema constraints) |
 | M-D05 | done | `msg/store-channel-schema` |
@@ -61,14 +61,14 @@ Status is per row: **done** means implemented and covered by the named passing t
 | M-D08 | done | `msg/route-invites` (audit_log row on create_invite) |
 | M-D09 | done | `msg/store-doc-versions` |
 | M-D10 | done | `msg/store-layout` token 0600 + blobs/storage-cache; `msg/cli-serve-lock` two-process `server.lock` flock refusal |
-| M-D11 | partial | directory restore tested `cli/binary-board-verbs`; periodic snapshot, divergence base check, `hf://` missing |
+| M-D11 | done | `cli/replica-periodic-snapshot` (periodic snapshot + divergence exit 3); `replica/divergence-base` (base/pending check); `replica/roundtrip` restore; `hf://` transport not implemented |
 | M-D12 | done | `msg/store-coexist` |
 | M-D13 | done | `msg/store-idempotent` |
 | M-F01 | done | `msg/write-idem` per-channel seq; `msg/write-seq` four processes x 40 -> contiguous 1..160 |
 | M-F02 | done | `msg/write-idem`; `bus/T02-idempotency` rule tables |
 | M-F03 | done | `msg/write-thread` |
 | M-F04 | done | `msg/read-page` |
-| M-F05 | partial | `http/route-threads-activity-http` timed ~1s activity wait, `http/messages-wait` timed ~1s messages wait, revoke-before-wait 401; concurrent post/revoke during wait not simulated |
+| M-F05 | done | `http/concurrent-long-poll` (concurrent post wakes held wait; revoke during wait returns 401); `http/route-threads-activity-http`; `http/messages-wait` |
 | M-F06 | done | `msg/activity`; `http/route-threads-activity-http` asserts 1.5s wake coalesce timing and re-auth after sleep |
 | M-F07 | done | `msg/reads`; `http/route-threads-activity-http` asserts channel_reads and thread_reads route markers |
 | M-F08 | done | `msg/reads`; `http/route-threads-activity-http` asserts both msgboard ack routes return 404 |

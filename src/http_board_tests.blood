@@ -678,3 +678,97 @@ test "http/envelope-errors-http: body and envelope limits, attachments cap, role
     }
 }
 
+
+test "http/concurrent-long-poll: post wakes a held wait; revoke during wait returns 401" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("http-concurrent-poll")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        let ch_id = ""
+        let m1_seq: i64 = 0
+        let b_id = ""
+        let btok = ""
+        provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let b = board.store_board.create_principal("bob", "user", "member", "", "2026-01-01T00:00:00Z")?
+            b_id = b.id.clone()
+            btok = board.store_board.create_token(b.id.clone(), "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            ch_id = ch.id.clone()
+            let m1 = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: ch.id.clone(), key: "p1", body: "first", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:01Z" })?
+            m1_seq = m1.seq
+        }
+        // 1. Concurrent post during wait wakes the long poll with the new message.
+        scope {
+            let poll: std.tasks.Task<(u16, str), std.tasks.NoError> = fork {
+                let st: u16 = 599
+                let body = ""
+                let _ = try {
+                    provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+                        try {
+                            let req = board.model.Request { method: "GET".clone(), path: "/v1/channels/${ch_id}/messages".clone(), query: "wait=3&after=${m1_seq}".clone(), headers_json: "{\"Authorization\":\"Bearer ${btok}\"}".clone(), body: "".clone(), token: "".clone() }
+                            let r = board.http_board.handle(req, "2026-01-01T00:00:02Z")?
+                            st = r.status
+                            body = r.body.clone()
+                        } catch {
+                            _ => {},
+                        }
+                    }
+                } catch {
+                    _ => {},
+                }
+                (st, body)
+            }
+            std.sys.Clock.sleep(std.time.millis(250))
+            let wrote = try {
+                provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+                    let admin = board.store_board.create_principal("admin2", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                    let _ = board.store_board.post_message(admin, board.model.MessageInput { sender: admin.id.clone(), channel_id: ch_id.clone(), key: "p2", body: "woken by concurrent post", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:03Z" })?
+                }
+                true
+            } catch {
+                _ => false,
+            }
+            let res = std.tasks.Task.join_ok<(u16, str)>(move poll)
+            assert wrote
+            assert res.0 == 200
+            assert res.1.contains("woken by concurrent post")
+        }
+        // 2. Revoke during a held wait: the poll re-authenticates and returns 401, unseen post hidden.
+        scope {
+            let poll: std.tasks.Task<u16, std.tasks.NoError> = fork {
+                let st: u16 = 599
+                let _ = try {
+                    provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+                        try {
+                            let req = board.model.Request { method: "GET".clone(), path: "/v1/channels/${ch_id}/messages".clone(), query: "wait=3&after=${m1_seq + 1i64}".clone(), headers_json: "{\"Authorization\":\"Bearer ${btok}\"}".clone(), body: "".clone(), token: "".clone() }
+                            let r = board.http_board.handle(req, "2026-01-01T00:00:04Z")?
+                            st = r.status
+                        } catch {
+                            _ => {},
+                        }
+                    }
+                } catch {
+                    _ => {},
+                }
+                st
+            }
+            std.sys.Clock.sleep(std.time.millis(250))
+            let wrote = try {
+                provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+                    let cred_id = sql.scalar<str>("SELECT id FROM credentials WHERE principal_id = '${b_id}' AND revoked_at IS NULL LIMIT 1", [])?
+                    board.store_board.revoke_token(cred_id, "2026-01-01T00:00:05Z")?
+                    let admin = board.store_board.create_principal("admin3", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                    let _ = board.store_board.post_message(admin, board.model.MessageInput { sender: admin.id.clone(), channel_id: ch_id.clone(), key: "p3", body: "you should not see this", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:06Z" })?
+                }
+                true
+            } catch {
+                _ => false,
+            }
+            let status = std.tasks.Task.join_ok<u16>(move poll)
+            assert wrote
+            assert status == 401
+        }
+    }
+}

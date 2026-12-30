@@ -488,6 +488,9 @@ pub fn serve(options: board.model.ServeOptions) -> u8 needs { std.sys.Fs, std.sy
     }
     defer std.sys.Fs.Lock.release(lock)
     board.schema.ensure_schema()?
+    if !options.replica.is_empty() {
+        board.replicate.check_base(options.replica.clone(), options.data_dir.clone())?
+    }
     let listener = http.listen(options.port)?
     defer { std.sys.Net.close(move listener) ?? () }
     let port = std.sys.Net.local_port(listener)?
@@ -496,9 +499,37 @@ pub fn serve(options: board.model.ServeOptions) -> u8 needs { std.sys.Fs, std.sy
     defer { let _ = try { std.sys.Fs.remove(port_path)?; true } catch { _ => false } }
     let state = server_state_new()
     let stop = std.sync.Atomic.new<bool>(false)
+    let replica_dir = options.replica.clone()
+    let data_dir = options.data_dir.clone()
+    let snap_ns: i64 = if options.snapshot_seconds > 0.0 { (options.snapshot_seconds * 1_000_000_000.0).to_i64() } else { 0i64 }
+    let last_gen = std.sync.Atomic.new<i64>(-1i64)
+    let last_push_ns = std.sync.Atomic.new<i64>(std.time.wall_ns())
+    let instance = "${std.time.wall_ns()}"
     provide { BoardHttpAppWith(move state) } {
         http.serve_on(listener, http.ServeOptions { tick_ms: Option.Some(25u64), drain_ms: 1000u64 }, |_ms: u64| -> http.TickAction {
-            if std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+            if std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) {
+                http.TickAction.Stop
+            } else {
+                if !replica_dir.is_empty() && snap_ns > 0 {
+                    let now_ns = std.time.wall_ns()
+                    let prev_ns = std.sync.Atomic.load(last_push_ns, std.sync.Ordering.Acquire)
+                    if now_ns - prev_ns >= snap_ns {
+                        let gen = try { board.replicate.generation()? } catch { _ => -1i64 }
+                        let prev_gen = std.sync.Atomic.load(last_gen, std.sync.Ordering.Acquire)
+                        if gen >= 0 && gen != prev_gen {
+                            let pushed = try {
+                                let _ = board.replicate.push_snapshot(replica_dir.clone(), data_dir.clone(), gen, instance.clone())?
+                                true
+                            } catch {
+                                _ => false,
+                            }
+                            if pushed { std.sync.Atomic.store(last_gen, gen, std.sync.Ordering.Release) }
+                        }
+                        std.sync.Atomic.store(last_push_ns, now_ns, std.sync.Ordering.Release)
+                    }
+                }
+                http.TickAction.Continue
+            }
         })?
     }
     0u8

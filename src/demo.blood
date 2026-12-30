@@ -218,6 +218,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
                 let d = flag_value(launch.args, "data-dir")
                 if !d.is_empty() { d } else if pos.len() > 1 { pos[1].clone() } else { "board-data" }
             }
+            let snap_flag = {
+                let s0 = flag_value(launch.args, "snapshot-seconds")
+                if s0.is_empty() { flag_value(launch.args, "snapshot-interval") } else { s0 }
+            }
             let opts = board.model.ServeOptions {
                 data_dir,
                 host: {
@@ -230,17 +234,37 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
                     if l.is_empty() { "info" } else { l }
                 },
                 replica: flag_value(launch.args, "replica"),
-                snapshot_seconds: parse_f64(flag_value(launch.args, "snapshot-seconds"), 30.0),
+                snapshot_seconds: parse_f64(snap_flag, 30.0),
             }
-            try {
-                provide { sql.sqlite.Open("${opts.data_dir}/board.db", trusted: true, busy_ms: 30000) } {
-                    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
-                        let rc = board.cli.cmd_serve(opts)?
-                        if rc == 0 { 0 } else { rc }
+            let prep: i64 = try {
+                if !opts.replica.is_empty() {
+                    if !std.sys.Fs.exists("${opts.data_dir}/board.db")? {
+                        let _ = board.replicate.restore(opts.replica.clone(), opts.data_dir.clone())?
+                    } else {
+                        board.replicate.check_base(opts.replica.clone(), opts.data_dir.clone())?
                     }
                 }
+                0
             } catch {
-                _ => write_error("serve failed: already using data directory or server error").to_i64(),
+                board.model.Error.Invalid { code, message } => {
+                    write_error(message);
+                    if code == "REPLICA_DIVERGED" { 3 } else { 1 }
+                },
+                _ => 1,
+            }
+            if prep != 0 {
+                prep
+            } else {
+                try {
+                    provide { sql.sqlite.Open("${opts.data_dir}/board.db", trusted: true, busy_ms: 30000) } {
+                        provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                            let rc = board.cli.cmd_serve(opts)?
+                            if rc == 0 { 0 } else { rc }
+                        }
+                    }
+                } catch {
+                    _ => write_error("serve failed: already using data directory or server error").to_i64(),
+                }
             }
         } else if cmd == "deploy-space" {
             let space = flag_value(launch.args, "space")
