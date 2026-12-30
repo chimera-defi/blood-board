@@ -98,8 +98,49 @@ pub fn check_base(replica: str, data_dir: str) -> () needs { std.sys.Fs } fails 
     }
 }
 
-pub fn generation() -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.scalar<i64>("SELECT total_changes()", [])?
+@derive(sql.Row)
+priv struct DatabaseFileRow { name: str, file: str }
+
+priv fn mix_part(h: u64, part: u64) -> u64 {
+    std.hash.mix64(h ^ part)
+}
+
+priv fn file_fingerprint(path: str, seed: u64) -> u64 needs { std.sys.Fs } {
+    if !exists(path) { return seed }
+    let st = try { std.sys.Fs.stat(path)? } catch { _ => return mix_part(seed, 1u64) }
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?) } catch { _ => Option.None }
+    let head_hash = 0u64
+    match fd_opt {
+        .Some(fd) => {
+            let head = std.bytes.Bytes.with_capacity(100u64)
+            let _ = try { std.sys.Fs.read_at(fd, 0u64, 100u64, mut head)? } catch { _ => 0u64 }
+            std.sys.Fs.close_quiet(move fd)
+            head_hash = std.hash.fnv1a(head.view_of())
+        }
+        .None => (),
+    }
+    let h = mix_part(seed, st.len)
+    h = mix_part(h, st.inode)
+    h = mix_part(h, st.inode_hi)
+    h = mix_part(h, st.dev)
+    h = mix_part(h, st.modified.ns.to_u64())
+    h = mix_part(h, st.changed.ns.to_u64())
+    mix_part(h, head_hash)
+}
+
+pub fn generation() -> i64 needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let changes = sql.scalar<i64>("SELECT total_changes()", [])?
+    let h = mix_part(0x6f6f_6f6f_6f6f_6f6fu64, changes.to_u64())
+    let rows = sql.query_as<DatabaseFileRow>("PRAGMA database_list", [])?
+    let db_path = ""
+    for r in rows {
+        if r.name == "main" { db_path = r.file.clone() }
+    }
+    if !db_path.is_empty() {
+        h = mix_part(h, file_fingerprint(db_path.clone(), 0x6d61_696e_0000_0001u64))
+        h = mix_part(h, file_fingerprint("${db_path}-wal", 0x7761_6c00_0000_0002u64))
+    }
+    (h & 0x7fff_ffff_ffff_ffffu64).to_i64()
 }
 
 priv fn prune(replica: str) needs { std.sys.Fs } {
