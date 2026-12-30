@@ -528,6 +528,12 @@ test "http/query-decode: percent and plus decode recipient and allow equals in a
     }
 }
 
+test "http/strip-wait: percent-encoded wait keys are stripped before the bus read" {
+    let s = board.http.srv_strip_wait("recipient=bob&after=0&%77ait=5&wait%5Fseconds=3&limit=2")
+    assert s == "recipient=bob&after=0&limit=2"
+    assert board.http.srv_strip_wait("after=0&wait=5") == "after=0"
+}
+
 test "http/real-server-poll-cap: 2000 open polls on live loopback return 429 for the 2001st" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("http-poll-cap")?

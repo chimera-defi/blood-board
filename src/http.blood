@@ -570,13 +570,13 @@ priv fn srv_wait_kind(method: str, path: str, query: str) -> u8 {
     0u8
 }
 
-priv fn srv_strip_wait(query: str) -> str {
+pub fn srv_strip_wait(query: str) -> str {
     if query.is_empty() { return "" }
     let parts = std.text.split(query, "&")
     let out: Vec<str> = []
     for i in 0..parts.len() {
         let kv = std.text.split(parts[i].clone(), "=")
-        let k = if kv.len() > 0 { kv[0].clone() } else { "" }
+        let k = if kv.len() > 0 { board.model.query_decode(kv[0].clone()) } else { "" }
         if k != "wait" && k != "wait_seconds" { out.push(parts[i].clone()) }
     }
     std.text.join(out, "&")
