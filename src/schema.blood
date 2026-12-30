@@ -49,6 +49,7 @@ CREATE TABLE coordination_unacked(
   message_id TEXT NOT NULL,
   PRIMARY KEY(recipient, sequence)
 ) WITHOUT ROWID;
+CREATE INDEX idx_cu_message ON coordination_unacked(message_id);
 CREATE TABLE coordination_acks(
   message_id TEXT NOT NULL REFERENCES coordination_messages(message_id),
   recipient TEXT NOT NULL,
@@ -66,7 +67,7 @@ BEGIN
 END;
 CREATE TRIGGER coordination_unacked_ack AFTER INSERT ON coordination_acks
 BEGIN
-  DELETE FROM coordination_unacked WHERE recipient = (SELECT recipient FROM coordination_messages WHERE message_id = new.message_id) AND sequence = (SELECT sequence FROM coordination_messages WHERE message_id = new.message_id);
+  DELETE FROM coordination_unacked WHERE message_id = new.message_id;
 END;
 CREATE TRIGGER coordination_unacked_ack_delete AFTER DELETE ON coordination_acks
 BEGIN
