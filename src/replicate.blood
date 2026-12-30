@@ -1,0 +1,226 @@
+namespace board.replicate;
+
+// Directory replica: periodic SQLite snapshots under snapshots/, a LATEST.json manifest,
+// ready attachment blobs under blobs/, and a local replica-base.json recording the snapshot
+// this database last matched. hf:// bucket transport is not implemented here.
+
+@derive(sql.Row)
+priv struct AttachmentIdRow { id: str }
+
+priv fn replicate_error(code: str, message: str) -> board.model.Error {
+    board.model.Error.Invalid { code: code.clone(), message: message.clone() }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn json_field(text: str, key: str) -> str {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return "" }
+    let root = doc.root()
+    match root.get(key) {
+        .Some(n) => if n.kind() == std.json.Kind.Str { n.as_str() ?? "" } else { "" },
+        .None => "",
+    }
+}
+
+priv fn read_latest(replica: str) -> str needs { std.sys.Fs } {
+    let path = "${replica}/LATEST.json"
+    if !exists(path) { return "" }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return "" }
+    json_field(text, "snapshot")
+}
+
+priv fn read_latest_field(replica: str, key: str) -> str needs { std.sys.Fs } {
+    let path = "${replica}/LATEST.json"
+    if !exists(path) { return "" }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return "" }
+    json_field(text, key)
+}
+
+priv fn read_pending(data_dir: str) -> str needs { std.sys.Fs } {
+    let path = "${data_dir}/replica-base.json"
+    if !exists(path) { return "" }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return "" }
+    json_field(text, "pending")
+}
+
+priv fn read_base_snapshot(data_dir: str) -> str needs { std.sys.Fs } {
+    let path = "${data_dir}/replica-base.json"
+    if !exists(path) { return "" }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return "" }
+    json_field(text, "snapshot")
+}
+
+priv fn base_exists(data_dir: str) -> bool needs { std.sys.Fs } {
+    exists("${data_dir}/replica-base.json")
+}
+
+priv fn write_base(data_dir: str, snapshot: str, pending: str) needs { std.sys.Fs } fails { board.model.Error } {
+    let body = "{\"snapshot\":${board.model.json_escape(snapshot)},\"pending\":${board.model.json_escape(pending)}}"
+    try {
+        std.sys.Fs.write_atomic("${data_dir}/replica-base.json", std.bytes.of_str(body))?
+    } catch {
+        _ => fail replicate_error("REPLICA_ERROR", "cannot write replica base record"),
+    }
+}
+
+pub fn blob_rel_dir(id: str) -> str {
+    if id.starts_with("att_") && id.len() >= 6u64 { id[4..6].clone() } else if id.len() >= 2u64 { id[0..2].clone() } else { "00" }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { board.model.Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        _ => fail replicate_error("REPLICA_ERROR", "cannot create replica directory"),
+    }
+}
+
+pub fn check_base(replica: str, data_dir: str) -> () needs { std.sys.Fs } fails { board.model.Error } {
+    if replica.starts_with("hf://") { fail replicate_error("HF_UNSUPPORTED", "hf:// replica transport is not implemented") }
+    let latest = read_latest(replica)
+    if latest.is_empty() { return }
+    if !base_exists(data_dir) {
+        fail replicate_error("REPLICA_DIVERGED", "the replica already has ${latest} but this database has no replica base")
+    }
+    let base = read_base_snapshot(data_dir)
+    let pending = read_pending(data_dir)
+    if base.is_empty() && pending.is_empty() {
+        fail replicate_error("REPLICA_DIVERGED", "the replica already has ${latest} but this database has no usable replica base")
+    }
+    if latest != base && latest != pending {
+        fail replicate_error("REPLICA_DIVERGED", "the replica moved on to ${latest} since this database last matched ${base}")
+    }
+}
+
+pub fn generation() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT total_changes()", [])?
+}
+
+priv fn prune(replica: str) needs { std.sys.Fs } {
+    let dir = "${replica}/snapshots"
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    let names = Vec.new<str>()
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && e.name.ends_with(".db") && !e.hidden {
+            names.push(e.name.clone())
+        }
+    }
+    if names.len() <= 5u64 { return }
+    names.sort()
+    let drop_count = names.len() - 5u64
+    let i: u64 = 0
+    while i < drop_count {
+        let _ = try { std.sys.Fs.remove("${dir}/${names[i]}")?; true } catch { _ => false }
+        i += 1u64
+    }
+}
+
+pub fn push_snapshot(replica: str, data_dir: str, generation: i64, instance: str) -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if replica.starts_with("hf://") { fail replicate_error("HF_UNSUPPORTED", "hf:// replica transport is not implemented") }
+    check_base(replica.clone(), data_dir.clone())?
+    let prev = read_base_snapshot(data_dir)
+    ensure_dir("${replica}/snapshots")?
+    ensure_dir("${replica}/blobs")?
+    let stamp = std.time.wall_ns()
+    let name = "snapshots/${stamp}-${instance}-${generation}.db"
+    let dest = "${replica}/${name}"
+    board.schema.backup_to(dest)?
+    let snap_bytes = try {
+        std.sys.Fs.read(dest)?
+    } catch {
+        _ => fail replicate_error("REPLICA_ERROR", "cannot read snapshot"),
+    }
+    let sha = std.enc.hex_str(std.crypto.sha256(snap_bytes.view_of()))
+    let size = snap_bytes.len()
+    let atts = sql.query_as<AttachmentIdRow>("SELECT id FROM attachments WHERE published = 1 ORDER BY id", [])?
+    for a in atts {
+        let src = "${data_dir}/blobs/objects/${blob_rel_dir(a.id.clone())}/${a.id}"
+        if exists(src) {
+            let data = try { std.sys.Fs.read(src)? } catch { _ => { continue } }
+            try {
+                std.sys.Fs.write_atomic("${replica}/blobs/${a.id}", data.view_of())?
+            } catch {
+                _ => fail replicate_error("REPLICA_ERROR", "cannot copy attachment blob"),
+            }
+        }
+    }
+    write_base(data_dir, prev.clone(), name)?
+    check_base(replica.clone(), data_dir.clone())?
+    let manifest = "{\"snapshot\":${board.model.json_escape(name)},\"sha256\":${board.model.json_escape(sha)},\"size\":${size},\"created_at\":${stamp},\"instance\":${board.model.json_escape(instance)},\"generation\":${generation}}"
+    try {
+        std.sys.Fs.write_atomic("${replica}/LATEST.json", std.bytes.of_str(manifest))?
+    } catch {
+        _ => fail replicate_error("REPLICA_ERROR", "cannot write replica manifest"),
+    }
+    write_base(data_dir, name, "")?
+    prune(replica)
+    name
+}
+
+priv fn restore_blobs(snapshot_path: str, replica: str, data_dir: str) needs { std.sys.Fs } {
+    let db = try { bsqlite.Database.open(snapshot_path)? } catch { _ => return }
+    defer bsqlite.Database.close(move db)
+    let rs = try { db.query("SELECT id FROM attachments WHERE published = 1 ORDER BY id")? } catch { _ => return }
+    for i in 0..rs.rows.len() {
+        if rs.rows[i].vals.len() == 0 { continue }
+        let id = rs.rows[i].vals[0].as_str() ?? ""
+        if id.is_empty() { continue }
+        let src = "${replica}/blobs/${id}"
+        if !exists(src) { continue }
+        let dest = "${data_dir}/blobs/objects/${blob_rel_dir(id.clone())}/${id}"
+        let dir = "${data_dir}/blobs/objects/${blob_rel_dir(id.clone())}"
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+        let data = try { std.sys.Fs.read(src)? } catch { _ => { continue } }
+        let _ = try { std.sys.Fs.write_atomic(dest, data.view_of())?; true } catch { _ => false }
+    }
+}
+
+pub fn restore(replica: str, data_dir: str) -> bool needs { std.sys.Fs } fails { board.model.Error } {
+    if replica.starts_with("hf://") { fail replicate_error("HF_UNSUPPORTED", "hf:// replica transport is not implemented") }
+    if exists("${data_dir}/board.db") { fail board.model.Error.Conflict { code: "RESTORE_TARGET_EXISTS" } }
+    let snapshot = read_latest(replica)
+    if snapshot.is_empty() { return false }
+    let sha = read_latest_field(replica, "sha256")
+    let src = "${replica}/${snapshot}"
+    if !exists(src) { fail replicate_error("RESTORE_ERROR", "LATEST names a missing snapshot") }
+    let bytes = try { std.sys.Fs.read(src)? } catch { _ => fail replicate_error("RESTORE_ERROR", "cannot read snapshot") }
+    let got = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+    if !sha.is_empty() && got != sha { fail replicate_error("RESTORE_ERROR", "snapshot checksum mismatch") }
+    ensure_dir(data_dir)?
+    ensure_dir("${data_dir}/blobs/objects")?
+    ensure_dir("${data_dir}/blobs/tmp")?
+    ensure_dir("${data_dir}/storage-cache")?
+    let tmp = "${data_dir}/board.db.restoring"
+    let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+    try {
+        std.sys.Fs.write_durable(tmp, bytes.view_of(), std.os.SyncMode.Stable)?
+    } catch {
+        _ => fail replicate_error("RESTORE_ERROR", "cannot write restored database"),
+    }
+    let db = try { bsqlite.Database.open(tmp)? } catch { _ => { let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }; fail replicate_error("RESTORE_ERROR", "cannot open restored database") } }
+    let ok = try {
+        let rs = db.query("PRAGMA integrity_check")?
+        rs.rows.len() > 0 && rs.rows[0].vals.len() > 0 && (rs.rows[0].vals[0].as_str() ?? "") == "ok"
+    } catch {
+        _ => false,
+    }
+    bsqlite.Database.close(move db)
+    if !ok {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        fail replicate_error("RESTORE_ERROR", "snapshot failed integrity_check")
+    }
+    try {
+        std.sys.Fs.rename(tmp, "${data_dir}/board.db")?
+    } catch {
+        _ => { let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }; fail replicate_error("RESTORE_ERROR", "cannot install restored database") },
+    }
+    restore_blobs("${data_dir}/board.db", replica, data_dir)
+    write_base(data_dir, snapshot, "")?
+    true
+}

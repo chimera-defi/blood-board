@@ -253,6 +253,55 @@ wait $pid 2>/dev/null || true
     }
 }
 
+test "cli/replica-periodic-snapshot: serve snapshots periodically, restore uses LATEST, divergence exits 3" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-replica-periodic")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let replica = t.join("replica")?
+        let fresh = t.join("fresh")?
+        let script = r#"set -e
+./board init --data-dir "$1" >/dev/null
+./board serve --data-dir "$1" --replica "$2" --snapshot-seconds 0.1 --port 0 >"$1/serve.log" 2>&1 &
+pid=$!
+cleanup() { kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; }
+trap cleanup EXIT
+i=0
+while [ ! -s "$2/LATEST.json" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+[ -s "$2/LATEST.json" ]
+first=$(cat "$2/LATEST.json")
+./board --db "$1/board.db" post --sender alice --recipient bob --idempotency-key periodic-1 --kind note --summary "periodic needle" >/dev/null
+j=0
+while [ "$(cat "$2/LATEST.json")" = "$first" ] && [ $j -lt 200 ]; do sleep 0.05; j=$((j+1)); done
+[ "$(cat "$2/LATEST.json")" != "$first" ]
+cleanup
+trap - EXIT
+./board restore "$3" "$2" >/dev/null
+./board --db "$3/board.db" read --recipient bob
+other=$(sed -n 's/.*"snapshot":"\([^"]*\)".*/\1/p' "$2/LATEST.json")
+sed "s|$other|snapshots/other-writer.db|" "$2/LATEST.json" > "$2/LATEST.tmp"
+mv "$2/LATEST.tmp" "$2/LATEST.json"
+set +e
+timeout 5 ./board serve --data-dir "$1" --replica "$2" --snapshot-seconds 3600 --port 0 >"$1/diverge.out" 2>&1
+rc=$?
+set -e
+echo "diverge_rc=$rc"
+cat "$1/diverge.out"
+[ "$rc" = 3 ]
+"#
+        let sh = std.sys.argv_command(["/bin/sh", "-c", script, "sh", data.clone(), replica.clone(), fresh.clone()])
+        sh.stdout = std.sys.Stream.Capture
+        sh.stderr = std.sys.Stream.Capture
+        sh.timeout_ns = 30000000000u64
+        let out = std.sys.Process.run_status(sh)?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert out.stdout.contains("periodic needle")
+        assert out.stdout.contains("diverge_rc=3")
+        assert out.stdout.contains("\"error_code\":\"REPLICA_DIVERGED\"")
+    }
+}
+
 test "msg/write-seq: four processes post 40 each into one channel/bus with contiguous 1..160" {
     provide { std.sys.Host } {
         if !std.sys.Fs.exists("./board")? { return }
@@ -359,6 +408,154 @@ priv fn line_count(text: str) -> u64 {
         if !line.trim().is_empty() { n += 1 }
     }
     n
+}
+
+test "cli/config-env: every CLI environment variable is honored" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-config-env")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("state.sqlite")?
+        let bindir = t.join("bin")?
+        let _ = std.sys.Fs.make_dir_all(bindir.clone())?
+        let marker = t.join("wake.log")?
+        let crss = "${bindir}/crss"
+        std.sys.Fs.write(crss.clone(), std.bytes.of_str("#!/bin/sh\nif [ \"$1\" = \"ls\" ] && [ -n \"$2\" ]; then\n  if [ \"$2\" = \"bob-extra\" ]; then exit 0; fi\n  exit 1\nfi\nif [ \"$1\" = \"ls\" ]; then printf '%s\\n' 'bob-extra up ready'; exit 0; fi\nexit 1\n"))?
+        let _ = run_ok(std.sys.argv_command(["/bin/chmod", "+x", crss.clone()]))?
+        let systemctl = "${bindir}/systemctl"
+        std.sys.Fs.write(systemctl.clone(), std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$$MARKER\"\n"))?
+        let _ = run_ok(std.sys.argv_command(["/bin/chmod", "+x", systemctl]))?
+        let base_path = "${bindir}:/usr/local/bin:/usr/bin:/bin"
+
+        // BOARD_DB and BUS_SENDER: no --db and no --sender on the command line.
+        let post1 = std.sys.argv_command(["./board", "post", "carol", "via env db", "note"])
+        post1.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BOARD_DB=${db}", "BUS_SENDER=env-sender"])
+        let out1 = run_ok(post1)?
+        assert out1.stdout.contains("\"sequence\":1")
+        let read1 = run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "read", "--recipient", "carol"]))?
+        assert read1.stdout.contains("via env db")
+        assert read1.stdout.contains("\"sender\":\"env-sender\"")
+
+        // CRSS_NAME is the sender fallback when BUS_SENDER is absent.
+        let post2 = std.sys.argv_command(["./board", "--db", db.clone(), "post", "carol", "via crss name", "note"])
+        post2.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "CRSS_NAME=crss-sender"])
+        let out2 = run_ok(post2)?
+        assert out2.stdout.contains("\"sequence\":2")
+        let read2 = run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "read", "--recipient", "carol"]))?
+        assert read2.stdout.contains("\"sender\":\"crss-sender\"")
+
+        // BUS_POST_FORCE=0 refuses an unknown mailbox; BUS_POST_FORCE=1 forces it.
+        let db2 = t.join("force.sqlite")?
+        let force_off = std.sys.argv_command(["./board", "--db", db2.clone(), "post", "bob", "no force", "note"])
+        force_off.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BUS_SENDER=tester", "BUS_POST_FORCE=0"])
+        let off_out = run_fail(force_off)?
+        assert off_out.stdout.contains("unknown mailbox bob")
+        let force_on = std.sys.argv_command(["./board", "--db", db2.clone(), "post", "bob", "forced", "note"])
+        force_on.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BUS_SENDER=tester", "BUS_POST_FORCE=1"])
+        let on_out = run_ok(force_on)?
+        assert on_out.stdout.contains("\"sequence\":1")
+
+        // BOARD_WAKE_DB, BOARD_WAKE_SERVICE, BOARD_WAKE_HINT.
+        let wake_post = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "wake-env-1", "--recipient", "bob", "--kind", "note", "--summary", "wake env", "--wake-hint"])
+        wake_post.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BOARD_DB=${db}", "BOARD_WAKE_DB=${db}", "BOARD_WAKE_SERVICE=env-wake.service", "MARKER=${marker}"])
+        let _ = run_ok(wake_post)?
+        let woke = std.sys.Fs.read_text(marker.clone())?
+        assert woke.contains("--user start env-wake.service")
+        let before_off = line_count(std.sys.Fs.read_text(marker.clone())?)
+        let wake_off = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "wake-env-2", "--recipient", "bob", "--kind", "note", "--summary", "wake off", "--wake-hint"])
+        wake_off.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BOARD_DB=${db}", "BOARD_WAKE_DB=${db}", "BOARD_WAKE_HINT=0", "BOARD_WAKE_SERVICE=env-wake.service", "MARKER=${marker}"])
+        let _ = run_ok(wake_off)?
+        assert line_count(std.sys.Fs.read_text(marker.clone())?) == before_off
+        let wake_other = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "wake-env-3", "--recipient", "bob", "--kind", "note", "--summary", "wake other", "--wake-hint"])
+        wake_other.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BOARD_DB=${db}", "BOARD_WAKE_DB=${t.path()}/other.sqlite", "BOARD_WAKE_SERVICE=env-wake.service", "MARKER=${marker}"])
+        let _ = run_ok(wake_other)?
+        assert line_count(std.sys.Fs.read_text(marker.clone())?) == before_off
+
+        // BUS_STATE_DIR for wake.
+        let state_dir = t.join("bus-state")?
+        let wake_env = std.sys.argv_command(["./board", "--db", db.clone(), "wake", "bob"])
+        wake_env.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BUS_STATE_DIR=${state_dir}"])
+        let wake_out = run_ok(wake_env)?
+        assert wake_out.stdout.contains("\"count\":3")
+        assert std.sys.Fs.exists("${state_dir}/bus.seq")?
+
+        // BUS_HOLD_DIR for pause/resume/paused.
+        let hold_dir = t.join("bus-hold")?
+        let pause_env = std.sys.argv_command(["./board", "--db", db.clone(), "pause", "bob"])
+        pause_env.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BUS_HOLD_DIR=${hold_dir}"])
+        let _ = run_ok(pause_env)?
+        assert std.sys.Fs.exists("${hold_dir}/bob")?
+        let paused_env = std.sys.argv_command(["./board", "--db", db.clone(), "paused"])
+        paused_env.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BUS_HOLD_DIR=${hold_dir}"])
+        assert run_ok(paused_env)?.stdout.contains("bob")
+        let resume_env = std.sys.argv_command(["./board", "--db", db.clone(), "resume", "bob"])
+        resume_env.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "BUS_HOLD_DIR=${hold_dir}"])
+        let _ = run_ok(resume_env)?
+        assert !std.sys.Fs.exists("${hold_dir}/bob")?
+
+        // HOME fallback for wake and pause when the explicit dirs are unset.
+        let home = t.join("home")?
+        let _ = std.sys.Fs.make_dir_all(home.clone())?
+        let wake_home = std.sys.argv_command(["./board", "--db", db.clone(), "wake", "bob"])
+        wake_home.env = .Some(["PATH=${base_path}", "HOME=${home}"])
+        let _ = run_ok(wake_home)?
+        assert std.sys.Fs.exists("${home}/.local/state/board/wake/bob/bus.seq")?
+        let pause_home = std.sys.argv_command(["./board", "--db", db.clone(), "pause", "bob"])
+        pause_home.env = .Some(["PATH=${base_path}", "HOME=${home}"])
+        let _ = run_ok(pause_home)?
+        assert std.sys.Fs.exists("${home}/.local/state/board/paused/bob")?
+
+        // HF_TOKEN and MSGBOARD_HF_TOKEN both satisfy deploy-space's token contract.
+        let deploy_hf = std.sys.argv_command(["./board", "deploy-space", "--space", "demo"])
+        deploy_hf.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "HF_TOKEN=hf-secret"])
+        let dh = run_fail(deploy_hf)?
+        assert dh.stdout.contains("\"deployed\":false") && dh.stdout.contains("\"space\":\"demo\"")
+        let deploy_msg = std.sys.argv_command(["./board", "deploy-space", "--space", "demo"])
+        deploy_msg.env = .Some(["PATH=${base_path}", "HOME=${t.path()}", "MSGBOARD_HF_TOKEN=hf-secret"])
+        let dm = run_fail(deploy_msg)?
+        assert dm.stdout.contains("\"deployed\":false") && dm.stdout.contains("\"space\":\"demo\"")
+        let deploy_none = std.sys.argv_command(["./board", "deploy-space", "--space", "demo"])
+        deploy_none.env = .Some(["PATH=${base_path}", "HOME=${t.path()}"])
+        let dn = run_fail(deploy_none)?
+        assert dn.stdout.contains("HF_TOKEN is required")
+    }
+}
+
+test "cli/config-env-url: BOARD_URL and MSGBOARD_URL route CLI bus posts through a running server" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-config-url")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let other_db = t.join("other.db")?
+        let script = r#"set -e
+./board init --data-dir "$1" >/dev/null
+./board serve --data-dir "$1" --port 0 >"$1/serve.log" 2>&1 &
+pid=$!
+cleanup() { kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; }
+trap cleanup EXIT
+i=0
+while [ ! -s "$1/server.port" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+port=$(cat "$1/server.port")
+cp "$1/operator.token" "$(dirname "$2")/operator.token"
+BOARD_URL="http://127.0.0.1:$port" ./board --db "$2" post --sender alice --recipient bob --idempotency-key url-1 --kind note --summary "via board url" >/dev/null
+MSGBOARD_URL="http://127.0.0.1:$port" ./board --db "$2" post --sender alice --recipient bob --idempotency-key url-2 --kind note --summary "via msgboard url" >/dev/null
+cleanup
+trap - EXIT
+./board --db "$1/board.db" read --recipient bob
+echo "---other---"
+./board --db "$2" read --recipient bob
+"#
+        let sh = std.sys.argv_command(["/bin/sh", "-c", script, "sh", data.clone(), other_db.clone()])
+        sh.stdout = std.sys.Stream.Capture
+        sh.stderr = std.sys.Stream.Capture
+        sh.timeout_ns = 20000000000u64
+        let out = std.sys.Process.run_status(sh)?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert out.stdout.contains("via board url") && out.stdout.contains("via msgboard url")
+        let other = out.stdout.split("---other---")[1].clone()
+        assert !other.contains("via board url") && !other.contains("via msgboard url")
+    }
 }
 
 test "bus/T18-wake-hint: only a new post to the configured db calls systemctl" {

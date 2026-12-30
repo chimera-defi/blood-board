@@ -19,6 +19,135 @@ priv fn raw_ask(port: u16, method: str, path: str, body: str, tok: str) -> str n
     std.bytes.to_str(rx.view_of()) ?? ""
 }
 
+priv fn raw_ask_idem(port: u16, method: str, path: str, body: str, tok: str, idem: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    defer { std.sys.Net.close(move cli) ?? () }
+    let auth = if tok.is_empty() { "" } else { "Authorization: Bearer ${tok}\r\n" }
+    let key = if idem.is_empty() { "" } else { "Idempotency-Key: ${idem}\r\n" }
+    let req = "${method} ${path} HTTP/1.1\r\nHost: x\r\n${auth}${key}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(cli, std.bytes.of_str(req))?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cli, mut rx, 4096)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(rx.view_of()) ?? ""
+}
+
+priv fn raw_open(port: u16, method: str, path: str, body: str, tok: str) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    errdefer { std.sys.Net.close(move cli) ?? () }
+    let auth = if tok.is_empty() { "" } else { "Authorization: Bearer ${tok}\r\n" }
+    let req = "${method} ${path} HTTP/1.1\r\nHost: x\r\n${auth}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(cli, std.bytes.of_str(req))?
+    std.os.into_raw(move cli)
+}
+
+priv fn raw_finish(raw: i32) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.os.from_raw(raw)
+    defer { std.sys.Net.close(move cli) ?? () }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cli, mut rx, 4096)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(rx.view_of()) ?? ""
+}
+
+priv fn raw_close(raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
+}
+
+priv fn json_token_of(body: str) -> str {
+    let parts = std.text.split(body, "\"token\":\"")
+    if parts.len() < 2 { return "" }
+    let rest = parts[1].clone()
+    std.text.split(rest, "\"")[0].clone()
+}
+
+test "http/real-server-concurrency: held waits do not block health, post wakes at once, 50 waiters, revoke and shutdown release" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-concurrency")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let tok = board.store_board.create_token(admin.id, "2026-01-01T00:00:00Z")?
+                let ch = board.store_board.create_channel(admin, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    // Hold a channel messages wait; health must answer under 1s.
+                    let w1 = raw_open(port, "GET", "/v1/channels/${ch.id}/messages?after=0&wait=8", "", tok.clone())?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+                    let h0 = std.perf.now_ns()
+                    let health = raw_ask(port, "GET", "/v1/health", "", "")?
+                    let hms = (std.perf.now_ns() - h0) / 1_000_000u64
+                    assert health.contains("200") && health.contains("\"status\":\"ok\"")
+                    assert hms < 1000u64
+                    let p0 = std.perf.now_ns()
+                    let posted = raw_ask_idem(port, "POST", "/v1/channels/${ch.id}/messages", "{\"body\":\"wake-now\"}", tok.clone(), "wake1")?
+                    assert posted.contains("201") || posted.contains("200")
+                    let woke = raw_finish(w1)?
+                    let wms = (std.perf.now_ns() - p0) / 1_000_000u64
+                    assert woke.contains("200") && woke.contains("wake-now")
+                    assert wms < 2000u64
+
+                    // 50 simultaneous held bus reads all wake on one post under 2s.
+                    let socks: Vec<i32> = []
+                    for _ in 0..50u64 {
+                        socks.push(raw_open(port, "GET", "/v1/bus/read?recipient=bob&after=0&wait=8", "", tok.clone())?)
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+                    let f0 = std.perf.now_ns()
+                    let fan = raw_ask(port, "POST", "/v1/bus/post", "{\"sender\":\"alice\",\"key\":\"fan1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"fanout\",\"evidence\":[]}", tok.clone())?
+                    assert fan.contains("201")
+                    let fms = (std.perf.now_ns() - f0) / 1_000_000u64
+                    let ok_waiters: u64 = 0u64
+                    for raw in socks {
+                        let resp = raw_finish(raw)?
+                        if resp.contains("200") && resp.contains("fanout") { ok_waiters += 1u64 }
+                    }
+                    let all_ms = (std.perf.now_ns() - f0) / 1_000_000u64
+                    assert ok_waiters == 50u64
+                    assert fms < 2000u64 && all_ms < 2000u64
+
+                    // Minting a token revokes the previous one; a held wait returns 401.
+                    let mint1 = raw_ask(port, "POST", "/v1/principals/${admin.id}/token", "{}", tok.clone())?
+                    let tok1 = json_token_of(mint1.clone())
+                    assert tok1.len() > 8u64
+                    let w2 = raw_open(port, "GET", "/v1/bus/read?recipient=bob&after=99&wait=8", "", tok1.clone())?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    let mint2 = raw_ask(port, "POST", "/v1/principals/${admin.id}/token", "{}", tok1.clone())?
+                    let tok2 = json_token_of(mint2)
+                    let r0 = std.perf.now_ns()
+                    let denied = raw_finish(w2)?
+                    let rms = (std.perf.now_ns() - r0) / 1_000_000u64
+                    assert denied.contains("401")
+                    assert rms < 2000u64
+
+                    // Shutdown releases held waiters with 503 shutting_down.
+                    let w3 = raw_open(port, "GET", "/v1/bus/read?recipient=bob&after=99&wait=8", "", tok2)?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                    let bye = raw_finish(w3)?
+                    assert bye.contains("503") && bye.contains("shutting_down")
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
 test "http/bus-post: post, duplicate replay header, conflict, batch group commit" {
     provide { std.sys.Host } {
         provide { sql.sqlite.Memory } {
@@ -380,6 +509,414 @@ test "http/query-decode: percent and plus decode recipient and allow equals in a
             assert r2.status == 200 && r2.body.contains("\"recipient\":\"bob smith\"")
             let a = board.http.route_bus_ack("", "message_id=${p.message_id}&recipient=bob+smith&note=done=yes", "2026-01-01T00:00:03Z")?
             assert a.status == 200 && a.body.contains("\"stored_note\":\"done=yes\"")
+        }
+    }
+}
+
+test "http/real-server-poll-cap: 2000 open polls on live loopback return 429 for the 2001st" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-poll-cap")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let tok = board.store_board.create_token(admin.id, "2026-01-01T00:00:00Z")?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let socks: Vec<i32> = []
+                    for _ in 0..board.http.MAX_OPEN_POLLS {
+                        socks.push(raw_open(port, "GET", "/v1/bus/read?recipient=bob&after=0&wait=10", "", tok.clone())?)
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000i64 })
+                    let over = raw_ask(port, "GET", "/v1/bus/read?recipient=bob&after=0&wait=10", "", tok.clone())?
+                    assert over.contains("429") && over.contains("too_many_polls") && over.contains("Retry-After")
+                    for raw in socks { raw_close(raw) }
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
+priv fn raw_wire(port: u16, wire: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    defer { std.sys.Net.close(move cli) ?? () }
+    std.sys.Net.send(cli, std.bytes.of_str(wire))?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cli, mut rx, 4096)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(rx.view_of()) ?? ""
+}
+
+priv fn raw_connect(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    std.os.into_raw(move cli)
+}
+
+priv fn raw_send_str(raw: i32, s: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.send(f, std.bytes.of_str(s))?
+}
+
+test "http/real-server-protocol: limits, malformed, keep-alive pipeline, partial reads" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-protocol")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let bad = raw_wire(port, "GARBAGE\r\n\r\n")?
+                    assert bad.contains("400") && bad.contains("Bad Request")
+                    let bighead = std.text.repeat("a", 9000u64)
+                    let h431 = raw_wire(port, "GET /v1/health HTTP/1.1\r\nHost: x\r\nX-Big: ${bighead}\r\n\r\n")?
+                    assert h431.contains("431") && h431.contains("Request Header Fields Too Large")
+                    let b413 = raw_wire(port, "POST /v1/bus/post HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n")?
+                    assert b413.contains("413") && b413.contains("Content Too Large")
+
+                    let piped = raw_wire(port, "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\nGET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    assert std.text.split(piped.clone(), "HTTP/1.1 200").len() == 3u64
+                    assert std.text.split(piped, "\"status\":\"ok\"").len() == 3u64
+
+                    let raw = raw_connect(port)?
+                    raw_send_str(raw, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n")?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    let h0 = std.perf.now_ns()
+                    let health = raw_ask(port, "GET", "/v1/health", "", "")?
+                    let hms = (std.perf.now_ns() - h0) / 1_000_000u64
+                    assert health.contains("200") && health.contains("\"status\":\"ok\"")
+                    assert hms < 1000u64
+                    raw_send_str(raw, "\r\n")?
+                    let done = raw_finish(raw)?
+                    assert done.contains("200") && done.contains("\"status\":\"ok\"")
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
+test "http/real-server-snapshot: periodic replica snapshot is readable; divergence exits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-snapshot")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let replica = t.join("replica")?
+        let _ = std.sys.Fs.make_dir_all(data.clone())?
+        let db = "${data}/board.db"
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let _ = board.store_board.create_token(admin.id, "2026-01-01T00:00:00Z")?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener_snapshot(listener, stop, replica.clone(), data.clone(), 0.15)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let waited: u64 = 0u64
+                    while waited < 2000u64 && !std.sys.Fs.exists("${replica}/LATEST.json")? {
+                        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+                        waited += 50u64
+                    }
+                    assert std.sys.Fs.exists("${replica}/LATEST.json")?
+                    assert std.sys.Fs.exists("${data}/replica-base.json")?
+                    let snap_path = ""
+                    for e in std.sys.Fs.list("${replica}/snapshots")? {
+                        if e.name.ends_with(".db") { snap_path = "${replica}/snapshots/${e.name}" }
+                    }
+                    assert !snap_path.is_empty()
+                    let snap_bytes = std.sys.Fs.read(snap_path)?
+                    let snap_text = std.bytes.to_str(snap_bytes.view_range(0u64, 15u64)) ?? ""
+                    assert snap_text.starts_with("SQLite format 3")
+                    let health = raw_ask(port, "GET", "/v1/health", "", "")?
+                    assert health.contains("200") && health.contains("\"status\":\"ok\"")
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+
+                let badrep = t.join("replica-bad")?
+                let _ = std.sys.Fs.make_dir_all(badrep.clone())?
+                std.sys.Fs.write("${badrep}/LATEST.json", std.bytes.of_str("{\"snapshot\":\"snapshots/other.db\"}"))?
+                let stop2: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                let diverged = try {
+                    board.http.serve_listener_snapshot(listener, stop2, badrep, data.clone(), 1.0)?
+                    false
+                } catch {
+                    board.model.Error.Invalid { code, message: _ } => code == "REPLICA_DIVERGED",
+                    _ => false,
+                }
+                assert diverged
+            }
+        }
+    }
+}
+
+priv fn raw_shutdown_write(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move cli) }
+    std.sys.Net.shutdown_write(cli)?
+}
+
+test "http/real-server-half-close: complete request then shutdown write still gets its response" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-half-close")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let raw = raw_connect(port)?
+                    raw_send_str(raw, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    raw_shutdown_write(raw)?
+                    let out = raw_finish(raw)?
+                    assert out.contains("HTTP/1.1 200") && out.contains("\"status\":\"ok\"")
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
+test "http/real-server-half-close-pipeline: two pipelined requests in one burst then shutdown write both get responses" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-half-close-pipeline")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let raw = raw_connect(port)?
+                    raw_send_str(raw, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\nGET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    raw_shutdown_write(raw)?
+                    let out = raw_finish(raw)?
+                    let first: Option<u64> = try { Option.Some(out.find_from("HTTP/1.1 200", 0u64)?) } catch { _ => Option.None }
+                    let second: Option<u64> = try { Option.Some(out.find_from("HTTP/1.1 200", 12u64)?) } catch { _ => Option.None }
+                    assert first is Option.Some(_)
+                    assert second is Option.Some(_)
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
+test "http/real-server-poll-disconnect: closed waiters release poll slots" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-poll-disconnect")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let tok = board.store_board.create_token(admin.id, "2026-01-01T00:00:00Z")?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let socks: Vec<i32> = []
+                    for _ in 0..board.http.MAX_OPEN_POLLS {
+                        socks.push(raw_open(port, "GET", "/v1/bus/read?recipient=bob&after=0&wait=30", "", tok.clone())?)
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000i64 })
+                    let capped = raw_ask(port, "GET", "/v1/bus/read?recipient=bob&after=0&wait=1", "", tok.clone())?
+                    assert capped.contains("429") && capped.contains("too_many_polls")
+                    for raw in socks { raw_close(raw) }
+                    let answer = ""
+                    let tries: u64 = 0u64
+                    while tries < 20u64 {
+                        answer = raw_ask(port, "GET", "/v1/bus/read?recipient=bob&after=0&wait=1", "", tok.clone())?
+                        if !answer.contains("429") { break }
+                        tries += 1u64
+                        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    }
+                    assert !answer.contains("429")
+                    assert answer.contains("HTTP/1.1 200")
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
+test "http/real-server-write-interest: a large response pending for a slow reader is registered writable" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-write-interest")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let tok = board.store_board.create_token(admin.id.clone(), "2026-01-01T00:00:00Z")?
+                let payload = std.bytes.of_str(std.text.repeat("x", 67_108_864u64))
+                let _ = board.store_assets.storage_put(admin, "alice", "big.bin", "application/octet-stream", payload, "2026-01-01T00:00:01Z")?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let raw = raw_connect(port)?
+                    raw_send_str(raw, "GET /v1/storage/alice/big.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${tok}\r\nConnection: close\r\n\r\n")?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000i64 })
+                    let t0 = std.perf.now_ns()
+                    let health = raw_ask(port, "GET", "/v1/health", "", "")?
+                    let hms = (std.perf.now_ns() - t0) / 1_000_000u64
+                    assert health.contains("200") && health.contains("\"status\":\"ok\"")
+                    assert hms < 1000u64
+                    let out = raw_finish(raw)?
+                    assert out.contains("HTTP/1.1 200")
+                    assert out.len() > 67_108_864u64
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
+priv layer PollFailClientRegister: std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if token.raw == 1u64 { fail std.sys.io(std.sys.IoKind.Invalid, "injected poll register failure") }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    ..
+}
+
+priv fn hex_digit_upper(v: u32) -> str {
+    if v < 10u32 { std.text.from_scalar(48u32 + v) } else { std.text.from_scalar(55u32 + v) }
+}
+
+priv fn hex_port(port: u16) -> str {
+    let n = port.to_u32()
+    let out = ""
+    out.push(hex_digit_upper((n >> 12u32) & 0xFu32))
+    out.push(hex_digit_upper((n >> 8u32) & 0xFu32))
+    out.push(hex_digit_upper((n >> 4u32) & 0xFu32))
+    out.push(hex_digit_upper(n & 0xFu32))
+    out
+}
+
+priv fn tcp_port_close_wait_refs(port: u16) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/net/tcp")? } catch { _ => return 9999u64 }
+    let needle = ":${hex_port(port)}"
+    let count: u64 = 0u64
+    for line in std.text.split(text, "\n") {
+        if !line.contains(needle.clone()) { continue }
+        let parts: Vec<str> = []
+        for part in std.text.split(line, " ") {
+            if !part.is_empty() { parts.push(part.clone()) }
+        }
+        if parts.len() > 3u64 && (parts[1].ends_with(needle.clone()) || parts[2].ends_with(needle.clone())) && parts[3] == "08" {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "http/real-server-error-cleanup: an accepted socket is closed when poll registration fails" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("/proc/net/tcp")? { return }
+        let t = std.r#test.TempDir.with_prefix("http-error-cleanup")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, PollFailClientRegister, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    let raw = raw_connect(port)?
+                    let finished = false
+                    let waited: u64 = 0u64
+                    while waited < 2000u64 && !finished {
+                        finished = std.tasks.Task.is_finished(srv)
+                        if !finished {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+                            waited += 50u64
+                        }
+                    }
+                    assert finished
+                    raw_close(raw)
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    assert tcp_port_close_wait_refs(port) == 0u64
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
         }
     }
 }

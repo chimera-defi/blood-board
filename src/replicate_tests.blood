@@ -1,0 +1,132 @@
+namespace board.replicate_tests;
+
+priv fn read_json(text: str, key: str) -> str {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return "" }
+    match doc.root().get(key) {
+        .Some(n) => if n.kind() == std.json.Kind.Str { n.as_str() ?? "" } else { "" },
+        .None => "",
+    }
+}
+
+test "replica/roundtrip: push snapshot with manifest and blobs, restore verifies and records base" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("replica-roundtrip")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let replica = t.join("replica")?
+        let fresh = t.join("fresh")?
+        let att_id = ""
+        let snap = ""
+        let second = ""
+        provide { sql.sqlite.Open("${data}/board.db", trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id.clone(), "2026-01-01T00:00:00Z")?
+            let _ = tok
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let _ = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: ch.id.clone(), key: "r1", body: "snapshot needle", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:01Z" })?
+            let att = board.store_assets.put_attachment(a, ch.id.clone(), "u1", "note.txt", "text/plain", "", 10u64, std.bytes.of_str("file bytes"), "2026-01-01T00:00:02Z")?
+            att_id = att.id.clone()
+            let gen = board.replicate.generation()?
+            snap = board.replicate.push_snapshot(replica.clone(), data.clone(), gen, "inst-a")?
+            assert snap.starts_with("snapshots/")
+            assert std.sys.Fs.exists("${replica}/LATEST.json")?
+            assert std.sys.Fs.exists("${replica}/${snap}")?
+            assert std.sys.Fs.exists("${replica}/blobs/${att_id}")?
+            let latest = std.sys.Fs.read_text("${replica}/LATEST.json")?
+            assert read_json(latest.clone(), "snapshot") == snap
+            let sha = read_json(latest, "sha256")
+            let bytes = std.sys.Fs.read("${replica}/${snap}")?
+            assert sha == std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+            let base = std.sys.Fs.read_text("${data}/replica-base.json")?
+            assert read_json(base, "snapshot") == snap
+            second = board.replicate.push_snapshot(replica.clone(), data.clone(), gen + 1i64, "inst-a")?
+            assert second != snap
+            assert std.sys.Fs.exists("${replica}/${second}")?
+        }
+        assert board.replicate.restore(replica.clone(), fresh.clone())?
+        assert std.sys.Fs.exists("${fresh}/board.db")?
+        let base = std.sys.Fs.read_text("${fresh}/replica-base.json")?
+        assert read_json(base, "snapshot") == second
+        let blob = std.sys.Fs.read_text("${fresh}/blobs/objects/${board.replicate.blob_rel_dir(att_id.clone())}/${att_id}")?
+        assert blob == "file bytes"
+        provide { sql.sqlite.Open("${fresh}/board.db", trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let body = sql.scalar<str>("SELECT body FROM messages WHERE request_id = 'r1'", [])?
+            assert body == "snapshot needle"
+        }
+        let refused = try { board.replicate.restore(replica.clone(), fresh.clone())?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "replica/divergence-base: newer LATEST refuses, pending own snapshot passes, corrupt restore leaves no db" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("replica-diverge")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let replica = t.join("replica")?
+        let snap = ""
+        provide { sql.sqlite.Open("${data}/board.db", trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let _ = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let gen = board.replicate.generation()?
+            snap = board.replicate.push_snapshot(replica.clone(), data.clone(), gen, "inst-a")?
+            board.replicate.check_base(replica.clone(), data.clone())?
+            let original_base = std.sys.Fs.read_text("${data}/replica-base.json")?
+            let pending_rec = "{\"snapshot\":\"snapshots/older.db\",\"pending\":${board.model.json_escape(snap)}}"
+            std.sys.Fs.write_atomic("${data}/replica-base.json", std.bytes.of_str(pending_rec))?
+            board.replicate.check_base(replica.clone(), data.clone())?
+            std.sys.Fs.write_atomic("${data}/replica-base.json", std.bytes.of_str(original_base))?
+            let latest_text = std.sys.Fs.read_text("${replica}/LATEST.json")?
+            let other = latest_text.replace(snap.clone(), "snapshots/other-writer.db")
+            std.sys.Fs.write_atomic("${replica}/LATEST.json", std.bytes.of_str(other))?
+            let diverged = try { board.replicate.check_base(replica.clone(), data.clone())?; false } catch { board.model.Error.Invalid { code, .. } => code == "REPLICA_DIVERGED", _ => false }
+            assert diverged
+            // restore refuses a corrupt snapshot and leaves no board.db behind
+            let snap_path = "${replica}/${snap}"
+            let original_snap = std.sys.Fs.read(snap_path.clone())?
+            let corrupt = original_snap.clone()
+            corrupt[0] = 0u8
+            std.sys.Fs.write_atomic(snap_path, corrupt.view_of())?
+            let cur_latest = "{\"snapshot\":${board.model.json_escape(snap.clone())},\"sha256\":\"${std.enc.hex_str(std.crypto.sha256(original_snap.view_of()))}\"}"
+            std.sys.Fs.write_atomic("${replica}/LATEST.json", std.bytes.of_str(cur_latest))?
+            let fresh = t.join("fresh")?
+            let bad = try { board.replicate.restore(replica.clone(), fresh.clone())?; false } catch { _ => true }
+            assert bad
+            assert !std.sys.Fs.exists("${fresh}/board.db")?
+        }
+    }
+}
+
+test "replica/runtime-writer-divergence: push rechecks LATEST and a fresh data dir refuses an existing replica" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("replica-runtime-diverge")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let fresh = t.join("fresh")?
+        let replica = t.join("replica")?
+        let snap = ""
+        provide { sql.sqlite.Open("${data}/board.db", trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let gen = board.replicate.generation()?
+            snap = board.replicate.push_snapshot(replica.clone(), data.clone(), gen, "inst-a")?
+        }
+        let latest_text = std.sys.Fs.read_text("${replica}/LATEST.json")?
+        let other = latest_text.replace(snap.clone(), "snapshots/other-writer.db")
+        std.sys.Fs.write_atomic("${replica}/LATEST.json", std.bytes.of_str(other))?
+        let runtime_refused = false
+        provide { sql.sqlite.Open("${data}/board.db", trusted: true, busy_ms: 30000) } {
+            let gen = board.replicate.generation()?
+            runtime_refused = try { let _ = board.replicate.push_snapshot(replica.clone(), data.clone(), gen, "inst-a")?; false } catch { board.model.Error.Invalid { code, .. } => code == "REPLICA_DIVERGED", _ => false }
+        }
+        let fresh_refused = false
+        provide { sql.sqlite.Open("${fresh}/board.db", trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let gen = board.replicate.generation()?
+            fresh_refused = try { let _ = board.replicate.push_snapshot(replica.clone(), fresh.clone(), gen, "inst-b")?; false } catch { board.model.Error.Invalid { code, .. } => code == "REPLICA_DIVERGED", _ => false }
+        }
+        assert runtime_refused
+        assert fresh_refused
+    }
+}

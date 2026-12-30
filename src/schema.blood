@@ -461,6 +461,10 @@ pub fn rebuild_unacked_index() -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("INSERT INTO coordination_unacked(recipient, sequence, message_id) SELECT recipient, sequence, message_id FROM coordination_messages WHERE class = 'mail'", [])?
 }
 
+priv fn has_user_schema() -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'", [])? > 0
+}
+
 pub fn ensure_schema() -> () needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     configure_connection()?
     let current = sql.sqlite.Sqlite.pragma_i64("user_version")?
@@ -469,7 +473,7 @@ pub fn ensure_schema() -> () needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fai
     }
     if current < board.model.SCHEMA_VERSION {
         let target = board.model.SCHEMA_VERSION
-        if current > 0 {
+        if current > 0 || has_user_schema()? {
             let rows = sql.query_as<DbListRow>("PRAGMA database_list", [])?
             for r in rows {
                 if r.name == "main" && !r.file.is_empty() {

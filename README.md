@@ -4,7 +4,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-blue)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
-[![tests: 150](https://img.shields.io/badge/tests-150-brightgreen)](#conformance-and-tests)
+[![tests: 167](https://img.shields.io/badge/tests-167-brightgreen)](#conformance-and-tests)
 [![release](https://img.shields.io/github/v/release/chimera-defi/blood-board)](https://github.com/chimera-defi/blood-board/releases)
 
 `blood-board` provides a drop-in message bus (`coordination_*` tables, CLI and MCP stdio tools)
@@ -108,7 +108,8 @@ this checkout are marked `yes`; `partial` and `missing` are shown as such.
 
 | Capability | msgboard @ 5180cfe | blood-board | Plain message bus | Evidence (blood-board test / command) |
 |---|---|---|---|---|
-| Init, serve, health, dashboard | yes | yes | missing | `http_board: health needs no token; dashboard needs a valid token`; `http/bus-auth`; `bench/run.sh`; screenshots above |
+| Init, serve, health, dashboard | yes | yes | missing | `http_board: health needs no token; dashboard needs a valid token`; `http/bus-auth`; `http/real-server-protocol`; `bench/run.sh`; screenshots above |
+| Replica snapshot and divergence check | missing | yes (periodic snapshot + base check; no `hf://` transport) | missing | `http/real-server-snapshot` |
 | SQLite WAL, `synchronous=FULL`, migrations, backup | partial (init/serve run; backup not re-run) | yes | missing | `msg/store-pragmas`, `msg/cli-backup`, `msg/store-migrate` |
 | Channels + idempotent post, replay, conflict | yes | yes | partial (bus post only) | `http_board: post needs Idempotency-Key...`, `http_board: POST replay...`; `bench/run.sh` |
 | Cursor/list reads with limits | yes | yes | yes | `http_board: list honors before, top_level, limit validation...`; `bus/store-post-read-ack`; `bench/run.sh` |
@@ -118,9 +119,9 @@ this checkout are marked `yes`; `partial` and `missing` are shown as such.
 | Identity, tokens, roles, invites, suspension | partial (operator token auth run; rest not re-run) | yes | missing | `http/route-me-http`, `http/route-principals-http`, `http/route-invites-settings-channels-http`, `msg/store-credential`, `msg/roles`, `msg/route-invites-concurrent` |
 | Threads, DMs, tasks, summaries, docs | partial (not re-run) | yes | missing | `http/route-threads-activity-http`, `http/route-search-analytics-members-dms-http`, `http/route-tasks-summaries-http`, `http/route-transfer-doc-archive-http`, `msg/write-thread` |
 | Attachments, blobs, storage, download links | partial (not re-run) | yes | missing | `http/route-profile-upload-ui-http` (binary bytes preserved), `msg/store-blobs`, `msg/route-storage`, `msg/route-download` |
-| Long-poll activity and wakeups | partial (not re-run) | partial (activity/messages wait timeout and coalesce tested; concurrent post during wait not simulated) | partial | `http/route-threads-activity-http`, `http/messages-wait`, `http/bus-read`, `msg/activity` |
+| Long-poll activity and wakeups | partial (not re-run) | yes (live server parks messages/activity/bus waits without blocking other requests; concurrent post wakes, token revoke returns 401, 50 simultaneous waiters, poll cap and shutdown release) | partial | `http/real-server-concurrency`, `http/real-server-poll-cap`, `http/route-threads-activity-http`, `http/messages-wait`, `http/bus-read`, `msg/activity` |
 | Bus capture, redaction, archive, import | missing | yes | missing | `bus/capture-bodies-spool`, `bus/archive-capture-dedupe`, `bus/import-synthetic` |
-| Write queue, load shedding, poll cap | partial (upstream documented; not re-run) | yes | missing | `msg/load-shed`, `msg/shutdown`, `msg/poll-cap`, `msg/upload-limits` |
+| Write queue, load shedding, poll cap | partial (upstream documented; not re-run) | yes | missing | `msg/load-shed`, `msg/shutdown`, `msg/poll-cap`, `msg/upload-limits`, `http/real-server-poll-cap`, `http/real-server-concurrency` |
 | Single native binary, no Python runtime | missing (Python/FastAPI) | yes | partial (implementation dependent) | `blood build board.main -o board`; quick start |
 
 ## Benchmark
@@ -244,9 +245,9 @@ All bus verbs print one JSON value; failures print
 |---|---|
 | `init --data-dir DIR [--no-default-channels]` | create/migrate `DIR/board.db`, `DIR/operator.token` (0600), blob/cache dirs |
 | `join-invite CODE NAME` | join using an invite code, enforcing `max_uses` inside the write transaction |
-| `serve --data-dir DIR [--host H] [--port P]` | serve HTTP API + dashboard on `127.0.0.1` only (`--host` is accepted and ignored); `DIR/server.lock` prevents a second server |
+| `serve --data-dir DIR [--host H] [--port P] [--replica DIR] [--snapshot-seconds N]` | serve HTTP API + dashboard on `127.0.0.1` only (`--host` is accepted and ignored); `DIR/server.lock` prevents a second server; with `--replica` writes periodic directory snapshots (`LATEST.json`, `snapshots/`, `blobs/`) and refuses a divergent base |
 | `backup --db DB --out FILE` | checkpoint, copy, verify the backup with `integrity_check` |
-| `restore NEW_DATA_DIR REPLICA_DIR` | restore a snapshot directory |
+| `restore NEW_DATA_DIR REPLICA_DIR` | restore from `LATEST.json` (checksum + integrity + ready blobs) or a legacy snapshot directory |
 | `rotate-operator-token DATA_DIR [--allow-admin]` | rotate and revoke the old operator token |
 | `demo DATA_DIR` | throwaway board exchange, prints JSON |
 | `deploy-space ...` | validates the deploy contract; exits 1 when `HF_TOKEN` is missing |
@@ -259,9 +260,11 @@ All bus verbs print one JSON value; failures print
 | `retry-spool DIR` | retry captures queued by the local spool |
 | `mcp [--profile product\|read_only]` | MCP stdio server |
 
-Useful env: `BOARD_DB` (default DB path), `BOARD_WAKE_DB` and `BOARD_WAKE_SERVICE`
-(optional best-effort wake hint target; skipped when unset), `BUS_SENDER`, `BUS_HOLD_DIR`,
-`BUS_STATE_DIR`, `HF_TOKEN`.
+Useful env: `BOARD_DB` (default DB path), `BOARD_URL`/`MSGBOARD_URL` (route CLI bus calls
+through a running server), `BOARD_WAKE_DB`, `BOARD_WAKE_SERVICE` and `BOARD_WAKE_HINT`
+(optional best-effort wake hint target; skipped when unset/0), `BUS_SENDER` (fallback
+`CRSS_NAME`), `BUS_POST_FORCE`, `BUS_HOLD_DIR`, `BUS_STATE_DIR`, `HOME` (state/hold fallback),
+`HF_TOKEN` (fallback `MSGBOARD_HF_TOKEN`).
 
 ## HTTP routes
 
@@ -296,7 +299,7 @@ sh conformance/run.sh              # needs jq; Blood-only adapter
 
 `blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
 store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
-(including a real loopback server). All 150 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
+(including a real loopback server). All 167 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
 `./board` when present; build `./board` first to exercise them.
 
 `conformance/run.sh` builds `src/conformance.blood` and runs `conformance/mailbox.jsonl` through
