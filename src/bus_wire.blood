@@ -777,18 +777,10 @@ pub fn status_with_watch(recipient: str, now: str, watch_override: str) -> board
     let pending_handoffs: i64 = 0
     let router = wire_setting("bus_router_name", "router")?
     if !scoped || recipient == router {
-        let handoff_rows = if scoped {
-            sql.query_as<KindEvidenceRow>("SELECT m.kind, m.evidence_json FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.recipient = ?", [sql.text(recipient)])?
-        } else {
-            sql.query_as<KindEvidenceRow>("SELECT m.kind, m.evidence_json FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.recipient = ?", [sql.text(router)])?
-        }
+        // One count per waiting message: unacked, no disposition of its own.
+        let handoff_rows = sql.query_as<KindEvidenceRow>("SELECT m.kind, m.evidence_json FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND d.message_id IS NULL AND m.recipient = ?", [sql.text(router)])?
         for row in handoff_rows {
-            let no_disposition = sql.scalar_opt<i64>("SELECT 1 FROM coordination_dispositions WHERE message_id IN (SELECT message_id FROM coordination_messages WHERE kind = ? AND evidence_json = ?) LIMIT 1", [sql.text(row.kind), sql.text(row.evidence_json)])?
-            let _ = no_disposition
-            if handoff_kind(row.kind) && !has_routed_handoff_evidence(row.evidence_json) {
-                let has_disp = sql.scalar_opt<i64>("SELECT 1 FROM coordination_dispositions d JOIN coordination_messages m ON m.message_id = d.message_id AND m.recipient = d.recipient WHERE m.kind = ? AND m.evidence_json = ? LIMIT 1", [sql.text(row.kind), sql.text(row.evidence_json)])?
-                if has_disp is Option.None { pending_handoffs += 1 }
-            }
+            if handoff_kind(row.kind) && !has_routed_handoff_evidence(row.evidence_json) { pending_handoffs += 1 }
         }
     }
     let warn_json = "["

@@ -512,6 +512,19 @@ test "bus/T10-disposition: insert once unchanged and backlog categories" {
     }
 }
 
+test "bus/T12-handoffs: a disposition hides only its own message" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let now = "2026-01-01T00:00:05Z"
+            let p1 = board.store_bus.post(post_input("alice", "h1", "router", "task_handoff", "same", now)) ?
+            let _p2 = board.store_bus.post(post_input("alice", "h2", "router", "task_handoff", "same", now)) ?
+            let _ = sql.exec("INSERT INTO coordination_dispositions(message_id, recipient, disposition, reason_code, detail, job_id, created_at) VALUES(?, 'router', 'CONSUMED', 'test', '', 'job-1', '2026-01-01T00:00:06Z')", [sql.text(p1.message_id)])?
+            assert board.bus_wire.status("", now)?.body.contains("\"pending_handoffs\":1")
+        }
+    }
+}
+
 test "bus/T12-status: freshness thresholds, tracking high-water, stale cutoff, no body leak" {
     provide { std.sys.Host } {
         provide { sql.sqlite.Memory } {
