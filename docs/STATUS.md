@@ -1,6 +1,6 @@
 # blood-board feature status (2026-12-30)
 
-Test command for all rows: `blood check && blood build board.main -o board && blood test` (165 passed on Blood 0.0.26); `sh conformance/run.sh` gives `blood: 20/20 lines match`.
+Test command for all rows: `blood check && blood build board.main -o board && blood test` (166 passed on Blood 0.0.26); `sh conformance/run.sh` gives `blood: 20/20 lines match`.
 Status is per row: **done** means implemented and covered by the named passing test; **partial** means the store/rule exists and is tested but the full row (e.g. HTTP route, multi-process detail, or a specific edge) is missing or untested; **missing** means not implemented.
 
 ## 4.1 msgboard CLI, routes, data, delivery, concurrency

@@ -850,3 +850,84 @@ test "http/real-server-write-interest: a large response pending for a slow reade
         }
     }
 }
+
+priv layer PollFailClientRegister: std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if token.raw == 1u64 { fail std.sys.io(std.sys.IoKind.Invalid, "injected poll register failure") }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    ..
+}
+
+priv fn hex_digit_upper(v: u32) -> str {
+    if v < 10u32 { std.text.from_scalar(48u32 + v) } else { std.text.from_scalar(55u32 + v) }
+}
+
+priv fn hex_port(port: u16) -> str {
+    let n = port.to_u32()
+    let out = ""
+    out.push(hex_digit_upper((n >> 12u32) & 0xFu32))
+    out.push(hex_digit_upper((n >> 8u32) & 0xFu32))
+    out.push(hex_digit_upper((n >> 4u32) & 0xFu32))
+    out.push(hex_digit_upper(n & 0xFu32))
+    out
+}
+
+priv fn tcp_port_close_wait_refs(port: u16) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/net/tcp")? } catch { _ => return 9999u64 }
+    let needle = ":${hex_port(port)}"
+    let count: u64 = 0u64
+    for line in std.text.split(text, "\n") {
+        if !line.contains(needle.clone()) { continue }
+        let parts: Vec<str> = []
+        for part in std.text.split(line, " ") {
+            if !part.is_empty() { parts.push(part.clone()) }
+        }
+        if parts.len() > 3u64 && (parts[1].ends_with(needle.clone()) || parts[2].ends_with(needle.clone())) && parts[3] == "08" {
+            count += 1u64
+        }
+    }
+    count
+}
+
+test "http/real-server-error-cleanup: an accepted socket is closed when poll registration fails" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("/proc/net/tcp")? { return }
+        let t = std.r#test.TempDir.with_prefix("http-error-cleanup")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, PollFailClientRegister, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    let raw = raw_connect(port)?
+                    let finished = false
+                    let waited: u64 = 0u64
+                    while waited < 2000u64 && !finished {
+                        finished = std.tasks.Task.is_finished(srv)
+                        if !finished {
+                            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+                            waited += 50u64
+                        }
+                    }
+                    assert finished
+                    raw_close(raw)
+                    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                    assert tcp_port_close_wait_refs(port) == 0u64
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
