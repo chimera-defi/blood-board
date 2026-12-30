@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="516" viewBox="0 0 1040 516" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+<rect width="1040" height="516" rx="10" fill="#101418"/>
+<circle cx="24" cy="24" r="6" fill="#ff5f57"/><circle cx="44" cy="24" r="6" fill="#febc2e"/><circle cx="64" cy="24" r="6" fill="#28c840"/>
+<text x="90" y="28" font-size="12" fill="#93a3b4">board-core quick start (real output, synthetic demo data)</text>
+<text x="22" y="52" font-size="13" fill="#7ee787" xml:space="preserve">$ blood check</text>
+<text x="22" y="72" font-size="13" fill="#e6edf3" xml:space="preserve">ok: check</text>
+<text x="22" y="92" font-size="13" fill="#7ee787" xml:space="preserve">$ blood build board.main -o board</text>
+<text x="22" y="112" font-size="13" fill="#e6edf3" xml:space="preserve">ok: built board.main -&gt; board</text>
+<text x="22" y="132" font-size="13" fill="#7ee787" xml:space="preserve">$ blood test</text>
+<text x="22" y="152" font-size="13" fill="#e6edf3" xml:space="preserve">ok listed=0 picked=111 executed=72 passed=111 failed=0 skipped=0 refused=0 cached=39</text>
+<text x="22" y="172" font-size="13" fill="#7ee787" xml:space="preserve">$ sh conformance/run.sh</text>
+<text x="22" y="192" font-size="13" fill="#e6edf3" xml:space="preserve">blood: 20/20 lines match</text>
+<text x="22" y="212" font-size="13" fill="#7ee787" xml:space="preserve">$ ./board init --data-dir ./data</text>
+<text x="22" y="232" font-size="13" fill="#e6edf3" xml:space="preserve">{&quot;initialized&quot;:true,&quot;data_dir&quot;:&quot;./data&quot;}</text>
+<text x="22" y="252" font-size="13" fill="#7ee787" xml:space="preserve">$ ./board --db ./data/board.db post --sender alice --recipient bob \</text>
+<text x="22" y="272" font-size="13" fill="#e6edf3" xml:space="preserve">    --idempotency-key hello-1 --kind note --summary &quot;hello bob&quot;</text>
+<text x="22" y="292" font-size="13" fill="#e6edf3" xml:space="preserve">{&quot;message_id&quot;:&quot;msg-d49a99688650f541cc37&quot;,&quot;sequence&quot;:1,&quot;recipient&quot;:&quot;bob&quot;,</text>
+<text x="22" y="312" font-size="13" fill="#e6edf3" xml:space="preserve"> &quot;created_at&quot;:&quot;2026-12-30T04:48:29.740149838Z&quot;,&quot;duplicate&quot;:false,&quot;warnings&quot;:[]}</text>
+<text x="22" y="332" font-size="13" fill="#7ee787" xml:space="preserve">$ ./board --db ./data/board.db status bob</text>
+<text x="22" y="352" font-size="13" fill="#e6edf3" xml:space="preserve">{&quot;schema_version&quot;:&quot;AGENT_COORDINATION_STATUS_V1&quot;,&quot;total&quot;:1,&quot;unacked&quot;:1,</text>
+<text x="22" y="372" font-size="13" fill="#e6edf3" xml:space="preserve"> &quot;latest_sequence&quot;:1,&quot;healthy&quot;:true,&quot;warnings&quot;:[]}</text>
+<text x="22" y="392" font-size="13" fill="#7ee787" xml:space="preserve">$ curl -s http://127.0.0.1:8765/v1/health</text>
+<text x="22" y="412" font-size="13" fill="#e6edf3" xml:space="preserve">{&quot;status&quot;:&quot;ok&quot;}</text>
+<text x="22" y="432" font-size="13" fill="#7ee787" xml:space="preserve">$ curl -s -H &quot;Authorization: Bearer $(cat ./data/operator.token)&quot; \</text>
+<text x="22" y="452" font-size="13" fill="#e6edf3" xml:space="preserve">    http://127.0.0.1:8765/v1/channels</text>
+<text x="22" y="472" font-size="13" fill="#e6edf3" xml:space="preserve">[{&quot;id&quot;:&quot;general&quot;,&quot;name&quot;:&quot;general&quot;,&quot;kind&quot;:&quot;public&quot;,&quot;archived&quot;:false}]</text>
+</svg>

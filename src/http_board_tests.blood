@@ -1,0 +1,680 @@
+namespace board.http_board_tests;
+
+// Named tests for board.http_board (health, dashboard, /v1/me, /v1/channels, channel messages).
+
+priv fn req(method: str, path: str, query: str, headers_json: str, body: str, token: str) -> board.model.Request {
+    board.model.Request { method: method.clone(), path: path.clone(), query: query.clone(), headers_json: headers_json.clone(), body: body.clone(), token: token.clone() }
+}
+
+test "http_board: health needs no token; dashboard needs a valid token" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let h = board.http_board.handle(req("GET", "/v1/health", "", "{}", "", ""), "2026-01-01T00:00:00Z")?
+            assert h.status == 200
+            assert h.body == "{\"status\":\"ok\"}"
+            let no = board.http_board.handle(req("GET", "/", "", "{}", "", ""), "2026-01-01T00:00:00Z")?
+            assert no.status == 401
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let d = board.http_board.handle(req("GET", "/", "", "{\"Authorization\":\"Bearer ${tok}\"}", "", ""), "2026-01-01T00:00:00Z")?
+            assert d.status == 200
+            assert d.content_type == "text/html; charset=utf-8"
+        }
+    }
+}
+
+test "http_board: /v1/me without or with a bad token is 401; with a token returns own principal" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let none = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", ""), "2026-01-01T00:00:01Z")?
+            assert none.status == 401
+            let bad = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", "fbt_nope"), "2026-01-01T00:00:01Z")?
+            assert bad.status == 401
+            let me = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", tok), "2026-01-01T00:00:01Z")?
+            assert me.status == 200
+            assert me.body.contains("\"id\":\"${a.id}\"")
+            assert me.body.contains("\"role\":\"admin\"")
+        }
+    }
+}
+
+test "http_board: post needs Idempotency-Key, then get lists the message" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let path = "/v1/channels/${ch.id}/messages"
+            let no_key = board.http_board.handle(req("POST", path, "", "{}", "{\"body\":\"hi\"}", tok), "2026-01-01T00:00:01Z")?
+            assert no_key.status == 400
+            let posted = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"k-1\"}", "{\"body\":\"hello board\"}", tok), "2026-01-01T00:00:01Z")?
+            assert posted.status == 201
+            assert posted.body.contains("\"body\":\"hello board\"")
+            let listed = board.http_board.handle(req("GET", path, "limit=10", "{}", "", tok), "2026-01-01T00:00:02Z")?
+            assert listed.status == 200
+            assert listed.body.contains("\"body\":\"hello board\"")
+            let chans = board.http_board.handle(req("GET", "/v1/channels", "", "{}", "", tok), "2026-01-01T00:00:02Z")?
+            assert chans.body.contains("\"name\":\"general\"")
+        }
+    }
+}
+
+test "http_board: POST replay returns 200 + header, changed body 409, body fields persisted" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let path = "/v1/channels/${ch.id}/messages"
+            let first = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"k-9\"}", "{\"body\":\"root\"}", tok), "2026-01-01T00:00:01Z")?
+            assert first.status == 201
+            let ridx = first.body.find("\"id\":\"") ?? 0u64
+            let rest = first.body[ridx + 6..first.body.len()].clone()
+            let root_id = std.text.split(rest, "\"")[0].clone()
+            let posted_body = "{\"body\":\"reply body\",\"reply_to\":\"${root_id}\",\"attachments\":[{\"id\":\"a1\"}],\"progress\":{\"stage\":\"run\"},\"spin_off\":\"sp1\"}"
+            let posted = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"k-2\"}", posted_body, tok), "2026-01-01T00:00:02Z")?
+            assert posted.status == 201
+            let stored = sql.scalar<str>("SELECT reply_to || '|' || thread_id || '|' || attachments_json || '|' || progress_json || '|' || spin_off FROM messages WHERE request_id = 'k-2'", [])?
+            assert stored.contains(root_id) && stored.contains("a1") && stored.contains("stage") && stored.contains("sp1")
+            let replay = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"k-2\"}", posted_body, tok), "2026-01-01T00:00:03Z")?
+            assert replay.status == 200
+            assert replay.headers_json.contains("Idempotent-Replayed")
+            let changed = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"k-2\"}", "{\"body\":\"other\"}", tok), "2026-01-01T00:00:04Z")?
+            assert changed.status == 409
+            let bad_body = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"k-3\"}", "{\"body\":123}", tok), "2026-01-01T00:00:05Z")?
+            assert bad_body.status == 400
+        }
+    }
+}
+
+test "http_board: list honors before, top_level, limit validation and dashboard Bus filters" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let path = "/v1/channels/${ch.id}/messages"
+            let m1 = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"l1\"}", "{\"body\":\"one\"}", tok), "2026-01-01T00:00:01Z")?
+            let _m2 = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"l2\"}", "{\"body\":\"two\"}", tok), "2026-01-01T00:00:02Z")?
+            let ridx = m1.body.find("\"id\":\"") ?? 0u64
+            let rest = m1.body[ridx + 6..m1.body.len()].clone()
+            let root_id = std.text.split(rest, "\"")[0].clone()
+            let _reply = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"l3\"}", "{\"body\":\"reply\",\"reply_to\":\"${root_id}\"}", tok), "2026-01-01T00:00:03Z")?
+            let page = board.http_board.handle(req("GET", path, "limit=2", "{}", "", tok), "2026-01-01T00:00:04Z")?
+            assert page.status == 200 && page.body.contains("\"has_more\":true")
+            let before_page = board.http_board.handle(req("GET", path, "before=3&limit=10", "{}", "", tok), "2026-01-01T00:00:05Z")?
+            assert before_page.body.contains("\"seq\":1") && before_page.body.contains("\"seq\":2")
+            let top = board.http_board.handle(req("GET", path, "top_level=true&limit=10", "{}", "", tok), "2026-01-01T00:00:06Z")?
+            assert top.body.contains("\"body\":\"one\"") && !top.body.contains("\"body\":\"reply\"")
+            let over = board.http_board.handle(req("GET", path, "limit=501", "{}", "", tok), "2026-01-01T00:00:07Z")?
+            assert over.status == 422
+            let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "bd1", recipient: "bob", task_id: "", kind: "note", summary: "bus screen needle", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:08Z" })?
+            let dash = board.http_board.handle(req("GET", "/", "sender=alice&recipient=bob", "{\"Authorization\":\"Bearer ${tok}\"}", "", ""), "2026-01-01T00:00:09Z")?
+            assert dash.status == 200 && dash.body.contains("bus screen needle")
+            assert dash.body.contains("id=\"bus-table\"")
+            assert dash.body.contains("id=\"channels-table\"")
+            assert dash.body.contains("id=\"messages-table\"")
+            assert dash.body.contains("id=\"threads-table\"")
+            let chdash = board.http_board.handle(req("GET", "/", "ch_name=general&ch_kind=public", "{\"Authorization\":\"Bearer ${tok}\"}", "", ""), "2026-01-01T00:00:09Z")?
+            assert chdash.status == 200 && chdash.body.contains("general")
+            let mdash = board.http_board.handle(req("GET", "/", "msg_channel=${ch.id}&msg_q=one", "{\"Authorization\":\"Bearer ${tok}\"}", "", ""), "2026-01-01T00:00:09Z")?
+            assert mdash.status == 200 && mdash.body.contains(">one<") && !mdash.body.contains(">two<")
+            let tdash = board.http_board.handle(req("GET", "/", "th_channel=${ch.id}&th_sender=${a.id}", "{\"Authorization\":\"Bearer ${tok}\"}", "", ""), "2026-01-01T00:00:09Z")?
+            assert tdash.status == 200 && tdash.body.contains(">reply<")
+        }
+    }
+}
+
+priv fn body_id(body: str) -> str {
+    let idx = body.find("\"id\":\"") ?? 0u64
+    let rest = body[idx + 6u64..body.len()].clone()
+    std.text.split(rest, "\"")[0].clone()
+}
+
+test "http/route-me-http: me, read-all, prefs, trust and channel groups" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let me = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", tok), "2026-01-01T00:00:01Z")?
+            assert me.status == 200 && me.body.contains(a.id)
+            let all = board.http_board.handle(req("POST", "/v1/me/read-all", "", "{}", "{\"${ch.id}\":4}", tok), "2026-01-01T00:00:02Z")?
+            assert all.status == 200
+            assert sql.scalar<i64>("SELECT last_read_seq FROM channel_reads WHERE channel_id = '${ch.id}' AND principal_id = '${a.id}'", [])? == 4
+            let empty = board.http_board.handle(req("GET", "/v1/me/prefs", "", "{}", "", tok), "2026-01-01T00:00:03Z")?
+            assert empty.status == 200 && empty.body == "{}"
+            let prefs = board.http_board.handle(req("PUT", "/v1/me/prefs", "", "{}", "{\"theme\":\"dark\"}", tok), "2026-01-01T00:00:04Z")?
+            assert prefs.status == 200 && prefs.body.contains("dark")
+            let ping = board.http_board.handle(req("GET", "/v1/me/ping-trust", "", "{}", "", tok), "2026-01-01T00:00:05Z")?
+            assert ping.status == 200
+            let st = board.http_board.handle(req("PUT", "/v1/me/trusted-users/${a.id}", "", "{}", "", tok), "2026-01-01T00:00:06Z")?
+            assert st.status == 200
+            let pt = board.http_board.handle(req("GET", "/v1/me/ping-trust", "", "{}", "", tok), "2026-01-01T00:00:07Z")?
+            assert pt.body.contains(a.id)
+            let dt = board.http_board.handle(req("DELETE", "/v1/me/trusted-users/${a.id}", "", "{}", "", tok), "2026-01-01T00:00:08Z")?
+            assert dt.status == 200
+            let groups = board.http_board.handle(req("GET", "/v1/channel-groups", "", "{}", "", tok), "2026-01-01T00:00:09Z")?
+            assert groups.status == 200 && groups.body == "[]"
+            let badg = board.http_board.handle(req("PUT", "/v1/channel-groups/nope/channels/${ch.id}", "", "{}", "", tok), "2026-01-01T00:00:10Z")?
+            assert badg.status == 404
+            let _ = sql.exec("INSERT INTO channel_groups(id, name, position, created_at) VALUES('g1', 'G1', 0, '2026-01-01T00:00:00Z')", [])?
+            let moved = board.http_board.handle(req("PUT", "/v1/channel-groups/g1/channels/${ch.id}", "", "{}", "", tok), "2026-01-01T00:00:11Z")?
+            assert moved.status == 200 && moved.body.contains("moved")
+            let gl = board.http_board.handle(req("GET", "/v1/channel-groups", "", "{}", "", tok), "2026-01-01T00:00:12Z")?
+            assert gl.body.contains("G1")
+        }
+    }
+}
+
+test "http/route-principals-http: principals, presence, patch, suspend, tokens and signin" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let b = board.store_board.create_principal("bob", "user", "member", "", "2026-01-01T00:00:00Z")?
+            let btok = board.store_board.create_token(b.id, "2026-01-01T00:00:00Z")?
+            let ag = board.store_board.create_principal("tom", "agent", "reader", b.id, "2026-01-01T00:00:00Z")?
+            let list = board.http_board.handle(req("GET", "/v1/principals", "", "{}", "", atok), "2026-01-01T00:00:01Z")?
+            assert list.status == 200 && list.body.contains("bob")
+            board.store_assets.presence_put(ag, "waiting", 3, "2026-01-01T00:00:01Z")?
+            let pres = board.http_board.handle(req("GET", "/v1/presence", "", "{}", "", atok), "2026-01-01T00:00:02Z")?
+            assert pres.status == 200 && pres.body.contains("tom")
+            let denied = board.http_board.handle(req("PATCH", "/v1/principals/${a.id}", "", "{}", "{\"role\":\"admin\"}", btok), "2026-01-01T00:00:03Z")?
+            assert denied.status == 403
+            let patched = board.http_board.handle(req("PATCH", "/v1/principals/${b.id}", "", "{}", "{\"role\":\"viewer\"}", atok), "2026-01-01T00:00:04Z")?
+            assert patched.status == 200 && patched.body.contains("viewer")
+            let sus = board.http_board.handle(req("POST", "/v1/principals/${b.id}/suspend", "", "{}", "", atok), "2026-01-01T00:00:05Z")?
+            assert sus.status == 200 && sus.body.contains("\"suspended\":true")
+            let blocked = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", btok), "2026-01-01T00:00:06Z")?
+            assert blocked.status == 401
+            let slist = board.http_board.handle(req("GET", "/v1/suspended", "", "{}", "", atok), "2026-01-01T00:00:07Z")?
+            assert slist.status == 200 && slist.body.contains("bob")
+            let uns = board.http_board.handle(req("POST", "/v1/principals/${b.id}/unsuspend", "", "{}", "", atok), "2026-01-01T00:00:08Z")?
+            assert uns.status == 200
+            let back = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", btok), "2026-01-01T00:00:09Z")?
+            assert back.status == 200
+            let rot = board.http_board.handle(req("POST", "/v1/principals/${b.id}/token", "", "{}", "", atok), "2026-01-01T00:00:10Z")?
+            assert rot.status == 201 && rot.body.contains("fbt_")
+            let old = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", btok), "2026-01-01T00:00:11Z")?
+            assert old.status == 401
+            let idx = rot.body.find("\"token\":\"") ?? 0u64
+            let ntok = std.text.split(rot.body[idx + 9u64..rot.body.len()].clone(), "\"")[0].clone()
+            let newok = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", ntok.clone()), "2026-01-01T00:00:12Z")?
+            assert newok.status == 200
+            let signin = board.http_board.handle(req("POST", "/v1/signin-link", "", "{}", "{\"principal_id\":\"${b.id}\"}", atok), "2026-01-01T00:00:13Z")?
+            assert signin.status == 200 && signin.body.contains("fbt_")
+            let cid = sql.scalar<str>("SELECT id FROM credentials WHERE principal_id = '${b.id}' AND revoked_at IS NULL LIMIT 1", [])?
+            let rev = board.http_board.handle(req("DELETE", "/v1/tokens/${cid}", "", "{}", "", atok), "2026-01-01T00:00:14Z")?
+            assert rev.status == 200
+            let revoked = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", ntok), "2026-01-01T00:00:15Z")?
+            assert revoked.status == 401
+        }
+    }
+}
+
+test "http/route-invites-settings-channels-http: invites, join, settings, channels and message get" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let b = board.store_board.create_principal("bob", "user", "member", "", "2026-01-01T00:00:00Z")?
+            let btok = board.store_board.create_token(b.id, "2026-01-01T00:00:00Z")?
+            let settings = board.http_board.handle(req("GET", "/v1/settings", "", "{}", "", atok), "2026-01-01T00:00:01Z")?
+            assert settings.status == 200 && settings.body.contains("allow_private_channels")
+            let patch = board.http_board.handle(req("PATCH", "/v1/settings", "", "{}", "{\"allow_private_channels\":false}", atok), "2026-01-01T00:00:02Z")?
+            assert patch.status == 200 && patch.body.contains("false")
+            let privc = board.http_board.handle(req("POST", "/v1/channels", "", "{}", "{\"name\":\"secret\",\"kind\":\"private\"}", btok), "2026-01-01T00:00:03Z")?
+            assert privc.status == 403
+            let _ = board.http_board.handle(req("PATCH", "/v1/settings", "", "{}", "{\"allow_private_channels\":true}", atok), "2026-01-01T00:00:04Z")?
+            let made = board.http_board.handle(req("POST", "/v1/channels", "", "{}", "{\"name\":\"general\",\"description\":\"General\",\"kind\":\"public\",\"post_mode\":\"normal\"}", atok), "2026-01-01T00:00:05Z")?
+            assert made.status == 201 && made.body.contains("general")
+            let cid = body_id(made.body)
+            let list = board.http_board.handle(req("GET", "/v1/channels", "", "{}", "", btok), "2026-01-01T00:00:06Z")?
+            assert list.status == 200 && list.body.contains(cid)
+            let post = board.http_board.handle(req("POST", "/v1/channels/${cid}/messages", "", "{\"Idempotency-Key\":\"gm1\"}", "{\"body\":\"hello message\"}", atok), "2026-01-01T00:00:07Z")?
+            assert post.status == 201
+            let mid = body_id(post.body)
+            let got = board.http_board.handle(req("GET", "/v1/messages/${mid}", "", "{}", "", btok), "2026-01-01T00:00:08Z")?
+            assert got.status == 200 && got.body.contains("hello message")
+            let pch = board.store_board.create_channel(a, "private", "", "private", "normal", "2026-01-01T00:00:08Z")?
+            let pm = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: pch.id.clone(), key: "pm1", body: "hidden", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:08Z" })?
+            let hidd = board.http_board.handle(req("GET", "/v1/messages/${pm.id}", "", "{}", "", btok), "2026-01-01T00:00:09Z")?
+            assert hidd.status == 404
+            let inv = board.http_board.handle(req("POST", "/v1/invites", "", "{}", "{\"role\":\"member\",\"max_uses\":1}", atok), "2026-01-01T00:00:10Z")?
+            assert inv.status == 201 && inv.body.contains("code")
+            let cidx = (inv.body.find("\"code\":\"") ?? 0u64) + 8u64
+            let code = std.text.split(inv.body[cidx..inv.body.len()].clone(), "\"")[0].clone()
+            let invs = board.http_board.handle(req("GET", "/v1/invites", "", "{}", "", atok), "2026-01-01T00:00:11Z")?
+            assert invs.status == 200 && invs.body.contains("max_uses")
+            let invid = sql.scalar<str>("SELECT id FROM invites LIMIT 1", [])?
+            let jget = board.http_board.handle(req("GET", "/v1/join/${code}", "", "{}", "", ""), "2026-01-01T00:00:12Z")?
+            assert jget.status == 200 && jget.body.contains("valid")
+            let join = board.http_board.handle(req("POST", "/v1/join", "", "{}", "{\"code\":\"${code}\",\"name\":\"newbie\"}", ""), "2026-01-01T00:00:13Z")?
+            assert join.status == 201 && join.body.contains("fbt_")
+            let second = board.http_board.handle(req("POST", "/v1/join", "", "{}", "{\"code\":\"${code}\",\"name\":\"other\"}", ""), "2026-01-01T00:00:14Z")?
+            assert second.status == 429
+            let dinv = board.http_board.handle(req("DELETE", "/v1/invites/${invid}", "", "{}", "", atok), "2026-01-01T00:00:15Z")?
+            assert dinv.status == 200
+        }
+    }
+}
+
+test "http/route-transfer-doc-archive-http: export/import, doc versions, info patch archive delete" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let src = board.store_board.create_channel(a, "src", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let dst = board.store_board.create_channel(a, "dst", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let _ = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: src.id.clone(), key: "s1", body: "one", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:01Z" })?
+            let doc = board.http_board.handle(req("PUT", "/v1/channels/${src.id}/doc", "", "{}", "{\"body\":\"doc one\",\"base_version\":0}", atok), "2026-01-01T00:00:02Z")?
+            assert doc.status == 200 && doc.body.contains("\"version\":1")
+            let stale = board.http_board.handle(req("PUT", "/v1/channels/${src.id}/doc", "", "{}", "{\"body\":\"stale\",\"base_version\":0}", atok), "2026-01-01T00:00:03Z")?
+            assert stale.status == 409
+            let gdoc = board.http_board.handle(req("GET", "/v1/channels/${src.id}/doc", "", "{}", "", atok), "2026-01-01T00:00:04Z")?
+            assert gdoc.status == 200 && gdoc.body.contains("doc one")
+            let vers = board.http_board.handle(req("GET", "/v1/channels/${src.id}/doc/versions", "", "{}", "", atok), "2026-01-01T00:00:05Z")?
+            assert vers.status == 200 && vers.body.contains("\"version\":1")
+            let v1 = board.http_board.handle(req("GET", "/v1/channels/${src.id}/doc/versions/1", "", "{}", "", atok), "2026-01-01T00:00:06Z")?
+            assert v1.status == 200 && v1.body.contains("doc one")
+            let exp = board.http_board.handle(req("GET", "/v1/channels/${src.id}/export", "", "{}", "", atok), "2026-01-01T00:00:07Z")?
+            assert exp.status == 200 && exp.body.contains("board_channel_export_v1")
+            let dry = board.http_board.handle(req("POST", "/v1/channels/${dst.id}/import", "dry_run=1", "{}", exp.body.clone(), atok), "2026-01-01T00:00:08Z")?
+            assert dry.status == 200 && dry.body.contains("\"ok\":true")
+            let imp = board.http_board.handle(req("POST", "/v1/channels/${dst.id}/import", "", "{}", exp.body.clone(), atok), "2026-01-01T00:00:09Z")?
+            assert imp.status == 200 && imp.body.contains("\"messages\":1")
+            let blocked = board.http_board.handle(req("POST", "/v1/channels/${dst.id}/import", "dry_run=1", "{}", exp.body.clone(), atok), "2026-01-01T00:00:10Z")?
+            assert blocked.status == 200 && blocked.body.contains("target_not_empty")
+            let info = board.http_board.handle(req("GET", "/v1/channels/${src.id}/info", "", "{}", "", atok), "2026-01-01T00:00:11Z")?
+            assert info.status == 200 && info.body.contains("src")
+            let patched = board.http_board.handle(req("PATCH", "/v1/channels/${src.id}", "", "{}", "{\"name\":\"renamed\"}", atok), "2026-01-01T00:00:12Z")?
+            assert patched.status == 200 && patched.body.contains("renamed")
+            let arch = board.http_board.handle(req("POST", "/v1/channels/${src.id}/archive", "", "{}", "{\"archived\":true}", atok), "2026-01-01T00:00:13Z")?
+            assert arch.status == 200 && arch.body.contains("\"archived\":true")
+            let blocked_post = board.http_board.handle(req("POST", "/v1/channels/${src.id}/messages", "", "{\"Idempotency-Key\":\"a1\"}", "{\"body\":\"no\"}", atok), "2026-01-01T00:00:14Z")?
+            assert blocked_post.status == 409
+            let hist = board.http_board.handle(req("GET", "/v1/channels/${src.id}/messages", "", "{}", "", atok), "2026-01-01T00:00:15Z")?
+            assert hist.status == 200 && hist.body.contains("one")
+            let noc = board.http_board.handle(req("DELETE", "/v1/channels/${dst.id}", "", "{}", "", atok), "2026-01-01T00:00:16Z")?
+            assert noc.status == 400
+            let del = board.http_board.handle(req("DELETE", "/v1/channels/${dst.id}", "confirm=dst", "{}", "", atok), "2026-01-01T00:00:17Z")?
+            assert del.status == 200
+            let gone = board.http_board.handle(req("GET", "/v1/channels/${dst.id}/info", "", "{}", "", atok), "2026-01-01T00:00:18Z")?
+            assert gone.status == 404
+        }
+    }
+}
+
+test "http/route-threads-activity-http: subscriptions, me threads, read markers, activity wait, delivery ack 404" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let b = board.store_board.create_principal("bob", "user", "member", "", "2026-01-01T00:00:00Z")?
+            let btok = board.store_board.create_token(b.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let root = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: ch.id.clone(), key: "r1", body: "root", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:01Z" })?
+            let reply = board.store_board.post_message(b, board.model.MessageInput { sender: b.id.clone(), channel_id: ch.id.clone(), key: "r2", body: "reply", reply_to: root.id.clone(), attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:02Z" })?
+            let putsub = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/threads/${root.id}/subscription", "", "{}", "{\"subscribed\":true}", btok), "2026-01-01T00:00:03Z")?
+            assert putsub.status == 200
+            let getsub = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/threads/${root.id}/subscription", "", "{}", "", btok), "2026-01-01T00:00:04Z")?
+            assert getsub.status == 200 && getsub.body.contains(root.id) && getsub.body.contains("true")
+            let subs = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/thread-subscriptions", "roots=${root.id}", "{}", "", btok), "2026-01-01T00:00:05Z")?
+            assert subs.status == 200 && subs.body.contains(root.id)
+            let tread = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/threads/${root.id}/read", "", "{}", "{\"seq\":2}", btok), "2026-01-01T00:00:06Z")?
+            assert tread.status == 200
+            assert sql.scalar<i64>("SELECT last_read_seq FROM thread_reads WHERE channel_id = '${ch.id}' AND thread_id = '${root.id}' AND principal_id = '${b.id}'", [])? == 2
+            let pin = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/threads/${root.id}/pin", "", "{}", "", btok), "2026-01-01T00:00:07Z")?
+            assert pin.status == 200
+            let meth = board.http_board.handle(req("GET", "/v1/me/threads", "summary=true", "{}", "", btok), "2026-01-01T00:00:08Z")?
+            assert meth.status == 200 && meth.body.contains(root.id) && meth.body.contains("reply")
+            let unpin = board.http_board.handle(req("DELETE", "/v1/channels/${ch.id}/threads/${root.id}/pin", "", "{}", "", btok), "2026-01-01T00:00:09Z")?
+            assert unpin.status == 200
+            let pdel = board.http_board.handle(req("PUT", "/v1/me/pin-delegates/${a.id}", "", "{}", "", btok), "2026-01-01T00:00:10Z")?
+            assert pdel.status == 200
+            let dlist = board.http_board.handle(req("GET", "/v1/me/pin-delegates", "", "{}", "", btok), "2026-01-01T00:00:11Z")?
+            assert dlist.status == 200 && dlist.body.contains(a.id)
+            let ddel = board.http_board.handle(req("DELETE", "/v1/me/pin-delegates/${a.id}", "", "{}", "", btok), "2026-01-01T00:00:12Z")?
+            assert ddel.status == 200
+            let cread = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/read", "", "{}", "{\"seq\":2}", btok), "2026-01-01T00:00:13Z")?
+            assert cread.status == 200
+            assert sql.scalar<i64>("SELECT last_read_seq FROM channel_reads WHERE channel_id = '${ch.id}' AND principal_id = '${b.id}'", [])? == 2
+            let act = board.http_board.handle(req("GET", "/v1/activity", "", "{}", "", atok), "2026-01-01T00:00:14Z")?
+            assert act.status == 200 && act.body.contains("reply") && act.body.contains("\"reason\":\"reply\"")
+            let bad = board.http_board.handle(req("GET", "/v1/activity", "unread=true&after=${reply.id}", "{}", "", atok), "2026-01-01T00:00:15Z")?
+            assert bad.status == 400
+            let coal_t0 = std.perf.now_ns()
+            let coalesced = board.http_board.handle(req("GET", "/v1/activity", "wait=1", "{}", "", atok), "2026-01-01T00:00:15Z")?
+            let coal_ms = (std.perf.now_ns() - coal_t0) / 1_000_000u64
+            assert coalesced.status == 200 && coal_ms >= 1400u64
+            let waited_t0 = std.perf.now_ns()
+            let waited = board.http_board.handle(req("GET", "/v1/activity", "wait=1&after=${reply.id}", "{}", "", atok), "2026-01-01T00:00:16Z")?
+            let waited_ms = (std.perf.now_ns() - waited_t0) / 1_000_000u64
+            assert waited.status == 200 && waited.body.contains("\"items\":[]") && waited_ms >= 800u64
+            let ack = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages/${root.id}/ack", "", "{}", "{}", atok), "2026-01-01T00:00:17Z")?
+            assert ack.status == 404
+            let ack2 = board.http_board.handle(req("POST", "/v1/messages/${root.id}/ack", "", "{}", "{}", atok), "2026-01-01T00:00:18Z")?
+            assert ack2.status == 404
+            board.store_board.revoke_token(sql.scalar<str>("SELECT id FROM credentials WHERE principal_id = '${a.id}' AND revoked_at IS NULL LIMIT 1", [])?, "2026-01-01T00:00:19Z")?
+            let revoked_wait = board.http_board.handle(req("GET", "/v1/activity", "wait=1", "{}", "", atok), "2026-01-01T00:00:20Z")?
+            assert revoked_wait.status == 401
+        }
+    }
+}
+
+test "http/messages-wait: GET channel messages long-poll timeout, before conflict and revoked token" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let m = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: ch.id.clone(), key: "w1", body: "one", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:01Z" })?
+            let t0 = std.perf.now_ns()
+            let waited = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/messages", "wait=1&after=${m.seq}", "{}", "", atok), "2026-01-01T00:00:02Z")?
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            assert waited.status == 200 && waited.body.contains("\"items\":[]") && elapsed_ms >= 800u64
+            let bad = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/messages", "wait=1&before=1", "{}", "", atok), "2026-01-01T00:00:03Z")?
+            assert bad.status == 400
+            board.store_board.revoke_token(sql.scalar<str>("SELECT id FROM credentials WHERE principal_id = '${a.id}' AND revoked_at IS NULL LIMIT 1", [])?, "2026-01-01T00:00:04Z")?
+            let denied = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/messages", "wait=1&after=${m.seq}", "{}", "", atok), "2026-01-01T00:00:05Z")?
+            assert denied.status == 401
+        }
+    }
+}
+
+test "http/route-search-analytics-members-dms-http: search, analytics, members and DMs" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let b = board.store_board.create_principal("bob", "user", "member", "", "2026-01-01T00:00:00Z")?
+            let btok = board.store_board.create_token(b.id, "2026-01-01T00:00:00Z")?
+            let g = board.store_board.create_principal("guest", "user", "guest", "", "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let privc = board.store_board.create_channel(a, "secret", "", "private", "normal", "2026-01-01T00:00:00Z")?
+            let _ = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: ch.id.clone(), key: "s1", body: "needle public", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:01Z" })?
+            let _ = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: privc.id.clone(), key: "s2", body: "needle hidden", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:02Z" })?
+            let srch = board.http_board.handle(req("GET", "/v1/search", "q=needle", "{}", "", btok), "2026-01-01T00:00:03Z")?
+            assert srch.status == 200 && srch.body.contains("needle public") && !srch.body.contains("needle hidden")
+            let denied = board.http_board.handle(req("GET", "/v1/analytics", "days=7", "{}", "", btok), "2026-01-01T00:00:04Z")?
+            assert denied.status == 403
+            let zero = board.http_board.handle(req("GET", "/v1/analytics", "days=0", "{}", "", atok), "2026-01-01T00:00:05Z")?
+            assert zero.status == 422
+            let an = board.http_board.handle(req("GET", "/v1/analytics", "days=7&from=2020-01-01T00:00:00Z&to=2030-01-01T00:00:00Z", "{}", "", atok), "2026-01-01T00:00:06Z")?
+            assert an.status == 200 && an.body.contains("totals") && an.body.contains("response_times") && an.body.contains("health")
+            let mem = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/members", "", "{}", "", btok), "2026-01-01T00:00:07Z")?
+            assert mem.status == 200 && mem.body.contains(a.id)
+            let mc = board.http_board.handle(req("GET", "/v1/mention-candidates", "channel_id=${ch.id}&prefix=b", "{}", "", atok), "2026-01-01T00:00:08Z")?
+            assert mc.status == 200
+            board.http_board.handle(req("POST", "/v1/channels/${ch.id}/members", "", "{}", "{\"principal_id\":\"${g.id}\"}", atok), "2026-01-01T00:00:09Z")?
+            let mem2 = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/members", "", "{}", "", atok), "2026-01-01T00:00:10Z")?
+            assert mem2.body.contains(g.id)
+            board.http_board.handle(req("DELETE", "/v1/channels/${ch.id}/members/${g.id}", "", "{}", "", atok), "2026-01-01T00:00:11Z")?
+            let mem3 = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/members", "", "{}", "", atok), "2026-01-01T00:00:12Z")?
+            assert !mem3.body.contains(g.id)
+            let dm1 = board.http_board.handle(req("POST", "/v1/dms", "", "{}", "{\"with\":\"${b.id}\"}", atok), "2026-01-01T00:00:13Z")?
+            assert dm1.status == 201
+            let dmid = body_id(dm1.body)
+            let dm2 = board.http_board.handle(req("POST", "/v1/dms", "", "{}", "{\"with\":\"${b.id}\"}", atok), "2026-01-01T00:00:14Z")?
+            assert dm2.status == 200 && body_id(dm2.body) == dmid
+            let hid = board.http_board.handle(req("PUT", "/v1/dms/${dmid}/hidden", "", "{}", "", atok), "2026-01-01T00:00:15Z")?
+            assert hid.status == 200
+            let unhid = board.http_board.handle(req("DELETE", "/v1/dms/${dmid}/hidden", "", "{}", "", atok), "2026-01-01T00:00:16Z")?
+            assert unhid.status == 200
+        }
+    }
+}
+
+test "http/route-tasks-summaries-http: task workflow and summary request/result/spin-off" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let tom = board.store_board.create_principal("tom", "agent", "reader", a.id, "2026-01-01T00:00:00Z")?
+            let ttok = board.store_board.create_token(tom.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let up = board.http_board.handle(req("PUT", "/v1/tasks/items/by-key/k1", "", "{}", "{\"channel_id\":\"${ch.id}\",\"title\":\"Task one\"}", ttok), "2026-01-01T00:00:01Z")?
+            assert up.status == 200 && up.body.contains("Task one")
+            let tid = body_id(up.body)
+            let list = board.http_board.handle(req("GET", "/v1/tasks", "channel_id=${ch.id}", "{}", "", atok), "2026-01-01T00:00:02Z")?
+            assert list.status == 200 && list.body.contains(tid)
+            let get = board.http_board.handle(req("GET", "/v1/tasks/items/${tid}", "", "{}", "", atok), "2026-01-01T00:00:03Z")?
+            assert get.status == 200 && get.body.contains("Task one")
+            let unread = board.http_board.handle(req("GET", "/v1/tasks/unread", "", "{}", "", atok), "2026-01-01T00:00:04Z")?
+            assert unread.status == 200 && unread.body.contains("\"unread\":1")
+            let read = board.http_board.handle(req("POST", "/v1/tasks/read", "", "{}", "{\"ids\":[\"${tid}\"]}", atok), "2026-01-01T00:00:05Z")?
+            assert read.status == 200 && read.body.contains("\"unread\":0")
+            let ans = board.http_board.handle(req("POST", "/v1/tasks/items/${tid}/actions", "", "{\"Idempotency-Key\":\"ans1\"}", "{\"action\":\"answer\",\"body\":\"done here\"}", atok), "2026-01-01T00:00:06Z")?
+            assert ans.status == 200 && ans.body.contains("closed")
+            let replay = board.http_board.handle(req("POST", "/v1/tasks/items/${tid}/actions", "", "{\"Idempotency-Key\":\"ans1\"}", "{\"action\":\"answer\",\"body\":\"done here\"}", atok), "2026-01-01T00:00:07Z")?
+            assert replay.status == 200 && body_id(replay.body) == tid
+            let mv = board.http_board.handle(req("POST", "/v1/tasks/items/${tid}/move", "", "{}", "{\"sort_order\":5}", atok), "2026-01-01T00:00:08Z")?
+            assert mv.status == 200
+            let agents = board.http_board.handle(req("GET", "/v1/summary-agents", "", "{}", "", atok), "2026-01-01T00:00:09Z")?
+            assert agents.status == 200 && agents.body.contains(tom.id)
+            let sreq = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/threads/t1/summaries", "", "{}", "{\"agent_id\":\"${tom.id}\"}", atok), "2026-01-01T00:00:10Z")?
+            assert sreq.status == 201 && sreq.body.contains("PENDING")
+            let srid = body_id(sreq.body)
+            let gsr = board.http_board.handle(req("GET", "/v1/summary-requests/${srid}", "", "{}", "", atok), "2026-01-01T00:00:11Z")?
+            assert gsr.status == 200 && gsr.body.contains("PENDING")
+            let res = board.http_board.handle(req("POST", "/v1/summary-requests/${srid}/result", "", "{}", "{\"body\":\"the summary\"}", ttok), "2026-01-01T00:00:12Z")?
+            assert res.status == 200 && res.body.contains("the summary")
+            let gready = board.http_board.handle(req("GET", "/v1/summary-requests/${srid}", "", "{}", "", atok), "2026-01-01T00:00:13Z")?
+            assert gready.status == 200 && gready.body.contains("READY")
+            let sums = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/threads/t1/summaries", "", "{}", "", atok), "2026-01-01T00:00:14Z")?
+            assert sums.status == 200 && sums.body.contains("the summary")
+            let m = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: ch.id.clone(), key: "sp1", body: "spin me", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:15Z" })?
+            let pspin = board.http_board.handle(req("PATCH", "/v1/messages/${m.id}/spin-off", "", "{}", "{\"spin_off\":\"t1\"}", atok), "2026-01-01T00:00:16Z")?
+            assert pspin.status == 200 && pspin.body.contains("t1")
+            let _ = sql.exec("UPDATE messages SET thread_id = 't1' WHERE id = '${m.id}'", [])?
+            let spins = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/threads/t1/spin-offs", "", "{}", "", atok), "2026-01-01T00:00:17Z")?
+            assert spins.status == 200 && spins.body.contains(m.id)
+            let dreq = board.http_board.handle(req("DELETE", "/v1/summary-requests/${srid}", "", "{}", "", atok), "2026-01-01T00:00:18Z")?
+            assert dreq.status == 200
+        }
+    }
+}
+
+test "http/route-message-actions-http: edit, reactions, progress, pins cap and delete revisions" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let post = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages", "", "{\"Idempotency-Key\":\"ma1\"}", "{\"body\":\"original\"}", atok), "2026-01-01T00:00:01Z")?
+            let mid = body_id(post.body)
+            let ed = board.http_board.handle(req("PATCH", "/v1/channels/${ch.id}/messages/${mid}", "", "{}", "{\"body\":\"edited\"}", atok), "2026-01-01T00:00:02Z")?
+            assert ed.status == 200 && ed.body.contains("edited") && ed.body.contains("\"edit_rev\":1")
+            board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/messages/${mid}/reactions/+1", "", "{}", "", atok), "2026-01-01T00:00:03Z")?
+            let rx = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/messages/${mid}/reactions", "", "{}", "", atok), "2026-01-01T00:00:04Z")?
+            assert rx.status == 200 && rx.body.contains("+1")
+            board.http_board.handle(req("DELETE", "/v1/channels/${ch.id}/messages/${mid}/reactions/+1", "", "{}", "", atok), "2026-01-01T00:00:05Z")?
+            let rx2 = board.http_board.handle(req("GET", "/v1/messages/${mid}/reactions", "", "{}", "", atok), "2026-01-01T00:00:06Z")?
+            assert rx2.status == 200 && !rx2.body.contains("+1")
+            let mrx = board.http_board.handle(req("PUT", "/v1/messages/${mid}/reactions/like", "", "{}", "", atok), "2026-01-01T00:00:06Z")?
+            assert mrx.status == 200
+            let mrxlist = board.http_board.handle(req("GET", "/v1/messages/${mid}/reactions", "", "{}", "", atok), "2026-01-01T00:00:06Z")?
+            assert mrxlist.status == 200 && mrxlist.body.contains("like")
+            let mrxdel = board.http_board.handle(req("DELETE", "/v1/messages/${mid}/reactions/like", "", "{}", "", atok), "2026-01-01T00:00:06Z")?
+            assert mrxdel.status == 200
+            let mrxlist2 = board.http_board.handle(req("GET", "/v1/messages/${mid}/reactions", "", "{}", "", atok), "2026-01-01T00:00:06Z")?
+            assert mrxlist2.status == 200 && !mrxlist2.body.contains("like")
+            let pr = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/messages/${mid}/progress", "", "{}", "{\"state\":\"running\"}", atok), "2026-01-01T00:00:07Z")?
+            assert pr.status == 200 && pr.body.contains("running")
+            let pl = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages/${mid}/progress/log", "", "{}", "{\"step\":1}", atok), "2026-01-01T00:00:08Z")?
+            assert pl.status == 200
+            let pdel = board.http_board.handle(req("DELETE", "/v1/channels/${ch.id}/messages/${mid}/progress", "", "{}", "", atok), "2026-01-01T00:00:09Z")?
+            assert pdel.status == 200 && pdel.body.contains("\"progress_json\":\"{}\"")
+            let mpr = board.http_board.handle(req("PUT", "/v1/messages/${mid}/progress", "", "{}", "{\"state\":\"waiting\"}", atok), "2026-01-01T00:00:09Z")?
+            assert mpr.status == 200 && mpr.body.contains("waiting")
+            let mpl = board.http_board.handle(req("POST", "/v1/messages/${mid}/progress/log", "", "{}", "{\"step\":2}", atok), "2026-01-01T00:00:09Z")?
+            assert mpl.status == 200
+            let mpdel = board.http_board.handle(req("DELETE", "/v1/messages/${mid}/progress", "", "{}", "", atok), "2026-01-01T00:00:09Z")?
+            assert mpdel.status == 200 && mpdel.body.contains("\"progress_json\":\"{}\"")
+            let pin = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/pins/${mid}", "", "{}", "", atok), "2026-01-01T00:00:10Z")?
+            assert pin.status == 200
+            let pins = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/pins", "", "{}", "", atok), "2026-01-01T00:00:11Z")?
+            assert pins.status == 200 && pins.body.contains(mid)
+            board.http_board.handle(req("DELETE", "/v1/channels/${ch.id}/pins/${mid}", "", "{}", "", atok), "2026-01-01T00:00:12Z")?
+            let pin_body = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/pins", "", "{}", "{\"message_id\":\"${mid}\"}", atok), "2026-01-01T00:00:12Z")?
+            assert pin_body.status == 200
+            let pins_body = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/pins", "", "{}", "", atok), "2026-01-01T00:00:12Z")?
+            assert pins_body.status == 200 && pins_body.body.contains(mid)
+            let unpin_body = board.http_board.handle(req("DELETE", "/v1/channels/${ch.id}/pins/${mid}", "", "{}", "", atok), "2026-01-01T00:00:12Z")?
+            assert unpin_body.status == 200
+            let i: i64 = 0i64
+            while i < 51i64 {
+                let p = board.store_board.post_message(a, board.model.MessageInput { sender: a.id.clone(), channel_id: ch.id.clone(), key: "cap${i}", body: "m${i}", reply_to: "", attachments_json: "[]", progress_json: "{}", spin_off: "", at: "2026-01-01T00:00:12Z" })?
+                let r = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/pins/${p.id}", "", "{}", "", atok), "2026-01-01T00:00:13Z")?
+                if i < 50i64 { assert r.status == 200 } else { assert r.status == 429 }
+                i = i + 1i64
+            }
+            let revs = board.http_board.handle(req("GET", "/v1/channels/${ch.id}/messages/${mid}/revisions", "", "{}", "", atok), "2026-01-01T00:00:14Z")?
+            assert revs.status == 200 && revs.body.contains("original")
+            let del = board.http_board.handle(req("DELETE", "/v1/channels/${ch.id}/messages/${mid}", "", "{}", "", atok), "2026-01-01T00:00:15Z")?
+            assert del.status == 200
+            let gone = board.http_board.handle(req("GET", "/v1/messages/${mid}", "", "{}", "", atok), "2026-01-01T00:00:16Z")?
+            assert gone.status == 404
+        }
+    }
+}
+
+test "http/route-profile-upload-ui-http: avatar pattern upload attachments and UI assets" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-board-assets")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let av = board.http_board.handle(req("PUT", "/v1/principals/${a.id}/avatar", "", "{}", "PNGDATA", atok), "2026-01-01T00:00:01Z")?
+            assert av.status == 200 && av.body.contains("\"avatar_version\":1")
+            let ag = board.http_board.handle(req("GET", "/v1/principals/${a.id}/avatar", "", "{}", "", atok), "2026-01-01T00:00:02Z")?
+            assert ag.status == 200 && ag.content_type == "image/png" && ag.body == "PNGDATA"
+            let raw_av = std.bytes.Bytes.new()
+            raw_av.push_byte(0x80u8)
+            raw_av.push_byte(0xffu8)
+            let _ = board.store_assets.put_avatar(a, a.id.clone(), "image/png", raw_av.into_vec(), "2026-01-01T00:00:02Z")?
+            let ag_bin = board.http_board.handle(req("GET", "/v1/principals/${a.id}/avatar", "", "{}", "", atok), "2026-01-01T00:00:02Z")?
+            assert ag_bin.status == 200 && ag_bin.content_type == "image/png"
+            match ag_bin.body_bytes {
+                Option.Some(b) => assert b.len() == 2u64 && b[0] == 128u8 && b[1] == 255u8,
+                Option.None => assert false,
+            }
+            let ag_bin2 = board.http_board.handle(req("GET", "/v1/principals/${a.id}/avatar", "", "{}", "", atok), "2026-01-01T00:00:02Z")?
+            match board.http.to_http_response(ag_bin2).body {
+                http.Body.Bytes(b) => assert b.len() == 2u64 && b[0] == 128u8 && b[1] == 255u8,
+                _ => assert false,
+            }
+            let svg = board.http_board.handle(req("PUT", "/v1/principals/${a.id}/avatar", "", "{}", "<svg/>", atok), "2026-01-01T00:00:03Z")?
+            assert svg.status == 400
+            let pn = board.http_board.handle(req("PUT", "/v1/principals/${a.id}/pattern", "", "{}", "{\"pattern\":{\"color\":\"red\"}}", atok), "2026-01-01T00:00:04Z")?
+            assert pn.status == 200
+            let prof = board.http_board.handle(req("GET", "/v1/principals/${a.id}/profile", "", "{}", "", atok), "2026-01-01T00:00:05Z")?
+            assert prof.status == 200 && prof.body.contains("red")
+            let dav = board.http_board.handle(req("DELETE", "/v1/principals/${a.id}/avatar", "", "{}", "", atok), "2026-01-01T00:00:06Z")?
+            assert dav.status == 200
+            let up = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/attachments/u1", "", "{\"X-Filename\":\"a.txt\"}", "hello", atok), "2026-01-01T00:00:07Z")?
+            assert up.status == 201 && up.body.contains("a.txt")
+            let attid = body_id(up.body)
+            let conflict = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/attachments/u1", "", "{\"X-Filename\":\"a.txt\"}", "other", atok), "2026-01-01T00:00:08Z")?
+            assert conflict.status == 409
+            let getatt = board.http_board.handle(req("GET", "/v1/attachments/${attid}", "", "{}", "", atok), "2026-01-01T00:00:09Z")?
+            assert getatt.status == 200 && getatt.body == "hello" && getatt.content_type == "application/octet-stream" && getatt.headers_json.contains("nosniff")
+            let raw_att = std.bytes.Bytes.new()
+            raw_att.push_byte(0x80u8)
+            raw_att.push_byte(0xffu8)
+            let bin_att = board.store_assets.put_attachment(a, ch.id.clone(), "ubin", "b.bin", "application/octet-stream", "", 2u64, raw_att.into_vec(), "2026-01-01T00:00:09Z")?
+            let getbin = board.http_board.handle(req("GET", "/v1/attachments/${bin_att.id}", "", "{}", "", atok), "2026-01-01T00:00:09Z")?
+            assert getbin.status == 200 && getbin.content_type == "application/octet-stream"
+            match getbin.body_bytes {
+                Option.Some(b) => assert b.len() == 2u64 && b[0] == 128u8 && b[1] == 255u8,
+                Option.None => assert false,
+            }
+            let info = board.http_board.handle(req("GET", "/v1/attachments/${attid}/info", "", "{}", "", atok), "2026-01-01T00:00:10Z")?
+            assert info.status == 200 && info.body.contains("\"published\":true")
+            let _ = sql.exec("INSERT INTO attachments(id, upload_id, channel_id, filename, content_type, bytes, checksum_sha256, published, created_at) VALUES('att_pending', 'up', '${ch.id}', 'p.bin', 'text/plain', 1, '', 0, '2026-01-01T00:00:00Z')", [])?
+            let pend = board.http_board.handle(req("GET", "/v1/attachments/att_pending", "", "{}", "", atok), "2026-01-01T00:00:11Z")?
+            assert pend.status == 404
+            let ui = board.http_board.handle(req("GET", "/", "", "{\"Authorization\":\"Bearer ${atok}\"}", "", ""), "2026-01-01T00:00:12Z")?
+            assert ui.status == 200 && ui.body.contains("Blood board")
+            let emb = board.http_board.handle(req("GET", "/embed", "", "{}", "", ""), "2026-01-01T00:00:12Z")?
+            assert emb.status == 200 && emb.content_type.contains("text/html")
+            let man = board.http_board.handle(req("GET", "/manifest.webmanifest", "", "{}", "", ""), "2026-01-01T00:00:12Z")?
+            assert man.status == 200 && man.body.contains("start_url")
+            let ico = board.http_board.handle(req("GET", "/icons/192.png", "", "{}", "", ""), "2026-01-01T00:00:12Z")?
+            assert ico.status == 200 && ico.content_type == "image/png"
+            let font = board.http_board.handle(req("GET", "/fonts/inter.woff2", "", "{}", "", ""), "2026-01-01T00:00:12Z")?
+            assert font.status == 200 && font.content_type.contains("font")
+        }
+    }
+}
+
+test "http/envelope-errors-http: body and envelope limits, attachments cap, role caps and error envelopes" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let g = board.store_board.create_principal("guest", "user", "guest", "", "2026-01-01T00:00:00Z")?
+            let gtok = board.store_board.create_token(g.id, "2026-01-01T00:00:00Z")?
+            let sysp = board.store_board.create_principal("sys", "user", "system", "", "2026-01-01T00:00:00Z")?
+            let stok = board.store_board.create_token(sysp.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let big = std.text.repeat("x", 65537)
+            let b413 = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages", "", "{\"Idempotency-Key\":\"big1\"}", "{\"body\":\"${big}\"}", atok), "2026-01-01T00:00:01Z")?
+            assert b413.status == 413 && b413.body.contains("\"error\":{\"code\":\"too_large\"")
+            let env = std.text.repeat("x", 262145)
+            let e413 = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages", "", "{\"Idempotency-Key\":\"big2\"}", env, atok), "2026-01-01T00:00:02Z")?
+            assert e413.status == 413
+            let atts = "["
+            let i: u64 = 0
+            while i < 17u64 {
+                if i > 0u64 { atts.push(",") }
+                atts.push("\"a\"")
+                i = i + 1u64
+            }
+            atts.push("]")
+            let a400 = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages", "", "{\"Idempotency-Key\":\"att17\"}", "{\"body\":\"hi\",\"attachments\":${atts}}", atok), "2026-01-01T00:00:03Z")?
+            assert a400.status == 400
+            let huge = std.text.repeat("y", 52428801)
+            let u413 = board.http_board.handle(req("PUT", "/v1/channels/${ch.id}/attachments/huge", "", "{\"X-Filename\":\"big.bin\"}", huge, atok), "2026-01-01T00:00:04Z")?
+            assert u413.status == 413
+            let gcap = board.http_board.handle(req("POST", "/v1/channels", "", "{}", "{\"name\":\"gchan\"}", gtok), "2026-01-01T00:00:05Z")?
+            assert gcap.status == 403 && gcap.body.contains("\"error\":{\"code\":\"forbidden\"")
+            let scap = board.http_board.handle(req("POST", "/v1/invites", "", "{}", "{\"role\":\"member\"}", stok), "2026-01-01T00:00:06Z")?
+            assert scap.status == 403 && scap.body.contains("\"error\":{\"code\":\"forbidden\"")
+            let dup1 = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages", "", "{\"Idempotency-Key\":\"dup\"}", "{\"body\":\"one\"}", atok), "2026-01-01T00:00:06Z")?
+            assert dup1.status == 201
+            let dup2 = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages", "", "{\"Idempotency-Key\":\"dup\"}", "{\"body\":\"two\"}", atok), "2026-01-01T00:00:06Z")?
+            assert dup2.status == 409 && dup2.body.contains("\"error\":{\"code\":\"idempotency_conflict\"")
+            let noauth = board.http_board.handle(req("GET", "/v1/me", "", "{}", "", ""), "2026-01-01T00:00:07Z")?
+            assert noauth.status == 401 && noauth.headers_json.contains("WWW-Authenticate")
+            assert noauth.body.contains("\"error\":{\"code\":\"unauthorized\"")
+            let nf = board.http_board.handle(req("GET", "/v1/messages/nope", "", "{}", "", atok), "2026-01-01T00:00:08Z")?
+            assert nf.status == 404 && nf.body.contains("\"error\":{\"code\":\"not_found\"")
+            let badjson = board.http_board.handle(req("POST", "/v1/channels/${ch.id}/messages", "", "{\"Idempotency-Key\":\"jin\"}", "{bad", atok), "2026-01-01T00:00:09Z")?
+            assert badjson.status == 400 && badjson.body.contains("\"error\":{\"code\":")
+        }
+    }
+}
+

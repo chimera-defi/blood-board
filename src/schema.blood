@@ -1,0 +1,632 @@
+namespace board.schema;
+
+@derive(sql.Row)
+priv struct DbListRow { seq: i64, name: str, file: str }
+
+@derive(sql.Row)
+priv struct CkRow { busy: i64, log: i64, checkpointed: i64 }
+
+// Schema, migrations and durability. One bsqlite database holds the bus tables and the board
+// tables behind migration v1. The caller provides sql.sqlite.Open(path, trusted: true, busy_ms:
+// 30_000) or Memory; this module never opens a layer itself.
+
+pub fn pragmas() -> str {
+    "journal_mode=WAL; synchronous=FULL; foreign_keys=ON; busy_timeout=10000"
+}
+
+pub fn schema_sql() -> str {
+    r#"
+CREATE TABLE coordination_messages(
+  sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id TEXT UNIQUE NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  task_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  message_sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  class TEXT NOT NULL DEFAULT 'mail' CHECK(class IN ('mail','copy')),
+  "from" TEXT NOT NULL DEFAULT '',
+  "to" TEXT NOT NULL DEFAULT '',
+  via TEXT NOT NULL DEFAULT '',
+  outcome TEXT NOT NULL DEFAULT '',
+  session TEXT NOT NULL DEFAULT '',
+  UNIQUE(sender, idempotency_key)
+);
+CREATE INDEX idx_cm_recipient_seq ON coordination_messages(recipient, sequence);
+CREATE INDEX idx_cm_created ON coordination_messages(created_at);
+CREATE INDEX idx_cm_sender_seq ON coordination_messages(sender, sequence);
+CREATE TABLE bus_bodies(
+  sequence INTEGER PRIMARY KEY REFERENCES coordination_messages(sequence),
+  body TEXT NOT NULL CHECK(length(CAST(body AS BLOB)) <= 65536)
+);
+CREATE TABLE coordination_unacked(
+  recipient TEXT NOT NULL,
+  sequence INTEGER NOT NULL,
+  message_id TEXT NOT NULL,
+  PRIMARY KEY(recipient, sequence)
+) WITHOUT ROWID;
+CREATE TABLE coordination_acks(
+  message_id TEXT NOT NULL REFERENCES coordination_messages(message_id),
+  recipient TEXT NOT NULL,
+  status TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  acknowledged_at TEXT NOT NULL,
+  job_id TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(message_id, recipient)
+);
+CREATE INDEX idx_ca_recipient_at ON coordination_acks(recipient, acknowledged_at);
+CREATE TRIGGER coordination_unacked_ai AFTER INSERT ON coordination_messages
+WHEN new.class = 'mail'
+BEGIN
+  INSERT INTO coordination_unacked(recipient, sequence, message_id) VALUES(new.recipient, new.sequence, new.message_id);
+END;
+CREATE TRIGGER coordination_unacked_ack AFTER INSERT ON coordination_acks
+BEGIN
+  DELETE FROM coordination_unacked WHERE recipient = (SELECT recipient FROM coordination_messages WHERE message_id = new.message_id) AND sequence = (SELECT sequence FROM coordination_messages WHERE message_id = new.message_id);
+END;
+CREATE TRIGGER coordination_unacked_ack_delete AFTER DELETE ON coordination_acks
+BEGIN
+  INSERT OR IGNORE INTO coordination_unacked(recipient, sequence, message_id)
+  SELECT m.recipient, m.sequence, m.message_id FROM coordination_messages m
+  WHERE m.message_id = old.message_id AND m.recipient = old.recipient AND m.class = 'mail';
+END;
+CREATE TABLE coordination_consumers(
+  recipient TEXT PRIMARY KEY,
+  cursor INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE coordination_dispositions(
+  message_id TEXT NOT NULL REFERENCES coordination_messages(message_id),
+  recipient TEXT NOT NULL,
+  disposition TEXT NOT NULL,
+  reason_code TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  job_id TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(message_id, recipient)
+);
+CREATE TABLE coordination_deliveries(
+  message_id TEXT NOT NULL REFERENCES coordination_messages(message_id),
+  recipient TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  provider TEXT NOT NULL,
+  route TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  claim_token TEXT NOT NULL DEFAULT '',
+  claimed_until TEXT NOT NULL DEFAULT '',
+  evidence_json TEXT NOT NULL DEFAULT '{}',
+  assignment_id TEXT NOT NULL DEFAULT '',
+  assignment_epoch INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(message_id, recipient, attempt)
+);
+CREATE INDEX idx_cd_msg_rec ON coordination_deliveries(message_id, recipient);
+CREATE INDEX idx_cd_rec_stage ON coordination_deliveries(recipient, stage, claimed_until);
+CREATE TABLE bus_checkpoints(
+  campaign TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  body TEXT NOT NULL,
+  prev_digest TEXT NOT NULL DEFAULT '',
+  digest TEXT NOT NULL DEFAULT '',
+  message_sequence INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(campaign, revision)
+);
+CREATE INDEX idx_bc_campaign_rev ON bus_checkpoints(campaign, revision DESC);
+CREATE VIRTUAL TABLE bus_messages_fts USING fts5(summary, content='coordination_messages', content_rowid='sequence');
+CREATE TRIGGER bus_messages_ai AFTER INSERT ON coordination_messages BEGIN
+  INSERT INTO bus_messages_fts(rowid, summary) VALUES (new.sequence, new.summary);
+END;
+CREATE TRIGGER bus_messages_ad AFTER DELETE ON coordination_messages BEGIN
+  INSERT INTO bus_messages_fts(bus_messages_fts, rowid, summary) VALUES('delete', old.sequence, old.summary);
+END;
+CREATE TRIGGER bus_messages_au AFTER UPDATE ON coordination_messages BEGIN
+  INSERT INTO bus_messages_fts(bus_messages_fts, rowid, summary) VALUES('delete', old.sequence, old.summary);
+  INSERT INTO bus_messages_fts(rowid, summary) VALUES (new.sequence, new.summary);
+END;
+
+CREATE TABLE settings(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE principals(
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  role TEXT NOT NULL,
+  owner_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  profile_json TEXT NOT NULL DEFAULT '{}',
+  pattern_json TEXT NOT NULL DEFAULT '{}',
+  pattern_version INTEGER NOT NULL DEFAULT 0,
+  avatar_version INTEGER NOT NULL DEFAULT 0,
+  suspended INTEGER NOT NULL DEFAULT 0,
+  prefs_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  disabled_at TEXT NOT NULL DEFAULT '',
+  UNIQUE(kind, name)
+);
+CREATE TABLE credentials(
+  id TEXT PRIMARY KEY,
+  principal_id TEXT NOT NULL REFERENCES principals(id),
+  token_hash TEXT UNIQUE NOT NULL,
+  token_prefix TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE UNIQUE INDEX credential_one_active ON credentials(principal_id) WHERE revoked_at IS NULL;
+CREATE TABLE invites(
+  id TEXT PRIMARY KEY,
+  code_hash TEXT UNIQUE NOT NULL,
+  role TEXT NOT NULL,
+  max_uses INTEGER NOT NULL DEFAULT 0,
+  uses INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE channels(
+  id TEXT PRIMARY KEY,
+  name TEXT UNIQUE NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'public',
+  private INTEGER NOT NULL DEFAULT 0,
+  post_mode TEXT NOT NULL DEFAULT 'normal',
+  created_by TEXT NOT NULL,
+  archived INTEGER NOT NULL DEFAULT 0,
+  next_seq INTEGER NOT NULL DEFAULT 0,
+  edit_rev INTEGER NOT NULL DEFAULT 0,
+  group_id TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  deleted_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE channel_members(
+  channel_id TEXT NOT NULL REFERENCES channels(id),
+  principal_id TEXT NOT NULL REFERENCES principals(id),
+  role TEXT NOT NULL DEFAULT 'member',
+  joined_at TEXT NOT NULL,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(channel_id, principal_id)
+);
+CREATE TABLE channel_groups(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE messages(
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL REFERENCES channels(id),
+  seq INTEGER NOT NULL,
+  sender_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  reply_to TEXT NOT NULL DEFAULT '',
+  thread_id TEXT NOT NULL DEFAULT '',
+  attachments_json TEXT NOT NULL DEFAULT '[]',
+  request_id TEXT NOT NULL DEFAULT '',
+  payload_hash TEXT NOT NULL DEFAULT '',
+  progress_json TEXT NOT NULL DEFAULT '{}',
+  spin_off TEXT NOT NULL DEFAULT '',
+  progress_rev INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  edited_at TEXT NOT NULL DEFAULT '',
+  edit_rev INTEGER NOT NULL DEFAULT 0,
+  deleted_at TEXT NOT NULL DEFAULT '',
+  imported INTEGER NOT NULL DEFAULT 0,
+  import_source TEXT NOT NULL DEFAULT '',
+  UNIQUE(channel_id, seq),
+  UNIQUE(sender_id, request_id)
+);
+CREATE INDEX idx_messages_channel_thread_seq ON messages(channel_id, thread_id, seq);
+CREATE INDEX idx_messages_sender_created ON messages(sender_id, created_at);
+CREATE TABLE message_revisions(
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  edit_rev INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  edited_at TEXT NOT NULL,
+  editor_id TEXT NOT NULL,
+  PRIMARY KEY(message_id, edit_rev)
+);
+CREATE TABLE reactions(
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  emoji TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(message_id, emoji, principal_id)
+);
+CREATE INDEX idx_reactions_channel_msg ON reactions(channel_id, message_id);
+CREATE TABLE mentions(
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  principal_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(message_id, principal_id)
+);
+CREATE INDEX idx_mentions_principal_created ON mentions(principal_id, created_at);
+CREATE TABLE channel_reads(
+  channel_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  last_read_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(channel_id, principal_id)
+);
+CREATE TABLE thread_reads(
+  channel_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  last_read_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(channel_id, thread_id, principal_id)
+);
+CREATE TABLE thread_subscriptions(
+  channel_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  subscribed INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(channel_id, thread_id, principal_id)
+);
+CREATE TABLE pins(
+  channel_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  pinned_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(channel_id, message_id)
+);
+CREATE TABLE thread_pins(
+  channel_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(channel_id, thread_id, principal_id)
+);
+CREATE TABLE pin_delegates(
+  principal_id TEXT NOT NULL,
+  delegate_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(principal_id, delegate_id)
+);
+CREATE TABLE progress_log(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id TEXT NOT NULL REFERENCES messages(id),
+  step_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_progress_log_message ON progress_log(message_id, id);
+CREATE TABLE tasks(
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  title TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '',
+  owner_id TEXT NOT NULL DEFAULT '',
+  message_id TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  edit_rev INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(channel_id, key)
+);
+CREATE TABLE task_reads(
+  task_id TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  read_at TEXT NOT NULL,
+  PRIMARY KEY(task_id, principal_id)
+);
+CREATE TABLE task_idempotency(
+  principal_id TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(principal_id, idempotency_key)
+);
+CREATE TABLE summary_requests(
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL DEFAULT '',
+  requester_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'PENDING',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE summaries(
+  id TEXT PRIMARY KEY,
+  request_id TEXT NOT NULL DEFAULT '',
+  channel_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE attachments(
+  id TEXT PRIMARY KEY,
+  upload_id TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  checksum_sha256 TEXT NOT NULL,
+  published INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  UNIQUE(channel_id, upload_id)
+);
+CREATE TABLE storage_files(
+  handle TEXT NOT NULL,
+  path TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  content_type TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY(handle, path)
+);
+CREATE TABLE docs(
+  channel_id TEXT PRIMARY KEY,
+  version INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE doc_versions(
+  channel_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  author_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(channel_id, version)
+);
+CREATE TABLE avatars(
+  principal_id TEXT PRIMARY KEY,
+  content_type TEXT NOT NULL,
+  bytes BLOB NOT NULL,
+  version INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE patterns(
+  principal_id TEXT PRIMARY KEY,
+  pattern_json TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE presence(
+  principal_id TEXT PRIMARY KEY,
+  state TEXT NOT NULL DEFAULT 'idle',
+  cursor TEXT NOT NULL DEFAULT '',
+  last_poll_at TEXT NOT NULL,
+  waiting INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE trusted_users(
+  actor_id TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(actor_id, target_id)
+);
+CREATE TABLE audit_log(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE messages_fts USING fts5(body, content='messages', content_rowid='rowid');
+CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+END;
+CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
+END;
+CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', old.rowid, old.body);
+  INSERT INTO messages_fts(rowid, body) VALUES (new.rowid, new.body);
+END;
+"#
+}
+
+pub fn migration_sql(version: i64) -> str fails { board.model.Error } {
+    if version == 1 {
+        schema_sql()
+    } else {
+        fail board.model.Error.Invalid { code: "SCHEMA_ERROR", message: "unknown schema version" }
+    }
+}
+
+pub fn configure_connection() -> () needs { sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
+    sql.sqlite.Sqlite.pragma_exec("foreign_keys = ON")?
+    sql.sqlite.Sqlite.pragma_exec("busy_timeout = 10000")?
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    let sync = sql.sqlite.Sqlite.pragma_i64("synchronous")?
+    if sync != 2 {
+        fail board.model.Error.Invalid { code: "DURABILITY_ERROR", message: "connection is not in synchronous=FULL mode" }
+    }
+    let fk = sql.sqlite.Sqlite.pragma_i64("foreign_keys")?
+    if fk != 1 {
+        fail board.model.Error.Invalid { code: "DURABILITY_ERROR", message: "connection is not enforcing foreign_keys" }
+    }
+}
+
+pub fn rebuild_unacked_index() -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM coordination_unacked", [])?
+    let _ = sql.exec("INSERT INTO coordination_unacked(recipient, sequence, message_id) SELECT recipient, sequence, message_id FROM coordination_messages WHERE class = 'mail'", [])?
+}
+
+pub fn ensure_schema() -> () needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    configure_connection()?
+    let current = sql.sqlite.Sqlite.pragma_i64("user_version")?
+    if current > board.model.SCHEMA_VERSION {
+        fail board.model.Error.Invalid { code: "SCHEMA_ERROR", message: "database schema is newer than this build" }
+    }
+    if current < board.model.SCHEMA_VERSION {
+        let target = board.model.SCHEMA_VERSION
+        if current > 0 {
+            let rows = sql.query_as<DbListRow>("PRAGMA database_list", [])?
+            for r in rows {
+                if r.name == "main" && !r.file.is_empty() {
+                    let backup_path = "${r.file}.pre-v${target}.bak"
+                    backup_to(backup_path)?
+                }
+            }
+        }
+        let migrations: Vec<sql.Migration> = [sql.Migration { version: 1, name: "board_v1", up: migration_sql(1)? }]
+        let _ = sql.migrate(migrations)?
+        sql.sqlite.Sqlite.pragma_exec("user_version = 1")?
+    }
+}
+
+pub fn schema_version() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("PRAGMA user_version", [])?
+}
+
+pub fn backup_to(out_path: str) -> () needs { sql.Db, std.sys.Fs } fails { sql.Error, board.model.Error } {
+    let exists = try {
+        std.sys.Fs.exists(out_path)?
+    } catch {
+        std.sys.IoError { .. } => { fail board.model.Error.Invalid { code: "BACKUP_ERROR", message: "cannot inspect backup target" } },
+    }
+    if exists {
+        fail board.model.Error.Invalid { code: "BACKUP_EXISTS", message: "backup target already exists" }
+    }
+    // bsqlite 0.0.26 has no VACUUM INTO / backup API on the sql surface. A full WAL
+    // checkpoint followed by a durable copy of the main file is consistent for the single
+    // writer process; backup_to is called by CLI/init outside an open writer transaction.
+    let rows = sql.query_as<DbListRow>("PRAGMA database_list", [])?
+    let src = ""
+    for r in rows {
+        if r.name == "main" { src = r.file.clone() }
+    }
+    if src.is_empty() {
+        fail board.model.Error.Invalid { code: "BACKUP_ERROR", message: "database has no file path" }
+    }
+    let _ = sql.query_as<CkRow>("PRAGMA wal_checkpoint(TRUNCATE)", [])?
+    let bytes = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { .. } => { fail board.model.Error.Invalid { code: "BACKUP_ERROR", message: "cannot read database file" } },
+    }
+    try {
+        std.sys.Fs.write_durable(out_path, bytes.view_of(), std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => () }
+            fail board.model.Error.Invalid { code: "BACKUP_ERROR", message: "cannot write backup file" }
+        },
+    }
+    let check_db = try {
+        bsqlite.Database.open(out_path)?
+    } catch {
+        _ => fail board.model.Error.Invalid { code: "BACKUP_ERROR", message: "cannot verify backup copy" },
+    }
+    let integrity = try {
+        let rs = check_db.query("PRAGMA integrity_check")?
+        rs.rows.len() > 0 && rs.rows[0].vals.len() > 0 && (rs.rows[0].vals[0].as_str() ?? "") == "ok"
+    } catch {
+        _ => false,
+    }
+    bsqlite.Database.close(move check_db)
+    if !integrity {
+        let _ = try { std.sys.Fs.remove(out_path)? } catch { _ => () }
+        fail board.model.Error.Invalid { code: "BACKUP_ERROR", message: "backup copy failed integrity_check" }
+    }
+}
+
+pub fn integrity_ok() -> bool needs { sql.Db } fails { sql.Error } {
+    let result = sql.scalar<str>("PRAGMA integrity_check", [])?
+    result == "ok"
+}
+
+pub fn write_token_file(path: str, token: str) -> () needs { std.sys.Fs } fails { board.model.Error } {
+    let f = try {
+        std.sys.AtomicFile.create(path, 0o600)?
+    } catch {
+        std.sys.IoError { .. } => { fail board.model.Error.Invalid { code: "TOKEN_WRITE_FAILED", message: "cannot create token file" } },
+    }
+    let wrote = try {
+        f.write_all(std.bytes.of_str(token).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        f.abort()
+        fail board.model.Error.Invalid { code: "TOKEN_WRITE_FAILED", message: "cannot write token file" }
+    }
+    try {
+        f.commit_durable(std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => { fail board.model.Error.Invalid { code: "TOKEN_WRITE_FAILED", message: "cannot commit token file" } },
+    }
+}
+
+pub fn read_token_file(path: str) -> str needs { std.sys.Fs } fails { board.model.Error } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => { fail board.model.Error.Invalid { code: "TOKEN_READ_FAILED", message: "cannot read token file" } },
+        std.Malformed { .. } => { fail board.model.Error.Invalid { code: "TOKEN_READ_FAILED", message: "token file is not utf8" } },
+    }
+    raw.trim()
+}
+
+pub fn rotate_operator_token(data_dir: str, allow_admin: bool) -> str needs { std.sys.Fs, sql.Db } fails { board.model.Error } {
+    let token_path = "${data_dir}/operator.token"
+    let old_hash = try {
+        let old_token = read_token_file(token_path)?
+        let digest = std.crypto.sha256(std.bytes.of_str(old_token).view_of())
+        std.enc.hex_str(digest)
+    } catch {
+        _ => "",
+    }
+    let rotated = try {
+        sql.tx_write(|mut tx: sql.Tx| -> str {
+            let principal_id = ""
+            if !old_hash.is_empty() {
+                let found = tx.scalar_opt<str>(sql"SELECT principal_id FROM credentials WHERE token_hash = $old_hash AND revoked_at IS NULL LIMIT 1")?
+                match found {
+                    Option.Some(id) => { principal_id = id },
+                    Option.None => {},
+                }
+            }
+            if principal_id.is_empty() {
+                let by_name = tx.scalar_opt<str>(sql"SELECT id FROM principals WHERE name = 'operator' LIMIT 1")?
+                match by_name {
+                    Option.Some(id) => { principal_id = id },
+                    Option.None => {
+                        if allow_admin {
+                            let admin = tx.scalar_opt<str>(sql"SELECT id FROM principals WHERE role = 'admin' ORDER BY created_at LIMIT 1")?
+                            match admin {
+                                Option.Some(id) => { principal_id = id },
+                                Option.None => {},
+                            }
+                        }
+                    },
+                }
+            }
+            if principal_id.is_empty() {
+                fail sql.Error.NotFound
+            }
+            let new_token = tx.scalar<str>(sql"SELECT 'fbt_' || substr(lower(hex(randomblob(8))), 1, 16) || '.' || lower(hex(randomblob(32)))")?
+            let new_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(new_token).view_of()))
+            let prefix = new_token[0..16]
+            let cred_id = tx.scalar<str>(sql"SELECT lower(hex(randomblob(16)))")?
+            let _ = tx.exec(sql"UPDATE credentials SET revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE principal_id = $principal_id AND revoked_at IS NULL")?
+            let _ = tx.exec(sql"INSERT INTO credentials(id, principal_id, token_hash, token_prefix, created_at, revoked_at) VALUES($cred_id, $principal_id, $new_hash, $prefix, strftime('%Y-%m-%dT%H:%M:%SZ','now'), NULL)")?
+            new_token
+        })?
+    } catch {
+        sql.Error.NotFound => { fail board.model.Error.NotFound },
+        _ => { fail board.model.Error.Invalid { code: "TOKEN_ROTATE_FAILED", message: "cannot rotate operator token" } },
+    }
+    write_token_file(token_path, rotated)?
+    rotated
+}

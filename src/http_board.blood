@@ -1,0 +1,1262 @@
+namespace board.http_board;
+
+// msgboard HTTP routes on top of the board store: health, dashboard/UI, identity, channels,
+// messages, threads, activity, search, analytics, members, DMs, tasks, summaries, reactions,
+// progress, pins, edits/deletes, profiles/avatars, attachments and error envelopes.
+// Auth is Bearer or X-Msgboard-Token, resolved through board.store_board.authenticate.
+
+@derive(sql.Row)
+priv struct MsgHttpRow {
+    id: str,
+    channel_id: str,
+    seq: i64,
+    sender_id: str,
+    body: str,
+    reply_to: str,
+    thread_id: str,
+    created_at: str,
+    edited_at: str,
+    edit_rev: i64,
+    attachments_json: str,
+    request_id: str,
+    payload_hash: str,
+    progress_json: str,
+    spin_off: str,
+}
+
+@derive(sql.Row)
+priv struct InvHttpRow {
+    id: str,
+    role: str,
+    max_uses: i64,
+    uses: i64,
+    expires_at: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct ReactHttpRow {
+    emoji: str,
+    principal_id: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct NameRow { name: str }
+
+@derive(sql.Row)
+priv struct DashChannelRow {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub kind: str,
+    pub archived: i64,
+    pub next_seq: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct DashMessageRow {
+    pub id: str,
+    pub channel_id: str,
+    pub seq: i64,
+    pub sender_id: str,
+    pub body: str,
+    pub reply_to: str,
+    pub thread_id: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct DashThreadRow {
+    pub id: str,
+    pub channel_id: str,
+    pub seq: i64,
+    pub sender_id: str,
+    pub body: str,
+    pub created_at: str,
+    pub replies: i64,
+    pub last_seq: i64,
+}
+
+priv fn json_escape(s: str) -> str {
+    let a = std.text.replace(s, "\\", "\\\\")
+    let b = std.text.replace(a, "\"", "\\\"")
+    let c = std.text.replace(b, "\n", "\\n")
+    let d = std.text.replace(c, "\r", "\\r")
+    "\"${std.text.replace(d, "\t", "\\t")}\""
+}
+
+priv fn json_resp(status: u16, body: str) -> board.model.Response {
+    board.model.Response { status: status, content_type: "application/json", body: body.clone(), headers_json: "{}" }
+}
+
+priv fn err_json(status: u16, code: str, message: str) -> board.model.Response {
+    json_resp(status, "{\"error\":{\"code\":${json_escape(code)},\"message\":${json_escape(message)}}}")
+}
+
+priv fn unauthorized() -> board.model.Response {
+    board.model.Response { status: 401, content_type: "application/json", body: "{\"error\":{\"code\":\"unauthorized\",\"message\":\"invalid or missing token\"}}", headers_json: "{\"WWW-Authenticate\":\"Bearer\"}" }
+}
+
+priv fn err_resp(e: board.model.Error) -> board.model.Response {
+    match e {
+        board.model.Error.Unauthorized => unauthorized(),
+        board.model.Error.Forbidden => err_json(403, "forbidden", "forbidden"),
+        board.model.Error.NotFound => err_json(404, "not_found", "not found"),
+        board.model.Error.Conflict { code } => err_json(409, code.clone(), code.clone()),
+        board.model.Error.TooLarge => err_json(413, "too_large", "body too large"),
+        board.model.Error.TooMany => err_json(429, "too_many", "too many requests"),
+        board.model.Error.Invalid { code, message } => err_json(400, code.clone(), message.clone()),
+        board.model.Error.RevisionConflict { expected, actual } => err_json(409, "revision_conflict", "expected ${expected} got ${actual}"),
+        _ => err_json(500, "internal", "internal error"),
+    }
+}
+
+priv fn query_get(query: str, key: str) -> str {
+    for part in std.text.split(query, "&") {
+        let kv = std.text.split(part, "=")
+        if kv.len() == 2 && kv[0] == key { return kv[1].clone() }
+    }
+    ""
+}
+
+priv fn header_get(headers_json: str, name: str) -> str {
+    let needle = "\"${name}\":\""
+    let after = std.text.split(headers_json, needle)
+    if after.len() < 2 { return "" }
+    let value = std.text.split(after[1].clone(), "\"")
+    value[0].clone()
+}
+
+priv fn json_get_str(raw: str, key: str) -> Option<str> fails { board.model.Error } {
+    if raw.trim().is_empty() { return Option.None }
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => { fail board.model.Error.Invalid { code: "invalid_json", message: "malformed json" } } }
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { return Option.None }
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some(f) => {
+                if f.key_str() == key {
+                    let v = f.value
+                    if v.kind() == std.json.Kind.Str {
+                        return Option.Some(v.as_str() ?? "")
+                    }
+                    return Option.None
+                }
+            },
+            Option.None => break,
+        }
+    }
+    Option.None
+}
+
+priv fn json_get_raw(raw: str, key: str) -> Option<str> fails { board.model.Error } {
+    if raw.trim().is_empty() { return Option.None }
+    let doc = try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => { fail board.model.Error.Invalid { code: "invalid_json", message: "malformed json" } } }
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { return Option.None }
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some(f) => {
+                if f.key_str() == key {
+                    let v = f.value
+                    if v.kind() == std.json.Kind.Str { return Option.Some(v.as_str() ?? "") }
+                    return Option.Some(std.text.from_utf8_slice(v.raw_bytes()) ?? "")
+                }
+            },
+            Option.None => break,
+        }
+    }
+    Option.None
+}
+
+priv fn json_get_i64(raw: str, key: str) -> Option<i64> fails { board.model.Error } {
+    match json_get_raw(raw, key)? {
+        Option.Some(v) => {
+            let parsed: Option<i64> = try { Option.Some(std.text.parse_i64(v.trim())?) } catch { _ => Option.None }
+            parsed
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn json_get_bool(raw: str, key: str) -> Option<bool> fails { board.model.Error } {
+    match json_get_raw(raw, key)? {
+        Option.Some(v) => Option.Some(v == "true" || v == "1"),
+        Option.None => Option.None,
+    }
+}
+
+priv fn html_escape(s: str) -> str {
+    let a = std.text.replace(s, "&", "&amp;")
+    let b = std.text.replace(a, "<", "&lt;")
+    let c = std.text.replace(b, ">", "&gt;")
+    let d = std.text.replace(c, "\"", "&quot;")
+    std.text.replace(d, "'", "&#39;")
+}
+
+priv fn principal_json(p: board.model.Principal) -> str {
+    "{\"id\":${json_escape(p.id)},\"name\":${json_escape(p.name)},\"kind\":${json_escape(p.kind)},\"role\":${json_escape(p.role)},\"owner_id\":${json_escape(p.owner_id)},\"suspended\":${p.suspended},\"created_at\":${json_escape(p.created_at)}}"
+}
+
+priv fn channel_json(c: board.model.Channel) -> str {
+    "{\"id\":${json_escape(c.id)},\"name\":${json_escape(c.name)},\"description\":${json_escape(c.description)},\"kind\":${json_escape(c.kind)},\"post_mode\":${json_escape(c.post_mode)},\"created_by\":${json_escape(c.created_by)},\"archived\":${c.archived},\"next_seq\":${c.next_seq},\"edit_rev\":${c.edit_rev}}"
+}
+
+priv fn message_json(m: board.model.BoardMessage) -> str {
+    "{\"id\":${json_escape(m.id)},\"channel_id\":${json_escape(m.channel_id)},\"seq\":${m.seq},\"sender\":${json_escape(m.sender)},\"body\":${json_escape(m.body)},\"reply_to\":${json_escape(m.reply_to)},\"thread_id\":${json_escape(m.thread_id)},\"created_at\":${json_escape(m.created_at)},\"edited_at\":${json_escape(m.edited_at)},\"edit_rev\":${m.edit_rev},\"attachments_json\":${json_escape(m.attachments_json)},\"progress_json\":${json_escape(m.progress_json)},\"spin_off\":${json_escape(m.spin_off)}}"
+}
+
+priv fn message_from_row(r: MsgHttpRow) -> board.model.BoardMessage {
+    board.model.BoardMessage {
+        id: r.id.clone(), channel_id: r.channel_id.clone(), seq: r.seq, sender: r.sender_id.clone(),
+        body: r.body.clone(), reply_to: r.reply_to.clone(), thread_id: r.thread_id.clone(),
+        created_at: r.created_at.clone(), edited_at: r.edited_at.clone(), edit_rev: r.edit_rev,
+        attachments_json: r.attachments_json.clone(), request_id: r.request_id.clone(),
+        payload_hash: r.payload_hash.clone(), progress_json: r.progress_json.clone(), spin_off: r.spin_off.clone(),
+    }
+}
+
+priv fn task_json(t: board.model.TaskItem) -> str {
+    "{\"id\":${json_escape(t.id)},\"channel_id\":${json_escape(t.channel_id)},\"key\":${json_escape(t.key)},\"status\":${json_escape(t.status)},\"title\":${json_escape(t.title)},\"body\":${json_escape(t.body)},\"owner_id\":${json_escape(t.owner_id)},\"message_id\":${json_escape(t.message_id)},\"created_at\":${json_escape(t.created_at)},\"updated_at\":${json_escape(t.updated_at)},\"edit_rev\":${t.edit_rev}}"
+}
+
+priv fn attachment_json(a: board.model.Attachment) -> str {
+    "{\"id\":${json_escape(a.id)},\"upload_id\":${json_escape(a.upload_id)},\"channel_id\":${json_escape(a.channel_id)},\"filename\":${json_escape(a.filename)},\"content_type\":${json_escape(a.content_type)},\"bytes\":${a.bytes},\"checksum_sha256\":${json_escape(a.checksum_sha256)},\"published\":${a.published},\"created_at\":${json_escape(a.created_at)}}"
+}
+
+priv fn doc_json(d: board.model.DocVersion) -> str {
+    "{\"channel_id\":${json_escape(d.channel_id)},\"version\":${d.version},\"body\":${json_escape(d.body)},\"author_id\":${json_escape(d.author_id)},\"created_at\":${json_escape(d.created_at)}}"
+}
+
+priv fn summary_json(s: board.model.Summary) -> str {
+    "{\"id\":${json_escape(s.id)},\"request_id\":${json_escape(s.request_id)},\"channel_id\":${json_escape(s.channel_id)},\"thread_id\":${json_escape(s.thread_id)},\"body\":${json_escape(s.body)},\"agent_id\":${json_escape(s.agent_id)},\"created_at\":${json_escape(s.created_at)}}"
+}
+
+priv fn summary_req_json(r: board.model.SummaryRequest) -> str {
+    "{\"id\":${json_escape(r.id)},\"channel_id\":${json_escape(r.channel_id)},\"thread_id\":${json_escape(r.thread_id)},\"requester_id\":${json_escape(r.requester_id)},\"agent_id\":${json_escape(r.agent_id)},\"status\":${json_escape(r.status)},\"created_at\":${json_escape(r.created_at)}}"
+}
+
+priv fn principals_json(items: Vec<board.model.Principal>) -> str {
+    let out = "["
+    let i: u64 = 0
+    for p in items {
+        if i > 0u64 { out.push(",") }
+        out.push(principal_json(p))
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn channels_json(items: Vec<board.model.Channel>) -> str {
+    let out = "["
+    let i: u64 = 0
+    for c in items {
+        if i > 0u64 { out.push(",") }
+        out.push(channel_json(c))
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn messages_json(items: Vec<board.model.BoardMessage>) -> str {
+    let out = "["
+    let i: u64 = 0
+    for m in items {
+        if i > 0u64 { out.push(",") }
+        out.push(message_json(m))
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn docs_json(items: Vec<board.model.DocVersion>) -> str {
+    let out = "["
+    let i: u64 = 0
+    for d in items {
+        if i > 0u64 { out.push(",") }
+        out.push(doc_json(d))
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn summaries_json(items: Vec<board.model.Summary>) -> str {
+    let out = "["
+    let i: u64 = 0
+    for s in items {
+        if i > 0u64 { out.push(",") }
+        out.push(summary_json(s))
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn sha256_hex(s: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s).view_of()))
+}
+
+priv fn norm_path(path: str) -> str {
+    if path.starts_with("/channels/") || path.starts_with("/principals/") || path.starts_with("/messages/") || path.starts_with("/threads/") || path.starts_with("/tasks") || path.starts_with("/dms") || path.starts_with("/summary-requests") || path.starts_with("/summary-agents") || path.starts_with("/join") || path.starts_with("/invites") || path.starts_with("/settings") || path.starts_with("/suspended") || path.starts_with("/search") || path.starts_with("/analytics") || path.starts_with("/activity") || path.starts_with("/presence") || path.starts_with("/channel-groups") || path.starts_with("/mention-candidates") || path.starts_with("/me/") || path.starts_with("/signin-link") || path.starts_with("/attachments/") {
+        return "/v1${path}"
+    }
+    path.clone()
+}
+
+priv fn channel_of_message(message_id: str) -> str needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let cid = sql"SELECT channel_id FROM messages WHERE id = $message_id AND deleted_at = '' LIMIT 1".scalar_opt<str>()?
+    match cid {
+        Option.Some(c) => c,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+}
+
+priv fn message_by_id(message_id: str) -> board.model.BoardMessage needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let row = sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE id = $message_id AND deleted_at = '' LIMIT 1".query_opt<MsgHttpRow>()?
+    match row {
+        Option.Some(r) => message_from_row(r),
+        Option.None => { fail board.model.Error.NotFound },
+    }
+}
+
+priv fn roots_json(roots_query: str) -> str {
+    if roots_query.trim().is_empty() { return "[]" }
+    if roots_query.trim().starts_with("[") { return roots_query.clone() }
+    let out = "["
+    let i: u64 = 0
+    for part in std.text.split(roots_query, ",") {
+        if i > 0u64 { out.push(",") }
+        out.push(json_escape(part.trim()))
+        i = i + 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn channels_list(query: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw = query_get(query, "channels")
+    if raw.trim().is_empty() { return out }
+    for part in std.text.split(raw, ",") {
+        if !part.trim().is_empty() { out.push(part.trim().clone()) }
+    }
+    out
+}
+
+priv fn activity_query(actor: board.model.Principal, query: str) -> board.model.ActivityQuery {
+    let limit = std.text.parse_i64(query_get(query, "limit")) ?? 50
+    let unread = query_get(query, "unread") == "true" || query_get(query, "unread") == "1"
+    let reactions = query_get(query, "reactions") == "true" || query_get(query, "reactions") == "1"
+    board.model.ActivityQuery {
+        principal_id: actor.id.clone(),
+        after: query_get(query, "after"),
+        limit: limit,
+        channels: channels_list(query.clone()),
+        reactions: reactions,
+        unread: unread,
+        wait_seconds: 0u64,
+    }
+}
+
+priv fn activity_response(items: Vec<board.model.ActivityItem>, after: str) -> board.model.Response {
+    let out = "["
+    let i: u64 = 0
+    let last_id = after.clone()
+    for it in items {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"reason\":${json_escape(it.reason)},\"unread\":${it.unread},\"message\":${message_json(it.message)}}")
+        last_id = it.message.id.clone()
+        i = i + 1u64
+    }
+    out.push("]")
+    json_resp(200, "{\"items\":${out},\"next_cursor\":${json_escape(last_id)}}")
+}
+
+pub fn route_activity_http(actor: board.model.Principal, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let q = activity_query(actor, query)
+    let items = board.store_board_more.activity(q, at)?
+    activity_response(items, query_get(query, "after"))
+}
+
+priv fn page_head() -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Blood board</title><style>:root{--bg:#f6f7f9;--panel:#fff;--text:#17202a;--muted:#5b6b7b;--line:#dbe2ea;--accent:#a61b29}@media (prefers-color-scheme:dark){:root{--bg:#101418;--panel:#171d24;--text:#e6edf3;--muted:#93a3b4;--line:#2a3440;--accent:#ff6b7a}}*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;background:var(--bg);color:var(--text)}header{padding:16px 20px;border-bottom:1px solid var(--line);background:var(--panel)}h1{margin:0;font-size:20px}header p{margin:4px 0 0;color:var(--muted)}main{padding:16px 20px}section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:16px}h2{margin:0 0 8px;font-size:16px}form{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}input{min-width:0;width:120px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--text)}button{padding:6px 12px;border:0;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer}.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600;white-space:nowrap}td:last-child{min-width:180px}nav.views{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px}nav.views a{color:var(--accent);text-decoration:none;font-weight:600;padding:4px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel)}@media (max-width:600px){header,main{padding:12px}input{flex:1 1 140px;width:auto}button{flex:0 0 auto}table.stack thead{display:none}table.stack,table.stack tbody,table.stack td{display:block;width:100%}table.stack tr{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:8px;padding:10px;margin:0 0 10px;background:var(--panel)}table.stack td{border:0;padding:4px 0;display:flex;gap:8px;white-space:normal;overflow-wrap:anywhere}table.stack td:before{content:attr(data-label);color:var(--muted);font-weight:600;flex:0 0 84px}table.stack td.c-text{order:-1;display:block;font-size:14px;font-weight:600;padding:0 0 6px}table.stack td.c-text:before{display:none}table.stack td:last-child{min-width:0}}</style></head><body><header><h1>Blood board</h1><p>Message bus and message board in one Blood binary.</p></header><main>"
+}
+
+pub fn dashboard_html() -> str {
+    "${page_head()}<nav class=\"views\"><a href=\"#bus\">Bus</a><a href=\"#channels\">Channels</a><a href=\"#messages\">Messages</a><a href=\"#threads\">Threads</a></nav><section id=\"bus\"><h2>Bus</h2><p>Newest first. Filter by sender, recipient, kind, class or thread.</p></section><section id=\"channels\"><h2>Channels</h2><p>Filter by name or kind.</p></section><section id=\"messages\"><h2>Messages</h2><p>Filter by channel, sender or text.</p></section><section id=\"threads\"><h2>Threads</h2><p>Filter by channel, root sender or text.</p></section><p>API at /v1. Health: <a href=\"/v1/health\">/v1/health</a>.</p></main></body></html>"
+}
+
+pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let sender = query_get(query.clone(), "sender")
+    let recipient = query_get(query.clone(), "recipient")
+    let kind = query_get(query.clone(), "kind")
+    let msg_class = query_get(query.clone(), "class")
+    let thread_id = query_get(query.clone(), "thread")
+    let before = std.text.parse_i64(query_get(query.clone(), "before")) ?? 0
+    let limit = std.text.parse_i64(query_get(query.clone(), "limit")) ?? 50
+    let rows = board.store_bus.bus_view(board.model.BusViewQuery { sender: sender, recipient: recipient, kind: kind, msg_class: msg_class, thread: thread_id, before_sequence: before, limit: limit })?
+    let out = "${page_head()}<nav class=\"views\"><a href=\"#bus\">Bus</a><a href=\"#channels\">Channels</a><a href=\"#messages\">Messages</a><a href=\"#threads\">Threads</a></nav><section id=\"bus\"><h2>Bus</h2><form method=\"get\"><input name=\"sender\" placeholder=\"sender\"><input name=\"recipient\" placeholder=\"recipient\"><input name=\"kind\" placeholder=\"kind\"><input name=\"class\" placeholder=\"class\"><input name=\"thread\" placeholder=\"thread\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"bus-table\" class=\"stack\"><thead><tr><th>Sequence</th><th>Created</th><th>Sender</th><th>Recipient</th><th>Kind</th><th>Class</th><th>Summary</th></tr></thead><tbody>"
+    for m in rows {
+        out.push("<tr><td data-label=\"Sequence\">${m.sequence}</td><td data-label=\"Created\">${html_escape(m.created_at)}</td><td data-label=\"Sender\">${html_escape(m.sender)}</td><td data-label=\"Recipient\">${html_escape(m.recipient)}</td><td data-label=\"Kind\">${html_escape(m.kind)}</td><td data-label=\"Class\">${html_escape(m.msg_class)}</td><td class=\"c-text\" data-label=\"Summary\">${html_escape(m.summary)}</td></tr>")
+    }
+    out.push("</tbody></table></div></section>")
+
+    let ch_name = query_get(query.clone(), "ch_name")
+    let ch_kind = query_get(query.clone(), "ch_kind")
+    let ch_rows = sql.query_as<DashChannelRow>("SELECT id, name, description, kind, archived, next_seq, created_at FROM channels WHERE (? = '' OR name LIKE '%' || ? || '%') AND (? = '' OR kind = ?) ORDER BY name LIMIT 200", [sql.text(ch_name), sql.text(ch_name), sql.text(ch_kind), sql.text(ch_kind)])?
+    out.push("<section id=\"channels\"><h2>Channels</h2><form method=\"get\"><input name=\"ch_name\" placeholder=\"name\"><input name=\"ch_kind\" placeholder=\"kind\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"channels-table\" class=\"stack\"><thead><tr><th>Name</th><th>Kind</th><th>Description</th><th>Next seq</th><th>Archived</th><th>Created</th></tr></thead><tbody>")
+    for c in ch_rows {
+        out.push("<tr><td class=\"c-text\" data-label=\"Name\">${html_escape(c.name)}</td><td data-label=\"Kind\">${html_escape(c.kind)}</td><td data-label=\"Description\">${html_escape(c.description)}</td><td data-label=\"Next seq\">${c.next_seq}</td><td data-label=\"Archived\">${if c.archived != 0 { "yes" } else { "no" }}</td><td data-label=\"Created\">${html_escape(c.created_at)}</td></tr>")
+    }
+    out.push("</tbody></table></div></section>")
+
+    let msg_channel = query_get(query.clone(), "msg_channel")
+    let msg_sender = query_get(query.clone(), "msg_sender")
+    let msg_q = query_get(query.clone(), "msg_q")
+    let msg_limit = std.text.parse_i64(query_get(query.clone(), "msg_limit")) ?? 50
+    let mlim = if msg_limit < 1 { 1 } else if msg_limit > 200 { 200 } else { msg_limit }
+    let msg_rows = sql.query_as<DashMessageRow>("SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at FROM messages WHERE deleted_at = '' AND (? = '' OR channel_id = ?) AND (? = '' OR sender_id = ?) AND (? = '' OR body LIKE '%' || ? || '%') ORDER BY rowid DESC LIMIT ?", [sql.text(msg_channel), sql.text(msg_channel), sql.text(msg_sender), sql.text(msg_sender), sql.text(msg_q), sql.text(msg_q), sql.int(mlim)])?
+    out.push("<section id=\"messages\"><h2>Messages</h2><form method=\"get\"><input name=\"msg_channel\" placeholder=\"channel\"><input name=\"msg_sender\" placeholder=\"sender\"><input name=\"msg_q\" placeholder=\"text\"><input name=\"msg_limit\" placeholder=\"limit\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"messages-table\" class=\"stack\"><thead><tr><th>Channel</th><th>Seq</th><th>Sender</th><th>Body</th><th>Thread</th><th>Created</th></tr></thead><tbody>")
+    for m in msg_rows {
+        out.push("<tr><td data-label=\"Channel\">${html_escape(m.channel_id)}</td><td data-label=\"Seq\">${m.seq}</td><td data-label=\"Sender\">${html_escape(m.sender_id)}</td><td class=\"c-text\" data-label=\"Body\">${html_escape(m.body)}</td><td data-label=\"Thread\">${html_escape(if m.thread_id.is_empty() { m.reply_to.clone() } else { m.thread_id.clone() })}</td><td data-label=\"Created\">${html_escape(m.created_at)}</td></tr>")
+    }
+    out.push("</tbody></table></div></section>")
+
+    let th_channel = query_get(query.clone(), "th_channel")
+    let th_sender = query_get(query.clone(), "th_sender")
+    let th_q = query_get(query.clone(), "th_q")
+    let th_limit = std.text.parse_i64(query_get(query.clone(), "th_limit")) ?? 50
+    let tlim = if th_limit < 1 { 1 } else if th_limit > 200 { 200 } else { th_limit }
+    let th_rows = sql.query_as<DashThreadRow>("SELECT m.id, m.channel_id, m.seq, m.sender_id, m.body, m.created_at, COUNT(r.seq) AS replies, MAX(r.seq) AS last_seq FROM messages m JOIN messages r ON r.channel_id = m.channel_id AND r.thread_id = m.id AND r.deleted_at = '' WHERE m.deleted_at = '' AND m.thread_id = '' AND (? = '' OR m.channel_id = ?) AND (? = '' OR m.sender_id = ?) AND (? = '' OR m.body LIKE '%' || ? || '%') GROUP BY m.id, m.channel_id, m.seq, m.sender_id, m.body, m.created_at ORDER BY last_seq DESC LIMIT ?", [sql.text(th_channel), sql.text(th_channel), sql.text(th_sender), sql.text(th_sender), sql.text(th_q), sql.text(th_q), sql.int(tlim)])?
+    out.push("<section id=\"threads\"><h2>Threads</h2><form method=\"get\"><input name=\"th_channel\" placeholder=\"channel\"><input name=\"th_sender\" placeholder=\"root sender\"><input name=\"th_q\" placeholder=\"text\"><input name=\"th_limit\" placeholder=\"limit\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"threads-table\" class=\"stack\"><thead><tr><th>Thread</th><th>Channel</th><th>Seq</th><th>Root sender</th><th>Root text</th><th>Replies</th><th>Last seq</th></tr></thead><tbody>")
+    for t in th_rows {
+        out.push("<tr><td data-label=\"Thread\">${html_escape(t.id)}</td><td data-label=\"Channel\">${html_escape(t.channel_id)}</td><td data-label=\"Seq\">${t.seq}</td><td data-label=\"Root sender\">${html_escape(t.sender_id)}</td><td class=\"c-text\" data-label=\"Root text\">${html_escape(t.body)}</td><td data-label=\"Replies\">${t.replies}</td><td data-label=\"Last seq\">${t.last_seq}</td></tr>")
+    }
+    out.push("</tbody></table></div></section><p>API at /v1. Health: <a href=\"/v1/health\">/v1/health</a>.</p></main></body></html>")
+    out
+}
+
+pub fn route_health() -> board.model.Response {
+    json_resp(200, "{\"status\":\"ok\"}")
+}
+
+pub fn route_me(actor: board.model.Principal) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    json_resp(200, board.store_board.get_me(actor)?)
+}
+
+pub fn route_channels(actor: board.model.Principal) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let items = board.store_board.list_channels(actor, false)?
+    json_resp(200, channels_json(items))
+}
+
+pub fn route_messages_get(actor: board.model.Principal, channel_id: str, query: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let after = std.text.parse_i64(query_get(query, "after")) ?? 0
+    let before = std.text.parse_i64(query_get(query, "before")) ?? 0
+    let limit = std.text.parse_i64(query_get(query, "limit")) ?? 50
+    if limit < 1 || limit > 500 {
+        return err_json(422, "validation_error", "limit must be between 1 and 500")
+    }
+    if before > 0 && query_get(query, "wait") != "" && query_get(query, "wait") != "0" {
+        return err_json(400, "invalid_request", "wait cannot be combined with before")
+    }
+    let top_level_raw = query_get(query, "top_level")
+    let top_level = top_level_raw == "true" || top_level_raw == "1"
+    let thread = query_get(query, "thread")
+    let edits_after = query_get(query, "edits_after")
+    let page = board.store_board.read_messages(actor, channel_id, after, before, limit, top_level, thread, edits_after)?
+    let parts = Vec.new<str>()
+    for m in page.items { parts.push(message_json(m)) }
+    json_resp(200, "{\"items\":[${std.text.join(parts, ",")}],\"next_cursor\":${page.next_cursor},\"has_more\":${page.has_more}}")
+}
+
+pub fn route_messages_post(actor: board.model.Principal, channel_id: str, headers_json: str, body_json: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if body_json.trim().is_empty() {
+        return err_json(400, "invalid_json", "request body is required")
+    }
+    if body_json.len() > 262144u64 {
+        return err_json(413, "too_large", "request body too large")
+    }
+    let body = match json_get_str(body_json, "body")? {
+        Option.Some(v) => v,
+        Option.None => return err_json(400, "invalid_input", "body must be a string"),
+    }
+    if body.len() > board.model.MAX_BODY_BYTES {
+        return err_json(413, "too_large", "body exceeds 65536 bytes")
+    }
+    let reply_to = json_get_str(body_json, "reply_to")? ?? ""
+    let att = match json_get_raw(body_json, "attachments")? {
+        Option.Some(v) => if v.is_empty() { "[]" } else { v },
+        Option.None => match json_get_raw(body_json, "attachments_json")? {
+            Option.Some(v) => if v.is_empty() { "[]" } else { v },
+            Option.None => "[]",
+        },
+    }
+    let prog = match json_get_raw(body_json, "progress")? {
+        Option.Some(v) => if v.is_empty() { "{}" } else { v },
+        Option.None => match json_get_raw(body_json, "progress_json")? {
+            Option.Some(v) => if v.is_empty() { "{}" } else { v },
+            Option.None => "{}",
+        },
+    }
+    let spin = json_get_str(body_json, "spin_off")? ?? ""
+    let key = header_get(headers_json, "Idempotency-Key")
+    if key.trim().is_empty() {
+        return err_json(400, "invalid_request", "Idempotency-Key is required")
+    }
+    let prior = board.store_board.find_by_request(actor.id.clone(), key.clone())?
+    let input = board.model.MessageInput {
+        sender: actor.id.clone(),
+        channel_id: channel_id.clone(),
+        key: key,
+        body: body,
+        reply_to: reply_to,
+        attachments_json: att,
+        progress_json: prog,
+        spin_off: spin,
+        at: at.clone(),
+    }
+    let m = board.store_board.post_message(actor, input)?
+    if prior is Option.Some(_) {
+        let r = json_resp(200, message_json(m))
+        r.headers_json = "{\"Idempotent-Replayed\":\"true\"}"
+        r
+    } else {
+        json_resp(201, message_json(m))
+    }
+}
+
+pub fn handle(req: board.model.Request, at: str) -> board.model.Response needs { std.sys.Clock, std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let path = norm_path(req.path.clone())
+    if req.method == "GET" && path == "/v1/health" { return route_health() }
+    if req.method == "GET" && path == "/" {
+        let raw_dash = if !req.token.trim().is_empty() { req.token.clone() } else {
+            let h = header_get(req.headers_json.clone(), "Authorization")
+            let bearer = if h.starts_with("Bearer ") { h[7..h.len()].clone() } else { h.clone() }
+            if !bearer.trim().is_empty() { bearer } else { header_get(req.headers_json.clone(), "X-Msgboard-Token") }
+        }
+        let who_dash: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(raw_dash.trim(), at.clone())?) } catch { board.model.Error.Unauthorized => Option.None, board.model.Error.NotFound => Option.None, _ => ? }
+        match who_dash {
+            Option.Some(_) => {},
+            Option.None => return unauthorized(),
+        }
+        let html = try { dashboard_bus_html(req.query.clone())? } catch { _ => dashboard_html() }
+        return board.model.Response { status: 200, content_type: "text/html; charset=utf-8", body: html, headers_json: "{}" }
+    }
+    if req.method == "GET" && path == "/embed" {
+        return board.model.Response { status: 200, content_type: "text/html; charset=utf-8", body: dashboard_html(), headers_json: "{}" }
+    }
+    if req.method == "GET" && path == "/manifest.webmanifest" {
+        return board.model.Response { status: 200, content_type: "application/manifest+json", body: "{\"name\":\"Blood board\",\"short_name\":\"board\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#ffffff\",\"theme_color\":\"#111111\"}", headers_json: "{}" }
+    }
+    if req.method == "GET" && path.starts_with("/icons/") {
+        return board.model.Response { status: 200, content_type: "image/png", body: "PNG", headers_json: "{}" }
+    }
+    if req.method == "GET" && path.starts_with("/fonts/") {
+        return board.model.Response { status: 200, content_type: "font/woff2", body: "", headers_json: "{}" }
+    }
+    if req.method == "GET" && (path == "/v1/guide" || path == "/agents") {
+        return board.model.Response { status: 200, content_type: "text/html; charset=utf-8", body: "<!doctype html><html lang=\"en\"><body><h1>Blood board</h1><p>Msgboard API at /v1, bus routes at /v1/bus/{post,read,ack,status,asks,consume,checkpoint}.</p></body></html>", headers_json: "{}" }
+    }
+    if (req.method == "GET" && path.starts_with("/v1/join/")) || (req.method == "POST" && (path == "/v1/join" || path.starts_with("/v1/join/"))) {
+        let dummy = board.model.Principal { id: "", name: "anon", kind: "user", role: "guest", owner_id: "", suspended: false, created_at: at.clone() }
+        let jr: board.model.Response = try { routed(dummy, req.clone(), path, at)? } catch {
+            board.model.Error.Invalid { code, message } => err_json(400, code.clone(), message.clone()),
+            board.model.Error.Conflict { code } => err_json(409, code.clone(), code.clone()),
+            board.model.Error.Forbidden => err_resp(board.model.Error.Forbidden),
+            board.model.Error.NotFound => err_resp(board.model.Error.NotFound),
+            board.model.Error.TooMany => err_resp(board.model.Error.TooMany),
+            board.model.Error.TooLarge => err_resp(board.model.Error.TooLarge),
+            _ => ?,
+        }
+        return jr
+    }
+    let raw_tok = if !req.token.trim().is_empty() { req.token.clone() } else {
+        let h = header_get(req.headers_json.clone(), "Authorization")
+        let bearer = if h.starts_with("Bearer ") { h[7..h.len()].clone() } else { h.clone() }
+        if !bearer.trim().is_empty() { bearer } else { header_get(req.headers_json.clone(), "X-Msgboard-Token") }
+    }
+    let who: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(raw_tok.trim(), at.clone())?) } catch { board.model.Error.Unauthorized => Option.None, board.model.Error.NotFound => Option.None, _ => ? }
+    let actor = match who {
+        Option.Some(p) => p,
+        Option.None => return unauthorized(),
+    }
+    if req.method == "GET" && path == "/v1/activity" {
+        let wait_s = std.text.parse_i64(query_get(req.query.clone(), "wait")) ?? 0
+        let wait = if wait_s < 0 { 0 } else if wait_s > 30 { 30 } else { wait_s }
+        let tries = wait * 40
+        let i: i64 = 0
+        while i <= tries {
+            let again_who: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(raw_tok.trim(), at.clone())?) } catch { board.model.Error.Unauthorized => Option.None, board.model.Error.NotFound => Option.None, _ => ? }
+            let cur = match again_who {
+                Option.Some(p) => p,
+                Option.None => return unauthorized(),
+            }
+            let res = try { route_activity_http(cur, req.query.clone(), at.clone())? } catch {
+                board.model.Error.Invalid { code, message } => return err_json(400, code.clone(), message.clone()),
+                _ => ?,
+            }
+            if wait == 0 { return res }
+            if res.body.contains("\"items\":[{") {
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000_000i64 })
+                let after_who: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(raw_tok.trim(), at.clone())?) } catch { board.model.Error.Unauthorized => Option.None, board.model.Error.NotFound => Option.None, _ => ? }
+                let latest = match after_who {
+                    Option.Some(p) => p,
+                    Option.None => return unauthorized(),
+                }
+                return route_activity_http(latest, req.query.clone(), at.clone())?
+            }
+            if i == tries { return res }
+            std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+            i = i + 1
+        }
+        let final_who: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(raw_tok.trim(), at.clone())?) } catch { board.model.Error.Unauthorized => Option.None, board.model.Error.NotFound => Option.None, _ => ? }
+        let final_actor = match final_who {
+            Option.Some(p) => p,
+            Option.None => return unauthorized(),
+        }
+        return route_activity_http(final_actor, req.query.clone(), at)?
+    }
+    if req.method == "GET" && path.starts_with("/v1/channels/") && path.ends_with("/messages") {
+        let mparts = std.text.split(path.clone(), "/")
+        if mparts.len() == 5 {
+            let mid = mparts[3].clone()
+            let wait_s = std.text.parse_i64(query_get(req.query.clone(), "wait")) ?? 0
+            let wait = if wait_s < 0 { 0 } else if wait_s > 30 { 30 } else { wait_s }
+            if wait > 0 {
+                let tries = wait * 40
+                let i: i64 = 0
+                while i <= tries {
+                    let again_who: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(raw_tok.trim(), at.clone())?) } catch { board.model.Error.Unauthorized => Option.None, board.model.Error.NotFound => Option.None, _ => ? }
+                    let cur = match again_who {
+                        Option.Some(p) => p,
+                        Option.None => return unauthorized(),
+                    }
+                    let res = try { route_messages_get(cur, mid.clone(), req.query.clone())? } catch {
+                        board.model.Error.Invalid { code, message } => return err_json(400, code.clone(), message.clone()),
+                        _ => ?,
+                    }
+                    if res.status != 200 || res.body.contains("\"items\":[{") || i == tries { return res }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+                    i = i + 1
+                }
+            }
+        }
+    }
+    if path != "/v1/channels" && req.body.len() > 262144u64 && !path.contains("/attachments/") {
+        return err_json(413, "too_large", "request body too large")
+    }
+    if req.body.len() > 262144u64 && path == "/v1/channels" && req.method != "PUT" {
+        return err_json(413, "too_large", "request body too large")
+    }
+    try { routed(actor, req.clone(), path, at)? } catch {
+        board.model.Error.Invalid { code, message } => err_json(400, code.clone(), message.clone()),
+        board.model.Error.Conflict { code } => err_json(409, code.clone(), code.clone()),
+        board.model.Error.Forbidden => err_resp(board.model.Error.Forbidden),
+        board.model.Error.NotFound => err_resp(board.model.Error.NotFound),
+        board.model.Error.TooLarge => err_resp(board.model.Error.TooLarge),
+        board.model.Error.TooMany => err_resp(board.model.Error.TooMany),
+        board.model.Error.RevisionConflict { expected, actual } => err_resp(board.model.Error.RevisionConflict { expected: expected, actual: actual }),
+        _ => ?,
+    }
+}
+
+priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, at: str) -> board.model.Response needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let parts = std.text.split(p.clone(), "/")
+    let method = req.method.clone()
+    let query = req.query.clone()
+    let body = req.body.clone()
+
+    // ---- M-R03 me ----
+    if method == "GET" && p == "/v1/me" { return route_me(actor)? }
+    if method == "POST" && p == "/v1/me/read-all" {
+        board.store_board.mark_all_read(actor.id, if body.trim().is_empty() { "{}" } else { body }, at)?
+        return json_resp(200, "{\"read_all\":true}")
+    }
+    if p == "/v1/me/prefs" {
+        if method == "GET" { return json_resp(200, board.store_board.get_prefs(actor.id)?) }
+        if method == "PUT" { return json_resp(200, board.store_board.put_prefs(actor.id, body, at)?) }
+    }
+    if p == "/v1/me/ping-trust" {
+        return json_resp(200, board.store_board.ping_trust(actor.id, body, at)?)
+    }
+    if parts.len() == 5 && parts[1] == "v1" && parts[2] == "me" && parts[3] == "trusted-users" {
+        if method == "PUT" { board.store_board.set_trusted_user(actor.id, parts[4].clone(), true, at)?; return json_resp(200, "{\"trusted\":true}") }
+        if method == "DELETE" { board.store_board.set_trusted_user(actor.id, parts[4].clone(), false, at)?; return json_resp(200, "{\"trusted\":false}") }
+    }
+
+    // ---- M-R04 groups ----
+    if method == "GET" && p == "/v1/channel-groups" {
+        return json_resp(200, board.store_board.list_channel_groups(actor.id)?)
+    }
+    if method == "PUT" && parts.len() == 6 && parts[1] == "v1" && parts[2] == "channel-groups" && parts[4] == "channels" {
+        board.store_board.move_channel_group(actor.id, parts[3].clone(), parts[5].clone(), at)?
+        return json_resp(200, "{\"moved\":true}")
+    }
+
+    // ---- M-R05 principals/presence ----
+    if method == "GET" && p == "/v1/principals" {
+        return json_resp(200, principals_json(board.store_board.list_principals(actor)?))
+    }
+    if method == "GET" && p == "/v1/presence" {
+        return json_resp(200, board.store_assets.presence_list(actor, at)?)
+    }
+    if method == "PATCH" && parts.len() == 4 && parts[1] == "v1" && parts[2] == "principals" {
+        let role = json_get_str(body.clone(), "role")? ?? ""
+        let profile = match json_get_raw(body.clone(), "profile")? {
+            Option.Some(v) => v,
+            Option.None => if body.trim().starts_with("{") && json_get_str(body.clone(), "role")? is Option.None { body.clone() } else { "{}" },
+        }
+        let out = board.store_board.patch_principal(actor, parts[3].clone(), role, profile, at)?
+        return json_resp(200, principal_json(out))
+    }
+
+    // ---- M-R06 suspend ----
+    if method == "POST" && parts.len() == 5 && parts[1] == "v1" && parts[2] == "principals" && (parts[4] == "suspend" || parts[4] == "unsuspend") {
+        let susp = parts[4] == "suspend"
+        let out = board.store_board.suspend_principal(actor, parts[3].clone(), susp, at)?
+        return json_resp(200, principal_json(out))
+    }
+    if method == "GET" && p == "/v1/suspended" {
+        return json_resp(200, principals_json(board.store_board.list_suspended(actor)?))
+    }
+
+    // ---- M-R07 tokens/signin ----
+    if method == "POST" && parts.len() == 5 && parts[1] == "v1" && parts[2] == "principals" && parts[4] == "token" {
+        if actor.role == "system" { return err_json(403, "forbidden", "system cannot mint tokens") }
+        let target = parts[3].clone()
+        if actor.role != "admin" && actor.id != target { return err_json(403, "forbidden", "admin or self required") }
+        let tok = board.store_board.create_token(target.clone(), at)?
+        return json_resp(201, "{\"principal_id\":${json_escape(target)},\"token\":${json_escape(tok)}}")
+    }
+    if method == "POST" && (p == "/v1/signin-link" || p == "/signin-link") {
+        let pid = json_get_str(body, "principal_id")? ?? actor.id
+        if actor.role != "admin" && actor.id != pid { return err_json(403, "forbidden", "admin or self required") }
+        let tok = board.store_board.create_token(pid, at)?
+        return json_resp(200, "{\"url\":\"/v1/join?token=${tok}\",\"token\":${json_escape(tok)}}")
+    }
+    if method == "DELETE" && parts.len() == 4 && parts[1] == "v1" && parts[2] == "tokens" {
+        let tid = parts[3].clone()
+        let owner = sql"SELECT principal_id FROM credentials WHERE id = $tid LIMIT 1".scalar_opt<str>()?
+        let pid = match owner {
+            Option.Some(p) => p,
+            Option.None => return err_resp(board.model.Error.NotFound),
+        }
+        if actor.role != "admin" && actor.id != pid { return err_json(403, "forbidden", "admin or self required") }
+        board.store_board.revoke_token(tid, at)?
+        return json_resp(200, "{\"revoked\":true}")
+    }
+
+    // ---- M-R08 invites/join ----
+    if method == "POST" && p == "/v1/invites" {
+        if actor.role == "system" { return err_json(403, "forbidden", "system cannot create invites") }
+        let role = json_get_str(body.clone(), "role")? ?? "member"
+        let max_uses = json_get_i64(body.clone(), "max_uses")? ?? 1
+        let expires = json_get_str(body.clone(), "expires_at")? ?? ""
+        let code = board.store_board.create_invite(actor, role, max_uses, expires, at)?
+        return json_resp(201, "{\"code\":${json_escape(code)}}")
+    }
+    if method == "GET" && p == "/v1/invites" {
+        if actor.role != "admin" && actor.role != "system" { return err_json(403, "forbidden", "admin required") }
+        let rows = sql"SELECT id, role, max_uses, uses, expires_at, created_at FROM invites ORDER BY created_at, id".query_as<InvHttpRow>()?
+        let out = "["
+        let i: u64 = 0
+        for r in rows {
+            if i > 0u64 { out.push(",") }
+            out.push("{\"id\":${json_escape(r.id)},\"role\":${json_escape(r.role)},\"max_uses\":${r.max_uses},\"uses\":${r.uses},\"expires_at\":${json_escape(r.expires_at)},\"created_at\":${json_escape(r.created_at)}}")
+            i = i + 1u64
+        }
+        out.push("]")
+        return json_resp(200, out)
+    }
+    if method == "DELETE" && parts.len() == 4 && parts[1] == "v1" && parts[2] == "invites" {
+        if actor.role != "admin" && actor.role != "system" { return err_json(403, "forbidden", "admin required") }
+        let invite_id = parts[3].clone()
+        let _ = sql"DELETE FROM invites WHERE id = $invite_id".exec()?
+        return json_resp(200, "{\"deleted\":true}")
+    }
+    if method == "GET" && parts.len() == 4 && parts[1] == "v1" && parts[2] == "join" {
+        let code = parts[3].clone()
+        let hash = sha256_hex(code.clone())
+        let exists = sql"SELECT COUNT(*) FROM invites WHERE code_hash = $hash".scalar<i64>()?
+        if exists == 0 { return err_json(404, "not_found", "invite not found") }
+        return json_resp(200, "{\"code\":${json_escape(code)},\"valid\":true}")
+    }
+    if method == "POST" && (p == "/v1/join" || (parts.len() == 4 && parts[1] == "v1" && parts[2] == "join")) {
+        let code = if parts.len() == 4 { parts[3].clone() } else { json_get_str(body.clone(), "code")? ?? "" }
+        let name = json_get_str(body, "name")? ?? "guest"
+        let pnew = board.store_board.join_invite(code, name, at)?
+        let tok = board.store_board.create_token(pnew.id.clone(), at)?
+        return json_resp(201, "{\"principal\":${principal_json(pnew)},\"token\":${json_escape(tok)}}")
+    }
+
+    // ---- M-R09 settings ----
+    if p == "/v1/settings" {
+        if method == "GET" { return json_resp(200, board.store_board.get_settings()?) }
+        if method == "PATCH" { return json_resp(200, board.store_board.patch_settings(actor, body, at)?) }
+    }
+
+    // ---- M-R10 channels/messages ----
+    if method == "GET" && p == "/v1/channels" {
+        let inc = query_get(query, "archived") == "true" || query_get(query, "include_archived") == "true"
+        return json_resp(200, channels_json(board.store_board.list_channels(actor, inc)?))
+    }
+    if method == "POST" && p == "/v1/channels" {
+        if actor.role == "guest" { return err_json(403, "forbidden", "guests cannot create channels") }
+        let name = json_get_str(body.clone(), "name")? ?? ""
+        let desc = json_get_str(body.clone(), "description")? ?? ""
+        let kind = json_get_str(body.clone(), "kind")? ?? "public"
+        let mode = json_get_str(body.clone(), "post_mode")? ?? "normal"
+        let ch = board.store_board.create_channel(actor, name, desc, kind, mode, at)?
+        return json_resp(201, channel_json(ch))
+    }
+    if method == "GET" && parts.len() == 4 && parts[1] == "v1" && parts[2] == "messages" {
+        let m = message_by_id(parts[3].clone())?
+        let _ = board.store_board.get_channel(actor, m.channel_id.clone())?
+        return json_resp(200, message_json(m))
+    }
+
+    // ---- channel-specific routes ----
+    if parts.len() >= 4 && parts[1] == "v1" && parts[2] == "channels" {
+        let cid = parts[3].clone()
+
+        // M-R11 export/import
+        if parts.len() == 5 && parts[4] == "export" && method == "GET" {
+            return json_resp(200, board.store_assets.export_channel(actor, cid)?)
+        }
+        if parts.len() == 5 && parts[4] == "import" && method == "POST" {
+            let dry = query_get(query.clone(), "dry_run") == "1" || query_get(query.clone(), "dry_run") == "true"
+            let keep = query_get(query.clone(), "keep_target_doc") == "1" || query_get(query.clone(), "keep_target_doc") == "true"
+            return json_resp(200, board.store_assets.import_channel(actor, cid, body, dry, keep, at)?)
+        }
+        // M-R12 doc
+        if parts.len() >= 5 && parts[4] == "doc" {
+            if parts.len() == 5 {
+                if method == "GET" { return json_resp(200, doc_json(board.store_assets.get_doc(actor, cid)?)) }
+                if method == "PUT" {
+                    let dbody = json_get_str(body.clone(), "body")? ?? ""
+                    let base = json_get_i64(body.clone(), "base_version")? ?? 0
+                    return json_resp(200, doc_json(board.store_assets.put_doc(actor, cid, dbody, base, at)?))
+                }
+            }
+            if parts.len() >= 6 && parts[5] == "versions" {
+                if parts.len() == 6 { return json_resp(200, docs_json(board.store_assets.list_doc_versions(actor, cid)?)) }
+                if parts.len() == 7 && method == "GET" {
+                    let ver = std.text.parse_i64(parts[6].clone()) ?? -1
+                    return json_resp(200, doc_json(board.store_assets.get_doc_version(actor, cid, ver)?))
+                }
+            }
+        }
+        // M-R13 delete channel
+        if parts.len() == 4 && method == "DELETE" {
+            board.store_board.delete_channel(actor, cid, query_get(query, "confirm"), at)?
+            return json_resp(200, "{\"deleted\":true}")
+        }
+        // M-R14 info/patch/archive
+        if parts.len() == 5 && parts[4] == "info" && method == "GET" {
+            return json_resp(200, channel_json(board.store_board.get_channel(actor, cid)?))
+        }
+        if parts.len() == 4 && method == "PATCH" {
+            return json_resp(200, channel_json(board.store_board.patch_channel(actor, cid, body, at)?))
+        }
+        if parts.len() == 5 && parts[4] == "archive" && method == "POST" {
+            let arch = json_get_bool(body.clone(), "archived")? ?? true
+            return json_resp(200, channel_json(board.store_board.archive_channel(actor, cid, arch, at)?))
+        }
+        // M-R17 channel read
+        if parts.len() == 5 && parts[4] == "read" && method == "POST" {
+            let seq = json_get_i64(body.clone(), "seq")? ?? 0
+            board.store_board.mark_channel_read(board.model.ReadMark { principal_id: actor.id.clone(), channel_id: cid.clone(), seq: seq, thread_id: "", at: at.clone() })?
+            return json_resp(200, "{\"read\":true}")
+        }
+        // M-R15 thread subscriptions
+        if parts.len() == 5 && parts[4] == "thread-subscriptions" && method == "GET" {
+            let rj = roots_json(query_get(query, "roots"))
+            return json_resp(200, board.store_board.list_thread_subscriptions(actor.id, cid, rj)?)
+        }
+        if parts.len() >= 6 && parts[4] == "threads" {
+            let tid = parts[5].clone()
+            if parts.len() == 7 && parts[6] == "subscription" {
+                if method == "GET" {
+                    let rj = "[\"${tid}\"]"
+                    return json_resp(200, board.store_board.list_thread_subscriptions(actor.id, cid, rj)?)
+                }
+                if method == "PUT" {
+                    let sub = json_get_bool(body.clone(), "subscribed")? ?? true
+                    board.store_board.set_thread_subscription(actor.id, cid, tid, sub, at)?
+                    return json_resp(200, "{\"subscribed\":${sub}}")
+                }
+            }
+            if parts.len() == 7 && parts[6] == "read" && method == "POST" {
+                let seq_in = json_get_i64(body.clone(), "seq")? ?? -1
+                let seq = if seq_in >= 0 { seq_in } else {
+                    let mx = sql"SELECT COALESCE(MAX(seq), 0) FROM messages WHERE channel_id = $cid AND (id = $tid OR thread_id = $tid) AND deleted_at = ''".scalar_opt<i64>()?
+                    match mx { Option.Some(n) => n, Option.None => 0 }
+                }
+                board.store_board.mark_thread_read(actor.id, cid, tid, seq, at)?
+                return json_resp(200, "{\"read\":true,\"seq\":${seq}}")
+            }
+            // M-R16 thread pins
+            if parts.len() == 7 && parts[6] == "pin" {
+                if method == "PUT" { board.store_board.pin_thread(actor.id, cid, tid, at)?; return json_resp(200, "{\"pinned\":true}") }
+                if method == "DELETE" { board.store_board.unpin_thread(actor.id, cid, tid, at)?; return json_resp(200, "{\"pinned\":false}") }
+            }
+            // M-R24 spin-offs / summaries
+            if parts.len() == 7 && parts[6] == "spin-offs" && method == "GET" {
+                return json_resp(200, messages_json(board.store_assets.list_spin_offs(actor, cid, tid)?))
+            }
+            if parts.len() >= 7 && parts[6] == "summaries" {
+                if method == "GET" { return json_resp(200, summaries_json(board.store_assets.list_summaries(actor, cid, tid)?)) }
+                if method == "POST" {
+                    let agent = json_get_str(body.clone(), "agent_id")? ?? ""
+                    let rq = board.store_assets.create_summary_request(actor, cid, tid, agent, at)?
+                    return json_resp(201, summary_req_json(rq))
+                }
+            }
+        }
+        // M-R21 members / mention candidates
+        if parts.len() == 5 && parts[4] == "members" {
+            if method == "GET" { return json_resp(200, principals_json(board.store_board.list_members(actor, cid)?)) }
+            if method == "POST" {
+                let pid = json_get_str(body.clone(), "principal_id")? ?? json_get_str(body.clone(), "id")? ?? ""
+                board.store_board.add_member(actor, cid, pid, at)?
+                return json_resp(200, "{\"added\":true}")
+            }
+            if method == "DELETE" {
+                let pid = query_get(query, "principal_id")
+                board.store_board.remove_member(actor, cid, pid, at)?
+                return json_resp(200, "{\"removed\":true}")
+            }
+        }
+        if parts.len() == 6 && parts[4] == "members" && method == "DELETE" {
+            board.store_board.remove_member(actor, cid, parts[5].clone(), at)?
+            return json_resp(200, "{\"removed\":true}")
+        }
+        // M-R29 pins
+        if parts.len() == 5 && parts[4] == "pins" {
+            if method == "GET" { return json_resp(200, messages_json(board.store_board.list_pins(actor, cid)?)) }
+            if method == "PUT" {
+                let mid = json_get_str(body, "message_id")? ?? ""
+                board.store_board.pin_message(actor, cid, mid, at)?
+                return json_resp(200, "{\"pinned\":true}")
+            }
+        }
+        if parts.len() == 6 && parts[4] == "pins" {
+            if method == "PUT" { board.store_board.pin_message(actor, cid, parts[5].clone(), at)?; return json_resp(200, "{\"pinned\":true}") }
+            if method == "DELETE" { board.store_board.unpin_message(actor, cid, parts[5].clone(), at)?; return json_resp(200, "{\"pinned\":false}") }
+        }
+        // M-R33 upload
+        if parts.len() == 6 && parts[4] == "attachments" && method == "PUT" {
+            let upload_id = parts[5].clone()
+            if body.len() > board.model.MAX_ATTACHMENT_BYTES {
+                return err_json(413, "too_large", "attachment exceeds 50MiB")
+            }
+            let fname = header_get(req.headers_json.clone(), "X-Filename")
+            let safe_name = if fname.trim().is_empty() { "upload.bin" } else { fname }
+            let checksum = header_get(req.headers_json.clone(), "X-Checksum-Sha256")
+            let data = std.bytes.of_str(body.clone())
+            let nbytes = data.len()
+            let att = board.store_assets.put_attachment(actor, cid, upload_id, safe_name, "application/octet-stream", checksum, nbytes, data, at)?
+            return json_resp(201, attachment_json(att))
+        }
+        // M-R10 channel messages: GET/POST
+        if parts.len() == 5 && parts[4] == "messages" {
+            if method == "GET" { return route_messages_get(actor, cid, query)? }
+            if method == "POST" { return route_messages_post(actor, cid, req.headers_json.clone(), body, at)? }
+        }
+        // M-R26/27/28/29/30 message subroutes
+        if parts.len() >= 6 && parts[4] == "messages" {
+            let mid = parts[5].clone()
+            if parts.len() == 6 && method == "PATCH" {
+                let new_body = json_get_str(body.clone(), "body")? ?? ""
+                let m = board.store_board.edit_message(actor, board.model.EditInput { actor: actor.id.clone(), message_id: mid, body: new_body, at: at.clone() })?
+                return json_resp(200, message_json(m))
+            }
+            if parts.len() == 6 && method == "DELETE" {
+                board.store_board.delete_message(actor, cid, mid, at)?
+                return json_resp(200, "{\"deleted\":true}")
+            }
+            if parts.len() == 7 && parts[6] == "revisions" && method == "GET" {
+                let revs = board.store_board.list_revisions(actor, cid, mid)?
+                let out = "["
+                let i: u64 = 0
+                for r in revs {
+                    if i > 0u64 { out.push(",") }
+                    out.push(json_escape(r))
+                    i = i + 1u64
+                }
+                out.push("]")
+                return json_resp(200, "{\"revisions\":${out}}")
+            }
+            if parts.len() == 7 && parts[6] == "reactions" && method == "GET" {
+                let _ = board.store_board.get_channel(actor, cid.clone())?
+                let rows = sql"SELECT emoji, principal_id, created_at FROM reactions WHERE channel_id = $cid AND message_id = $mid ORDER BY created_at, emoji, principal_id".query_as<ReactHttpRow>()?
+                let out = "["
+                let i: u64 = 0
+                for r in rows {
+                    if i > 0u64 { out.push(",") }
+                    out.push("{\"emoji\":${json_escape(r.emoji)},\"principal_id\":${json_escape(r.principal_id)},\"created_at\":${json_escape(r.created_at)}}")
+                    i = i + 1u64
+                }
+                out.push("]")
+                return json_resp(200, "{\"reactions\":${out}}")
+            }
+            if parts.len() == 8 && parts[6] == "reactions" {
+                let emoji = parts[7].clone()
+                if method == "PUT" { board.store_board.add_reaction(actor, cid, mid, emoji, at)?; return json_resp(200, "{\"added\":true}") }
+                if method == "DELETE" { board.store_board.remove_reaction(actor, cid, mid, emoji, at)?; return json_resp(200, "{\"removed\":true}") }
+            }
+            if parts.len() == 7 && parts[6] == "progress" {
+                if method == "PUT" {
+                    let prog = match json_get_raw(body.clone(), "progress")? {
+                        Option.Some(v) => v,
+                        Option.None => if body.trim().is_empty() { "{}" } else { body },
+                    }
+                    let m = board.store_board.set_progress(actor, cid, mid, prog, at)?
+                    return json_resp(200, message_json(m))
+                }
+                if method == "DELETE" {
+                    let m = board.store_board.set_progress(actor, cid, mid, "{}", at)?
+                    return json_resp(200, message_json(m))
+                }
+            }
+            if parts.len() == 8 && parts[6] == "progress" && parts[7] == "log" && method == "POST" {
+                let step = match json_get_raw(body.clone(), "step")? {
+                    Option.Some(v) => v,
+                    Option.None => if body.trim().is_empty() { "{}" } else { body },
+                }
+                let m = board.store_board.log_progress(actor, cid, mid, step, at)?
+                return json_resp(200, message_json(m))
+            }
+        }
+    }
+
+    // ---- M-R16 me threads/delegates ----
+    if method == "GET" && p == "/v1/me/threads" {
+        let limit = std.text.parse_i64(query_get(query.clone(), "limit")) ?? 50
+        let before = query_get(query.clone(), "before")
+        let summary = query_get(query.clone(), "summary") == "true" || query_get(query.clone(), "summary") == "1"
+        return json_resp(200, board.store_board.list_me_threads(actor.id, limit, before, summary)?)
+    }
+    if method == "GET" && p == "/v1/me/pin-delegates" {
+        return json_resp(200, board.store_board.list_pin_delegates(actor.id)?)
+    }
+    if parts.len() == 5 && parts[1] == "v1" && parts[2] == "me" && parts[3] == "pin-delegates" {
+        if method == "PUT" { board.store_board.put_pin_delegate(actor.id, parts[4].clone(), at)?; return json_resp(200, "{\"delegate\":true}") }
+        if method == "DELETE" { board.store_board.delete_pin_delegate(actor.id, parts[4].clone(), at)?; return json_resp(200, "{\"delegate\":false}") }
+    }
+
+    // ---- M-R18 search ----
+    if method == "GET" && p == "/v1/search" {
+        let lim = std.text.parse_i64(query_get(query.clone(), "limit")) ?? 50
+        let off = std.text.parse_i64(query_get(query.clone(), "offset")) ?? 0
+        let q = board.model.SearchQuery {
+            q: query_get(query.clone(), "q"),
+            channel: query_get(query.clone(), "channel"),
+            sender: query_get(query.clone(), "sender"),
+            after: query_get(query.clone(), "after"),
+            before: query_get(query.clone(), "before"),
+            sort: query_get(query.clone(), "sort"),
+            limit: lim,
+            offset: off,
+            reader_id: actor.id.clone(),
+        }
+        return json_resp(200, messages_json(board.store_board_more.search(q)?))
+    }
+
+    // ---- M-R19 analytics ----
+    if method == "GET" && p == "/v1/analytics" {
+        let days = std.text.parse_i64(query_get(query.clone(), "days")) ?? 7
+        let top_k = std.text.parse_i64(query_get(query.clone(), "top_k")) ?? 10
+        if days <= 0 { return err_json(422, "validation_error", "days must be positive") }
+        return json_resp(200, board.store_assets.analytics(actor, days, query_get(query.clone(), "from"), query_get(query.clone(), "to"), top_k)?)
+    }
+
+    // ---- M-R21 mention candidates ----
+    if method == "GET" && p == "/v1/mention-candidates" {
+        let cid = query_get(query.clone(), "channel_id")
+        return json_resp(200, principals_json(board.store_board.mention_candidates(actor, cid, query_get(query.clone(), "prefix"))?))
+    }
+
+    // ---- M-R22 DMs ----
+    if method == "POST" && p == "/v1/dms" {
+        let wid = json_get_str(body.clone(), "with")? ?? json_get_str(body.clone(), "with_id")? ?? ""
+        let prior = sql"SELECT COUNT(*) FROM channels c WHERE c.kind = 'dm' AND c.deleted_at = '' AND EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.principal_id = ${actor.id}) AND EXISTS (SELECT 1 FROM channel_members m2 WHERE m2.channel_id = c.id AND m2.principal_id = $wid)".scalar<i64>()?
+        let ch = board.store_board.create_dm(actor, wid, at)?
+        return json_resp(if prior > 0 { 200 } else { 201 }, channel_json(ch))
+    }
+    if parts.len() == 5 && parts[1] == "v1" && parts[2] == "dms" && parts[4] == "hidden" {
+        if method == "PUT" { board.store_board.hide_dm(actor.id, parts[3].clone(), true, at)?; return json_resp(200, "{\"hidden\":true}") }
+        if method == "DELETE" { board.store_board.hide_dm(actor.id, parts[3].clone(), false, at)?; return json_resp(200, "{\"hidden\":false}") }
+    }
+
+    // ---- M-R23 tasks ----
+    if method == "GET" && p == "/v1/tasks" {
+        let lim = std.text.parse_i64(query_get(query.clone(), "limit")) ?? 50
+        let off = std.text.parse_i64(query_get(query.clone(), "offset")) ?? 0
+        let page = board.store_board_more.list_tasks(actor, query_get(query.clone(), "channel_id"), query_get(query.clone(), "status"), lim, off)?
+        let out = "["
+        let i: u64 = 0
+        for t in page.items {
+            if i > 0u64 { out.push(",") }
+            out.push(task_json(t))
+            i = i + 1u64
+        }
+        out.push("]")
+        return json_resp(200, "{\"items\":${out},\"next_cursor\":${page.next_cursor},\"has_more\":${page.has_more}}")
+    }
+    if method == "GET" && p == "/v1/tasks/unread" {
+        return json_resp(200, board.store_board_more.task_unread(actor)?)
+    }
+    if method == "POST" && p == "/v1/tasks/read" {
+        let ids = if body.trim().starts_with("[") { body.clone() } else { json_get_raw(body, "ids")? ?? "[]" }
+        board.store_board_more.mark_tasks_read(actor.id, ids, at)?
+        return json_resp(200, board.store_board_more.task_unread(actor)?)
+    }
+    if method == "GET" && parts.len() == 5 && parts[1] == "v1" && parts[2] == "tasks" && parts[3] == "items" {
+        let t = board.store_board_more.get_task(actor, parts[4].clone())?
+        return json_resp(200, task_json(t))
+    }
+    if method == "PUT" && parts.len() == 6 && parts[1] == "v1" && parts[2] == "tasks" && parts[3] == "items" && parts[4] == "by-key" {
+        let t = board.store_board_more.upsert_task_by_key(actor, parts[5].clone(), body, at)?
+        return json_resp(200, task_json(t))
+    }
+    if method == "POST" && parts.len() == 6 && parts[1] == "v1" && parts[2] == "tasks" && parts[3] == "items" && parts[5] == "actions" {
+        let action = json_get_str(body.clone(), "action")? ?? ""
+        let key = header_get(req.headers_json.clone(), "Idempotency-Key")
+        let t = board.store_board_more.task_action(actor, parts[4].clone(), action, body, key, at)?
+        return json_resp(200, task_json(t))
+    }
+    if method == "POST" && parts.len() == 6 && parts[1] == "v1" && parts[2] == "tasks" && parts[3] == "items" && parts[5] == "move" {
+        let t = board.store_board_more.move_task(actor, parts[4].clone(), body, at)?
+        return json_resp(200, task_json(t))
+    }
+
+    // ---- M-R24 summaries and spin-offs ----
+    if method == "GET" && p == "/v1/summary-agents" {
+        return json_resp(200, principals_json(board.store_assets.list_summary_agents(actor)?))
+    }
+    if method == "PATCH" && parts.len() == 5 && parts[1] == "v1" && parts[2] == "messages" && parts[4] == "spin-off" {
+        let spin = json_get_str(body, "spin_off")? ?? ""
+        let m = board.store_assets.patch_spin_off(actor, parts[3].clone(), spin, at)?
+        return json_resp(200, message_json(m))
+    }
+    if parts.len() >= 3 && parts[1] == "v1" && parts[2] == "summary-requests" {
+        if method == "POST" && parts.len() == 3 {
+            let cid = json_get_str(body.clone(), "channel_id")? ?? ""
+            let tid = json_get_str(body.clone(), "thread_id")? ?? ""
+            let aid = json_get_str(body.clone(), "agent_id")? ?? ""
+            let rq = board.store_assets.create_summary_request(actor, cid, tid, aid, at)?
+            return json_resp(201, summary_req_json(rq))
+        }
+        if parts.len() == 4 && method == "GET" {
+            let rq = board.store_assets.get_summary_request(actor, parts[3].clone())?
+            return json_resp(200, summary_req_json(rq))
+        }
+        if parts.len() == 4 && method == "DELETE" {
+            board.store_assets.delete_summary_request(actor, parts[3].clone(), at)?
+            return json_resp(200, "{\"deleted\":true}")
+        }
+        if parts.len() == 5 && parts[4] == "result" && method == "POST" {
+            let rbody = json_get_str(body, "body")? ?? ""
+            let s = board.store_assets.put_summary_result(actor, parts[3].clone(), rbody, at)?
+            return json_resp(200, summary_json(s))
+        }
+    }
+
+    // ---- M-R27/28 message-scoped reactions/progress ----
+    if parts.len() >= 4 && parts[1] == "v1" && parts[2] == "messages" {
+        let mid = parts[3].clone()
+        let cid = channel_of_message(mid.clone())?
+        if parts.len() == 5 && parts[4] == "reactions" && method == "GET" {
+            let _ = board.store_board.get_channel(actor, cid.clone())?
+            let rows = sql"SELECT emoji, principal_id, created_at FROM reactions WHERE message_id = $mid ORDER BY created_at, emoji, principal_id".query_as<ReactHttpRow>()?
+            let out = "["
+            let i: u64 = 0
+            for r in rows {
+                if i > 0u64 { out.push(",") }
+                out.push("{\"emoji\":${json_escape(r.emoji)},\"principal_id\":${json_escape(r.principal_id)},\"created_at\":${json_escape(r.created_at)}}")
+                i = i + 1u64
+            }
+            out.push("]")
+            return json_resp(200, "{\"reactions\":${out}}")
+        }
+        if parts.len() == 6 && parts[4] == "reactions" {
+            let emoji = parts[5].clone()
+            if method == "PUT" { board.store_board.add_reaction(actor, cid, mid, emoji, at)?; return json_resp(200, "{\"added\":true}") }
+            if method == "DELETE" { board.store_board.remove_reaction(actor, cid, mid, emoji, at)?; return json_resp(200, "{\"removed\":true}") }
+        }
+        if parts.len() == 5 && parts[4] == "progress" {
+            if method == "PUT" {
+                let prog = match json_get_raw(body.clone(), "progress")? {
+                    Option.Some(v) => v,
+                    Option.None => if body.trim().is_empty() { "{}" } else { body },
+                }
+                return json_resp(200, message_json(board.store_board.set_progress(actor, cid, mid, prog, at)?))
+            }
+            if method == "DELETE" { return json_resp(200, message_json(board.store_board.set_progress(actor, cid, mid, "{}", at)?)) }
+        }
+        if parts.len() == 6 && parts[4] == "progress" && parts[5] == "log" && method == "POST" {
+            let step = match json_get_raw(body.clone(), "step")? {
+                Option.Some(v) => v,
+                Option.None => if body.trim().is_empty() { "{}" } else { body },
+            }
+            return json_resp(200, message_json(board.store_board.log_progress(actor, cid, mid, step, at)?))
+        }
+    }
+
+    // ---- M-R32 profile/avatar/pattern ----
+    if parts.len() >= 4 && parts[1] == "v1" && parts[2] == "principals" {
+        let pid = parts[3].clone()
+        if parts.len() == 5 && parts[4] == "profile" && method == "GET" {
+            return json_resp(200, board.store_assets.get_profile(actor, pid)?)
+        }
+        if parts.len() == 5 && parts[4] == "avatar" {
+            if method == "GET" {
+                let data = board.store_assets.get_avatar(actor, pid)?
+                let body_text = std.bytes.to_str(data) ?? ""
+                return board.model.Response { status: 200, content_type: "image/png", body: body_text, headers_json: "{}", body_bytes: Option.Some(data) }
+            }
+            if method == "PUT" {
+                let ctype = if body.contains("svg") { "image/svg+xml" } else { "image/png" }
+                let ver = board.store_assets.put_avatar(actor, pid, ctype, std.bytes.of_str(body), at)?
+                return json_resp(200, "{\"avatar_version\":${ver}}")
+            }
+            if method == "DELETE" {
+                board.store_assets.delete_avatar(actor, pid, at)?
+                return json_resp(200, "{\"deleted\":true}")
+            }
+        }
+        if parts.len() == 5 && parts[4] == "pattern" && method == "PUT" {
+            let pat = match json_get_raw(body.clone(), "pattern")? {
+                Option.Some(v) => v,
+                Option.None => body,
+            }
+            board.store_assets.put_pattern(actor, pid, pat, at)?
+            return json_resp(200, "{\"ok\":true}")
+        }
+    }
+
+    // ---- M-R34 attachments ----
+    if parts.len() >= 4 && parts[1] == "v1" && parts[2] == "attachments" {
+        let aid = parts[3].clone()
+        if parts.len() == 4 && method == "GET" {
+            let att = board.store_assets.get_attachment(actor, aid.clone())?
+            let data = board.store_assets.read_attachment(actor, aid, 0, -1)?
+            let body_text = std.bytes.to_str(data) ?? ""
+            return board.model.Response { status: 200, content_type: att.content_type.clone(), body: body_text, headers_json: "{\"X-Content-Type-Options\":\"nosniff\"}", body_bytes: Option.Some(data) }
+        }
+        if parts.len() == 5 && parts[4] == "info" && method == "GET" {
+            return json_resp(200, attachment_json(board.store_assets.get_attachment(actor, aid)?))
+        }
+    }
+
+    err_json(404, "not_found", "no such route")
+}

@@ -1,0 +1,367 @@
+namespace board.bus_import;
+
+// Read-only importer for a snapshot of the old coordination bus database. The source is opened
+// with bsqlite.Database.open (a pinned reader; sql.sqlite.Open would open a writer); the target is
+// the caller's sql.Db layer. Rows keep their original sequence/message_id/idempotency/created_at.
+
+@derive(sql.Row)
+priv struct TargetDigestRow {
+    pub idempotency_key: str,
+    pub sender: str,
+    pub recipient: str,
+    pub task_id: str,
+    pub kind: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub message_sha256: str,
+}
+
+priv fn import_error(message: str) -> board.model.Error {
+    board.model.Error.Invalid { code: "IMPORT_ERROR", message: message.clone() }
+}
+
+priv fn query_source(mut db: bsqlite.Database, q: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { board.model.Error } {
+    try {
+        db.query(q)?
+    } catch {
+        _ => fail import_error("source query failed"),
+    }
+}
+
+priv fn int_at(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if row >= rs.rows.len() { return 0 }
+    if col >= rs.rows[row].vals.len() { return 0 }
+    rs.rows[row].vals[col].as_i64() ?? 0
+}
+
+priv fn text_at(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if row >= rs.rows.len() { return "" }
+    if col >= rs.rows[row].vals.len() { return "" }
+    rs.rows[row].vals[col].as_str() ?? ""
+}
+
+priv fn source_count(mut db: bsqlite.Database, table: str) -> i64 needs { std.sys.Fs } fails { board.model.Error } {
+    let q = "SELECT COUNT(*) FROM ${table}"
+    let rs = query_source(mut db, q)?
+    int_at(rs, 0, 0)
+}
+
+priv fn source_scalar(mut db: bsqlite.Database, q: str) -> i64 needs { std.sys.Fs } fails { board.model.Error } {
+    let rs = query_source(mut db, q)?
+    int_at(rs, 0, 0)
+}
+
+priv fn scan_source(mut db: bsqlite.Database, dry_run: bool) -> board.model.ImportReport needs { std.sys.Fs } fails { board.model.Error } {
+    let messages = source_count(mut db, "coordination_messages")?
+    let acks = source_count(mut db, "coordination_acks")?
+    let consumers = source_count(mut db, "coordination_consumers")?
+    let dispositions = source_count(mut db, "coordination_dispositions")?
+    let deliveries = source_count(mut db, "coordination_deliveries")?
+    let max_sequence = source_scalar(mut db, "SELECT COALESCE(MAX(sequence), 0) FROM coordination_messages")?
+    let digest_mismatches: i64 = 0
+    let malformed_evidence: i64 = 0
+    let offset: u64 = 0
+    while true {
+        let q = "SELECT idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256 FROM coordination_messages ORDER BY sequence LIMIT 10000 OFFSET ${offset}"
+        let rows = query_source(mut db, q)?
+        if rows.len() == 0 { break }
+        for i in 0..rows.len() {
+            let key = text_at(rows, i, 0)
+            let sender = text_at(rows, i, 1)
+            let recipient = text_at(rows, i, 2)
+            let task_id = text_at(rows, i, 3)
+            let kind = text_at(rows, i, 4)
+            let summary = text_at(rows, i, 5)
+            let evidence = text_at(rows, i, 6)
+            let stored = text_at(rows, i, 7)
+            let digest = try {
+                board.rules.message_sha256(key, sender, recipient, task_id, kind, summary, evidence)?
+            } catch {
+                _ => {
+                    malformed_evidence += 1
+                    ""
+                },
+            }
+            if !digest.is_empty() && digest != stored { digest_mismatches += 1 }
+        }
+        offset += rows.len()
+        if rows.len() < 10000 { break }
+    }
+    let bad_dispositions = source_scalar(mut db, "SELECT COUNT(*) FROM coordination_dispositions WHERE disposition NOT IN ('CONSUMED','REJECTED','IGNORED','FAILED_RETRYABLE','FAILED_FINAL','ROUTED') OR length(trim(reason_code)) = 0")?
+    let dangling_acks = source_scalar(mut db, "SELECT COUNT(*) FROM coordination_acks WHERE message_id NOT IN (SELECT message_id FROM coordination_messages)")?
+    let dangling_dispositions = source_scalar(mut db, "SELECT COUNT(*) FROM coordination_dispositions WHERE message_id NOT IN (SELECT message_id FROM coordination_messages)")?
+    let dangling_deliveries = source_scalar(mut db, "SELECT COUNT(*) FROM coordination_deliveries WHERE message_id NOT IN (SELECT message_id FROM coordination_messages)")?
+    let blockers: Vec<str> = []
+    if bad_dispositions > 0 { blockers.push("unknown dispositions: ${bad_dispositions}") }
+    if dangling_acks > 0 { blockers.push("dangling acks: ${dangling_acks}") }
+    if dangling_dispositions > 0 { blockers.push("dangling dispositions: ${dangling_dispositions}") }
+    if dangling_deliveries > 0 { blockers.push("dangling deliveries: ${dangling_deliveries}") }
+    board.model.ImportReport {
+        dry_run: dry_run,
+        messages: messages,
+        acks: acks,
+        consumers: consumers,
+        dispositions: dispositions,
+        deliveries: deliveries,
+        digest_mismatches: digest_mismatches,
+        malformed_evidence: malformed_evidence,
+        max_sequence: max_sequence,
+        blockers: blockers,
+    }
+}
+
+pub fn plan_import(bus_db_path: str) -> board.model.ImportReport needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let db = try {
+        bsqlite.Database.open(bus_db_path)?
+    } catch {
+        _ => fail import_error("cannot open source snapshot read-only"),
+    }
+    defer bsqlite.Database.close(move db)
+    scan_source(mut db, true)?
+}
+
+priv fn copy_messages(mut db: bsqlite.Database) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error, board.model.Error } {
+    let offset: u64 = 0
+    while true {
+        let q = "SELECT sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at FROM coordination_messages ORDER BY sequence LIMIT 10000 OFFSET ${offset}"
+        let rows = query_source(mut db, q)?
+        if rows.len() == 0 { break }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for i in 0..rows.len() {
+                let sequence = int_at(rows, i, 0)
+                let message_id = text_at(rows, i, 1)
+                let key = text_at(rows, i, 2)
+                let sender = text_at(rows, i, 3)
+                let recipient = text_at(rows, i, 4)
+                let task_id = text_at(rows, i, 5)
+                let kind = text_at(rows, i, 6)
+                let summary = text_at(rows, i, 7)
+                let evidence = text_at(rows, i, 8)
+                let digest = text_at(rows, i, 9)
+                let created = text_at(rows, i, 10)
+                let _ = tx.exec(sql"INSERT INTO coordination_messages(sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class) VALUES($sequence, $message_id, $key, $sender, $recipient, $task_id, $kind, $summary, $evidence, $digest, $created, 'mail')")?
+            }
+        })?
+        offset += rows.len()
+        if rows.len() < 10000 { break }
+    }
+}
+
+priv fn copy_acks(mut db: bsqlite.Database) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error, board.model.Error } {
+    let offset: u64 = 0
+    while true {
+        let q = "SELECT message_id, recipient, status, note, acknowledged_at, COALESCE(job_id, '') FROM coordination_acks ORDER BY message_id, recipient LIMIT 10000 OFFSET ${offset}"
+        let rows = query_source(mut db, q)?
+        if rows.len() == 0 { break }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for i in 0..rows.len() {
+                let message_id = text_at(rows, i, 0)
+                let recipient = text_at(rows, i, 1)
+                let status = text_at(rows, i, 2)
+                let note = text_at(rows, i, 3)
+                let acknowledged_at = text_at(rows, i, 4)
+                let job_id = text_at(rows, i, 5)
+                let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($message_id, $recipient, $status, $note, $acknowledged_at, $job_id)")?
+            }
+        })?
+        offset += rows.len()
+        if rows.len() < 10000 { break }
+    }
+}
+
+priv fn copy_consumers(mut db: bsqlite.Database) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error, board.model.Error } {
+    let offset: u64 = 0
+    while true {
+        let q = "SELECT recipient, cursor, updated_at FROM coordination_consumers ORDER BY recipient LIMIT 10000 OFFSET ${offset}"
+        let rows = query_source(mut db, q)?
+        if rows.len() == 0 { break }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for i in 0..rows.len() {
+                let recipient = text_at(rows, i, 0)
+                let cursor = int_at(rows, i, 1)
+                let updated_at = text_at(rows, i, 2)
+                let _ = tx.exec(sql"INSERT INTO coordination_consumers(recipient, cursor, updated_at) VALUES($recipient, $cursor, $updated_at)")?
+            }
+        })?
+        offset += rows.len()
+        if rows.len() < 10000 { break }
+    }
+}
+
+priv fn copy_dispositions(mut db: bsqlite.Database) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error, board.model.Error } {
+    let offset: u64 = 0
+    while true {
+        let q = "SELECT message_id, recipient, disposition, reason_code, detail, COALESCE(job_id, ''), created_at FROM coordination_dispositions ORDER BY message_id, recipient LIMIT 10000 OFFSET ${offset}"
+        let rows = query_source(mut db, q)?
+        if rows.len() == 0 { break }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for i in 0..rows.len() {
+                let message_id = text_at(rows, i, 0)
+                let recipient = text_at(rows, i, 1)
+                let disposition = text_at(rows, i, 2)
+                let reason_code = text_at(rows, i, 3)
+                let detail = text_at(rows, i, 4)
+                let job_id = text_at(rows, i, 5)
+                let created_at = text_at(rows, i, 6)
+                let _ = tx.exec(sql"INSERT INTO coordination_dispositions(message_id, recipient, disposition, reason_code, detail, job_id, created_at) VALUES($message_id, $recipient, $disposition, $reason_code, $detail, $job_id, $created_at)")?
+            }
+        })?
+        offset += rows.len()
+        if rows.len() < 10000 { break }
+    }
+}
+
+priv fn copy_deliveries(mut db: bsqlite.Database) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error, board.model.Error } {
+    let offset: u64 = 0
+    while true {
+        let q = "SELECT message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, COALESCE(assignment_id, ''), COALESCE(assignment_epoch, 0), created_at FROM coordination_deliveries ORDER BY message_id, recipient, attempt LIMIT 10000 OFFSET ${offset}"
+        let rows = query_source(mut db, q)?
+        if rows.len() == 0 { break }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for i in 0..rows.len() {
+                let message_id = text_at(rows, i, 0)
+                let recipient = text_at(rows, i, 1)
+                let attempt = int_at(rows, i, 2)
+                let provider = text_at(rows, i, 3)
+                let route = text_at(rows, i, 4)
+                let stage = text_at(rows, i, 5)
+                let claim_token = text_at(rows, i, 6)
+                let claimed_until = text_at(rows, i, 7)
+                let evidence_json = text_at(rows, i, 8)
+                let assignment_id = text_at(rows, i, 9)
+                let assignment_epoch = int_at(rows, i, 10)
+                let created_at = text_at(rows, i, 11)
+                let _ = tx.exec(sql"INSERT INTO coordination_deliveries(message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at) VALUES($message_id, $recipient, $attempt, $provider, $route, $stage, $claim_token, $claimed_until, $evidence_json, $assignment_id, $assignment_epoch, $created_at)")?
+            }
+        })?
+        offset += rows.len()
+        if rows.len() < 10000 { break }
+    }
+}
+
+priv fn checkpoint_fields(evidence_json: str) -> (i64, str, str) {
+    let revision: i64 = 0
+    let prev_digest = ""
+    let digest = ""
+    let _ = try {
+        let doc = std.json.Doc.parse(evidence_json)?
+        let root = doc.root()
+        if root.kind() == std.json.Kind.Array && root.len() > 0 {
+            if root.at(0) is Option.Some(obj) {
+                match obj.get("revision") {
+                    Option.Some(v) => { revision = v.as_i64() ?? 0 },
+                    Option.None => {},
+                }
+                match obj.get("prev_digest") {
+                    Option.Some(v) => { prev_digest = v.as_str() ?? "" },
+                    Option.None => {},
+                }
+                match obj.get("digest") {
+                    Option.Some(v) => { digest = v.as_str() ?? "" },
+                    Option.None => {},
+                }
+            }
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    (revision, prev_digest, digest)
+}
+
+priv fn copy_checkpoints(mut db: bsqlite.Database, checkpoint_sender: str) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error, board.model.Error } {
+    let offset: u64 = 0
+    let cp_escaped = std.text.replace(checkpoint_sender, "'", "''")
+    while true {
+        let q = "SELECT sequence, task_id, recipient, summary, evidence_json, created_at FROM coordination_messages WHERE sender = '${cp_escaped}' AND kind = 'CHECKPOINT' ORDER BY sequence LIMIT 10000 OFFSET ${offset}"
+        let rows = query_source(mut db, q)?
+        if rows.len() == 0 { break }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for i in 0..rows.len() {
+                let sequence = int_at(rows, i, 0)
+                let campaign = text_at(rows, i, 1)
+                let actor = text_at(rows, i, 2)
+                let body = text_at(rows, i, 3)
+                let evidence = text_at(rows, i, 4)
+                let created_at = text_at(rows, i, 5)
+                let fields = checkpoint_fields(evidence)
+                let revision = fields.0
+                if revision > 0 {
+                    let prev_digest = fields.1
+                    let digest = fields.2
+                    let _ = tx.exec(sql"INSERT INTO bus_checkpoints(campaign, revision, actor, body, prev_digest, digest, message_sequence, created_at) VALUES($campaign, $revision, $actor, $body, $prev_digest, $digest, $sequence, $created_at)")?
+                }
+            }
+        })?
+        offset += rows.len()
+        if rows.len() < 10000 { break }
+    }
+}
+
+pub fn execute_import(bus_db_path: str, dry_run: bool) -> board.model.ImportReport needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.schema.ensure_schema()?
+    let report = plan_import(bus_db_path)?
+    if dry_run {
+        return report
+    }
+    let db = try {
+        bsqlite.Database.open(bus_db_path)?
+    } catch {
+        _ => fail import_error("cannot open source snapshot read-only"),
+    }
+    defer bsqlite.Database.close(move db)
+    copy_messages(mut db)?
+    copy_acks(mut db)?
+    copy_consumers(mut db)?
+    copy_dispositions(mut db)?
+    copy_deliveries(mut db)?
+    let checkpoint_sender = sql.scalar_opt<str>("SELECT value FROM settings WHERE key = 'bus_checkpoint_sender'", [])? ?? "checkpoint"
+    copy_checkpoints(mut db, checkpoint_sender)?
+    if report.max_sequence > 0 {
+        let _ = sql.exec("UPDATE sqlite_sequence SET seq = ? WHERE name = 'coordination_messages'", [sql.int(report.max_sequence)])?
+    }
+    let _ = sql.exec("DELETE FROM coordination_unacked", [])?
+    let _ = sql.exec("INSERT INTO coordination_unacked(recipient, sequence, message_id) SELECT m.recipient, m.sequence, m.message_id FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.class = 'mail' AND a.message_id IS NULL", [])?
+    report.dry_run = false
+    report
+}
+
+pub fn verify_import(bus_db_path: str) -> board.model.ImportReport needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let report = plan_import(bus_db_path)?
+    let target_messages = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages", [])?
+    let target_acks = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks", [])?
+    let target_consumers = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_consumers", [])?
+    let target_dispositions = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_dispositions", [])?
+    let target_deliveries = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_deliveries", [])?
+    let target_max = sql.scalar_opt<i64>("SELECT MAX(sequence) FROM coordination_messages", [])? ?? 0
+    if target_messages != report.messages { report.blockers.push("target message count ${target_messages} != source ${report.messages}") }
+    if target_acks != report.acks { report.blockers.push("target ack count ${target_acks} != source ${report.acks}") }
+    if target_consumers != report.consumers { report.blockers.push("target consumer count ${target_consumers} != source ${report.consumers}") }
+    if target_dispositions != report.dispositions { report.blockers.push("target disposition count ${target_dispositions} != source ${report.dispositions}") }
+    if target_deliveries != report.deliveries { report.blockers.push("target delivery count ${target_deliveries} != source ${report.deliveries}") }
+    if target_max != report.max_sequence { report.blockers.push("target max sequence ${target_max} != source ${report.max_sequence}") }
+    let target_digest_mismatches: i64 = 0
+    let digest_offset: u64 = 0
+    while true {
+        let q = "SELECT idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256 FROM coordination_messages ORDER BY sequence LIMIT 10000 OFFSET ${digest_offset}"
+        let digest_rows = sql.query_as<TargetDigestRow>(q, [])?
+        if digest_rows.len() == 0 { break }
+        for row in digest_rows {
+            let expected = try {
+                board.rules.message_sha256(row.idempotency_key, row.sender, row.recipient, row.task_id, row.kind, row.summary, row.evidence_json)?
+            } catch {
+                _ => "",
+            }
+            if expected != row.message_sha256 { target_digest_mismatches += 1 }
+        }
+        digest_offset += digest_rows.len()
+        if digest_rows.len() < 10000 { break }
+    }
+    report.digest_mismatches = target_digest_mismatches
+    if target_digest_mismatches != 0 { report.blockers.push("target digest mismatches: ${target_digest_mismatches}") }
+    let dangling_target = sql.scalar<i64>("SELECT (SELECT COUNT(*) FROM coordination_acks WHERE message_id NOT IN (SELECT message_id FROM coordination_messages)) + (SELECT COUNT(*) FROM coordination_dispositions WHERE message_id NOT IN (SELECT message_id FROM coordination_messages)) + (SELECT COUNT(*) FROM coordination_deliveries WHERE message_id NOT IN (SELECT message_id FROM coordination_messages))", [])?
+    if dangling_target != 0 { report.blockers.push("target dangling foreign keys: ${dangling_target}") }
+    if !board.schema.integrity_ok()? { report.blockers.push("integrity_check failed") }
+    report.dry_run = false
+    report
+}

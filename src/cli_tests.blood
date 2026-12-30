@@ -1,0 +1,579 @@
+namespace board.cli_tests;
+
+test "cli/post-read-ack-json: low-level bus post, unread read, ack and error envelope" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let posted = board.cli.cmd_post(["--idempotency-key", "k-cli", "--sender", "alice", "--recipient", "bob", "--kind", "note", "--summary", "hello cli"])?
+            assert posted.contains("\"sequence\":1")
+            assert posted.contains("\"recipient\":\"bob\"")
+            let msg = sql.scalar<str>("SELECT message_id FROM coordination_messages WHERE sequence = 1", [])?
+            let unread = board.cli.cmd_read(["--recipient", "bob"])?
+            assert unread.contains("\"messages\":[{\"sequence\":1")
+            assert unread.contains("\"acknowledged\":false")
+            let acked = board.cli.cmd_ack(["--message-id", msg, "--recipient", "bob", "--note", "seen"])?
+            assert acked.contains("\"acknowledged\":true")
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = 'bob'", [])? == 0
+            let missing = try {
+                let _ = board.cli.cmd_ack(["--message-id", "missing", "--recipient", "bob"])?
+                false
+            } catch { _ => true }
+            assert missing
+            assert board.cli.error_json("E", "a \"quote\"").contains("a \\\"quote\\\"")
+        }
+    }
+}
+
+test "cli/capture-search-readonly: capture stores body out-of-line and read-only verbs emit JSON" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let captured = board.cli.cmd_capture(["--recipient", "audit", "--sender", "hook", "--key", "cap-cli", "--kind", "note", "--summary", "needle capture", "--body", "copy body", "--class", "copy"])?
+            assert captured.contains("\"sequence\":1")
+            assert sql.scalar<str>("SELECT body FROM bus_bodies WHERE sequence = 1", [])? == "copy body"
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = 'audit'", [])? == 0
+            assert board.cli.cmd_get(["1"])?.contains("\"summary\":\"needle capture\"")
+            assert board.cli.cmd_recent(["10"])?.contains("needle capture")
+            assert board.cli.cmd_unacked(["audit"])?.contains("\"messages\":[]")
+            assert board.cli.cmd_count(["audit"])?.contains("\"total\":0")
+            let _ = board.cli.cmd_post(["--idempotency-key", "mail-count", "--sender", "alice", "--recipient", "audit", "--kind", "note", "--summary", "mail row"])?
+            assert board.cli.cmd_count(["audit"])?.contains("\"total\":1")
+            assert board.cli.cmd_search(["needle", "10"])?.contains("needle capture")
+            assert board.cli.cmd_thread(["1"])?.contains("needle capture")
+            assert board.cli.cmd_stats(["7"])?.contains("\"days\":7")
+        }
+    }
+}
+
+test "cli/file-state: wake saves only after committed query, pause and resume use regular marker files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("board-cli-state")?
+        defer std.r#test.TempDir.close(move t)?
+        let wake_dir = t.join("wake")?
+        let hold_dir = t.join("hold")?
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let posted = board.cli.cmd_post(["--idempotency-key", "k-wake", "--sender", "alice", "--recipient", "bob", "--kind", "note", "--summary", "wake me"])?
+            assert posted.contains("\"sequence\":1")
+            let wake = board.cli.cmd_wake("bob", wake_dir)?
+            assert wake.contains("\"count\":1")
+            assert std.sys.Fs.read_text("${wake_dir}/bus.seq")?.trim() == "1"
+            let again = board.cli.cmd_wake("bob", wake_dir)?
+            assert again.contains("\"count\":0")
+            board.cli.cmd_pause("bob", hold_dir)?
+            assert board.cli.cmd_paused(hold_dir)?.len() == 1
+            assert std.sys.Fs.exists("${hold_dir}/bob")?
+            board.cli.cmd_resume("bob", hold_dir)?
+            assert board.cli.cmd_paused(hold_dir)?.len() == 0
+        }
+    }
+}
+
+priv fn run_ok(move cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let mut_cmd = move cmd
+    mut_cmd.timeout_ns = 10000000000u64
+    mut_cmd.stdout = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(mut_cmd)?
+    assert out.status is std.sys.Exit.Code { code: 0 }
+    out
+}
+
+test "cli/binary-real-file-e2e: one blood-built binary posts, reads and acks through --db on a real file" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-bin-e2e")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("state.sqlite")?
+        let posted = run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "post", "--idempotency-key", "bin-k", "--sender", "alice", "--recipient", "bob", "--kind", "note", "--summary", "binary row"]))?
+        assert posted.stdout.contains("\"sequence\":1")
+        let unread = run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "read", "--recipient", "bob"]))?
+        assert unread.stdout.contains("binary row")
+        assert unread.stdout.contains("\"acknowledged\":false")
+        let msg = try {
+            let doc = std.json.Doc.parse(posted.stdout)?
+            match doc.root().get("message_id") {
+                .Some(n) => n.as_str() ?? "",
+                .None => "",
+            }
+        } catch {
+            _ => "",
+        }
+        assert msg.len() > 0
+        let acked = run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "ack", "--message-id", msg, "--recipient", "bob", "--note", "seen"]))?
+        assert acked.stdout.contains("\"acknowledged\":true")
+        let reread = run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "read", "--recipient", "bob", "--include-acknowledged"]))?
+        assert reread.stdout.contains("\"acknowledged\":true")
+        let templated = std.sys.argv_command(["./board", "--db", db.clone(), "post", "bob", "--template", "handoff", "question", "state=ready", "result=done", "next=review"])
+        templated.env = .Some(["BUS_SENDER=tester", "PATH=/usr/local/bin:/usr/bin:/bin"])
+        let posted_template = run_ok(templated)?
+        assert posted_template.stdout.contains("\"sequence\":2")
+        let got = run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "get", "2"]))?
+        assert got.stdout.contains("[handoff]")
+        assert got.stdout.contains("state: ready")
+        assert got.stdout.contains("next step: review")
+    }
+}
+
+test "cli/bus-hook-e2e: installed hook feeds binary named bus using only BOARD_DB/PATH switches" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let home = match std.sys.Env.var("HOME") { .Some(h) => h, .None => "" }
+        let hook = "${home}/.local/bin/bus-audit"
+        if home.is_empty() || !std.sys.Fs.exists(hook)? { return }
+        let t = std.r#test.TempDir.with_prefix("board-hook-e2e")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("state.sqlite")?
+        let bus = t.join("bus")?
+        let _ = std.sys.Fs.copy_file("./board", bus)?
+        let event = t.join("event.json")?
+        std.sys.Fs.write(event, std.bytes.of_str(r#"{"tool_name":"SendMessage","tool_input":{"to":"someone","message":"audit probe body"},"tool_response":{"status":"delivered"},"session_id":"hook-test"}"#))?
+        let shell = std.sys.argv_command(["/bin/sh", "-c", "${hook} --hook < \"$1\"", "sh", event])
+        shell.env = .Some(["PATH=${t.path()}:/usr/local/bin:/usr/bin:/bin", "BOARD_DB=${db.clone()}", "CRSS_NAME=hook-sender", "HOME=${t.path()}"])
+        let out = run_ok(shell)?
+        assert out.stderr.is_empty()
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE recipient = 'audit' AND sender = 'hook-sender'", [])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks WHERE recipient = 'audit' AND note = 'SendMessage delivered'", [])? == 1
+        }
+    }
+}
+
+test "cli/archive-dedupe: archive command moves old acked rows and leaves digest stub" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("board-cli-archive")?
+        defer std.r#test.TempDir.close(move t)?
+        let outdir = t.join("archive")?
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let p = board.store_bus.post(board.model.PostInput { sender: "alice", key: "arch-1", recipient: "bob", task_id: "", kind: "note", summary: "archive me", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let _ = board.store_bus.ack(p.message_id, "bob", "seen", "2026-01-01T00:00:01Z")?
+            let out = board.cli.cmd_archive(["--before", "2026-02-01T00:00:00Z", "--out", outdir.clone()])?
+            assert out.contains("\"archived\":1")
+            let archived = std.sys.Fs.read_text("${outdir}/bus-2026-01.jsonl")?
+            assert archived.contains("archive me")
+            let again = board.store_bus.post(board.model.PostInput { sender: "alice", key: "arch-1", recipient: "bob", task_id: "", kind: "note", summary: "archive me", evidence_json: "[]", wake_hint: false, at: "2026-02-02T00:00:00Z" })?
+            assert again.duplicate
+            assert sql.scalar<str>("SELECT summary FROM coordination_messages WHERE sequence = ?", [sql.int(p.sequence)])? == ""
+        }
+    }
+}
+
+test "cli/binary-board-verbs: init, backup, restore, rotate, demo and deploy-space missing token" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-cli-verbs")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let init = run_ok(std.sys.argv_command(["./board", "init", "--data-dir", data.clone()]))?
+        assert init.stdout.contains("\"initialized\":true")
+        assert std.sys.Fs.exists("${data}/operator.token")?
+        let rst = std.sys.Fs.stat("${data}/operator.token")?
+        assert (rst.mode & 0o777u16) == 0o600
+        let out = t.join("backup.db")?
+        let backup = run_ok(std.sys.argv_command(["./board", "--db", "${data}/board.db", "backup", "--out", out.clone()]))?
+        assert backup.stdout.contains("\"backup\"")
+        assert std.sys.Fs.exists(out.clone())?
+        let replica = t.join("replica")?
+        let _ = std.sys.Fs.make_dir_all(replica.clone())?
+        let _ = std.sys.Fs.copy_file(out.clone(), "${replica}/board.db")?
+        let restored = t.join("restored")?
+        let restore = run_ok(std.sys.argv_command(["./board", "restore", restored.clone(), replica.clone()]))?
+        assert restore.stdout.contains("\"restored\":true")
+        assert std.sys.Fs.exists("${restored}/board.db")?
+        let rotated = run_ok(std.sys.argv_command(["./board", "rotate-operator-token", data.clone()]))?
+        assert rotated.stdout.contains("\"rotated\":true")
+        let demo = run_ok(std.sys.argv_command(["./board", "demo", t.join("demo")?]))?
+        assert demo.stdout.contains("\"acked\":true")
+        let deploy = std.sys.argv_command(["./board", "deploy-space", "--space", "demo"])
+        deploy.env = .Some(["PATH=/usr/local/bin:/usr/bin:/bin", "HF_TOKEN="])
+        deploy.stdout = std.sys.Stream.Capture
+        deploy.stderr = std.sys.Stream.Capture
+        deploy.timeout_ns = 10000000000u64
+        let dout = std.sys.Process.run_status(deploy)?
+        let failed = match dout.status {
+            std.sys.Exit.Code { code } => code != 0,
+            _ => true,
+        }
+        assert failed
+    }
+}
+
+test "msg/cli-serve-lock: layout, two-process flock and CLI uses running server" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-serve-lock")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let other_db = t.join("other.db")?
+        let init = run_ok(std.sys.argv_command(["./board", "init", "--data-dir", data.clone()]))?
+        assert init.stdout.contains("\"initialized\":true")
+        assert std.sys.Fs.exists("${data}/board.db")?
+        assert std.sys.Fs.exists("${data}/blobs/objects")?
+        assert std.sys.Fs.exists("${data}/blobs/tmp")?
+        assert std.sys.Fs.exists("${data}/storage-cache")?
+        let rst = std.sys.Fs.stat("${data}/operator.token")?
+        assert (rst.mode & 0o777u16) == 0o600
+        let script = r#"set -e
+./board --db "$1/board.db" serve --data-dir "$1" --port 0 >"$1/serve.log" 2>&1 &
+pid=$!
+i=0
+while [ ! -s "$1/server.port" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
+port=$(cat "$1/server.port")
+set +e
+./board serve --data-dir "$1" --port 0 >"$1/second.out" 2>&1
+rc=$?
+set -e
+echo "second_rc=$rc"
+cat "$1/second.out"
+cp "$1/operator.token" "$(dirname "$2")/operator.token"
+BOARD_URL="http://127.0.0.1:$port" ./board --db "$2" post --sender alice --recipient bob --idempotency-key srv-1 --kind note --summary "via server"
+BOARD_URL="http://127.0.0.1:$port" ./board --db "$2" read --recipient bob
+kill $pid 2>/dev/null || true
+wait $pid 2>/dev/null || true
+"#
+        let sh = std.sys.argv_command(["/bin/sh", "-c", script, "sh", data.clone(), other_db.clone()])
+        sh.stdout = std.sys.Stream.Capture
+        sh.stderr = std.sys.Stream.Capture
+        sh.timeout_ns = 20000000000u64
+        let out = std.sys.Process.run_status(sh)?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        assert out.stdout.contains("second_rc=1")
+        assert out.stdout.contains("already using") || out.stdout.contains("SERVER_LOCKED")
+        assert out.stdout.contains("via server")
+        assert out.stdout.contains("\"sequence\":1")
+        provide { sql.sqlite.Open("${data}/board.db", trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE idempotency_key = 'srv-1'", [])? == 1
+        }
+        provide { sql.sqlite.Open(other_db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE idempotency_key = 'srv-1'", [])? == 0
+        }
+    }
+}
+
+test "msg/write-seq: four processes post 40 each into one channel/bus with contiguous 1..160" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-write-seq")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        let script = r#"set -e
+./board --db "$1" status nobody >/dev/null
+i=0
+while [ $i -lt 4 ]; do
+  w=$i
+  (
+    j=0
+    while [ $j -lt 40 ]; do
+      ./board --db "$1" post --sender "w$w" --recipient "bob" --idempotency-key "w$w-$j" --kind note --summary "s $w $j" >/dev/null
+      j=$((j+1))
+    done
+  ) &
+  i=$((i+1))
+done
+wait
+"#
+        let sh = std.sys.argv_command(["/bin/sh", "-c", script, "sh", db.clone()])
+        sh.stdout = std.sys.Stream.Capture
+        sh.stderr = std.sys.Stream.Capture
+        sh.timeout_ns = 30000000000u64
+        let out = std.sys.Process.run_status(sh)?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let n = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages", [])?
+            let lo = sql.scalar<i64>("SELECT MIN(sequence) FROM coordination_messages", [])?
+            let hi = sql.scalar<i64>("SELECT MAX(sequence) FROM coordination_messages", [])?
+            let distinct = sql.scalar<i64>("SELECT COUNT(DISTINCT sequence) FROM coordination_messages", [])?
+            assert n == 160 && lo == 1 && hi == 160 && distinct == 160
+        }
+    }
+}
+
+test "msg/route-invites-concurrent: eight processes race join_invite and only max_uses succeed" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-join-race")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        let code = ""
+        provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            code = board.store_board.create_invite(a, "member", 1, "", "2026-01-01T00:00:00Z")?
+        }
+        let script = r#"i=0
+while [ $i -lt 8 ]; do
+  (
+    rc=0
+    ./board --db "$1" join-invite "$2" "racer$i" >/dev/null 2>&1 || rc=$?
+    echo "$rc" > "$3/rc$i"
+  ) &
+  i=$((i+1))
+done
+wait
+"#
+        let sh = std.sys.argv_command(["/bin/sh", "-c", script, "sh", db.clone(), code.clone(), t.path()])
+        sh.stdout = std.sys.Stream.Capture
+        sh.stderr = std.sys.Stream.Capture
+        sh.timeout_ns = 30000000000u64
+        let out = std.sys.Process.run_status(sh)?
+        assert out.status is std.sys.Exit.Code { code: 0 }
+        let ok_count: u64 = 0
+        let fail_count: u64 = 0
+        let i: u64 = 0
+        while i < 8 {
+            let rc = std.sys.Fs.read_text("${t.path()}/rc${i}")?.trim()
+            if rc == "0" { ok_count += 1 } else { fail_count += 1 }
+            i += 1
+        }
+        assert ok_count == 1 && fail_count == 7
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let joined = sql.scalar<i64>("SELECT COUNT(*) FROM principals WHERE name LIKE 'racer%'", [])?
+            let uses = sql.scalar<i64>("SELECT uses FROM invites LIMIT 1", [])?
+            assert joined == 1 && uses == 1
+        }
+    }
+}
+
+priv fn run_fail(move cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let mut_cmd = move cmd
+    mut_cmd.timeout_ns = 10000000000u64
+    mut_cmd.stdout = std.sys.Stream.Capture
+    mut_cmd.stderr = std.sys.Stream.Capture
+    let out = std.sys.Process.run_status(mut_cmd)?
+    let code = match out.status {
+        std.sys.Exit.Code { code } => code,
+        _ => 99u8,
+    }
+    assert code != 0
+    out
+}
+
+priv fn line_count(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.split("\n") {
+        if !line.trim().is_empty() { n += 1 }
+    }
+    n
+}
+
+test "bus/T18-wake-hint: only a new post to the configured db calls systemctl" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-wake-hint")?
+        defer std.r#test.TempDir.close(move t)?
+        let bindir = t.join("bin")?
+        let _ = std.sys.Fs.make_dir_all(bindir.clone())?
+        let marker = t.join("wake.log")?
+        let script = "${bindir}/systemctl"
+        std.sys.Fs.write(script.clone(), std.bytes.of_str("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$$MARKER\"\n"))?
+        let _ = run_ok(std.sys.argv_command(["/bin/chmod", "+x", script]))?
+        let db = t.join("state.sqlite")?
+        provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('bus_automated_senders_json', '[\"bot-a\"]', '2026-01-01T00:00:00Z')", [])?
+            let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('bus_reserved_senders_json', '[\"camp-bot\"]', '2026-01-01T00:00:00Z')", [])?
+        }
+        let env: Vec<str> = ["PATH=${bindir}:/usr/local/bin:/usr/bin:/bin", "HOME=${t.path()}", "BOARD_DB=${db}", "BOARD_WAKE_DB=${db}", "BOARD_WAKE_SERVICE=test-wake.service", "MARKER=${marker}"]
+        let first = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "w1", "--recipient", "bob", "--kind", "note", "--summary", "wake", "--wake-hint"])
+        first.env = .Some(env.clone())
+        let _ = run_ok(first)?
+        assert std.sys.Fs.exists(marker.clone())?
+        let logged = std.sys.Fs.read_text(marker.clone())?
+        assert logged.contains("--user start test-wake.service")
+        assert line_count(logged) == 1
+        // duplicate does not wake again
+        let dup = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "w1", "--recipient", "bob", "--kind", "note", "--summary", "wake", "--wake-hint"])
+        dup.env = .Some(env.clone())
+        let _ = run_ok(dup)?
+        assert line_count(std.sys.Fs.read_text(marker.clone())?) == 1
+        // other db path skipped
+        let other_db = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "w2", "--recipient", "bob", "--kind", "note", "--summary", "other db", "--wake-hint"])
+        other_db.env = .Some(["PATH=${bindir}:/usr/local/bin:/usr/bin:/bin", "HOME=${t.path()}", "BOARD_DB=${db}", "BOARD_WAKE_DB=/tmp/other.sqlite", "BOARD_WAKE_SERVICE=test-wake.service", "MARKER=${marker}"])
+        let _ = run_ok(other_db)?
+        assert line_count(std.sys.Fs.read_text(marker.clone())?) == 1
+        // env off skipped
+        let off = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "w3", "--recipient", "bob", "--kind", "note", "--summary", "off", "--wake-hint"])
+        off.env = .Some(["PATH=${bindir}:/usr/local/bin:/usr/bin:/bin", "HOME=${t.path()}", "BOARD_DB=${db}", "BOARD_WAKE_DB=${db}", "BOARD_WAKE_HINT=0", "BOARD_WAKE_SERVICE=test-wake.service", "MARKER=${marker}"])
+        let _ = run_ok(off)?
+        assert line_count(std.sys.Fs.read_text(marker.clone())?) == 1
+        // configured automated sender skipped
+        let watch = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "bot-a", "--idempotency-key", "w4", "--recipient", "bob", "--kind", "note", "--summary", "watch", "--wake-hint"])
+        watch.env = .Some(env.clone())
+        let _ = run_ok(watch)?
+        assert line_count(std.sys.Fs.read_text(marker.clone())?) == 1
+        // failed post does not wake
+        let failed = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "camp-bot", "--idempotency-key", "w5", "--recipient", "bob", "--kind", "note", "--summary", "bad", "--wake-hint"])
+        failed.env = .Some(env.clone())
+        let bad_out = run_fail(failed)?
+        assert bad_out.stdout.contains("\"success\":false")
+        assert line_count(std.sys.Fs.read_text(marker.clone())?) == 1
+    }
+}
+
+test "bus/T19-bus-post: template errors, stdin, reply-to, sender env and unknown mailbox force" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-bus-post")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("state.sqlite")?
+        let env: Vec<str> = ["BUS_SENDER=tester", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=${t.path()}"]
+        let templated = std.sys.argv_command(["./board", "--db", db.clone(), "post", "bob", "--template", "handoff", "state=ready", "result=done", "next=review"])
+        templated.env = .Some(env.clone())
+        let out1 = run_ok(templated)?
+        assert out1.stdout.contains("\"sequence\":1")
+        let got1 = run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "get", "1"]))?
+        assert got1.stdout.contains("[handoff]")
+        assert got1.stdout.contains("state: ready")
+        assert got1.stdout.contains("next step: review")
+        let empty_field = std.sys.argv_command(["./board", "--db", db.clone(), "post", "bob", "--template", "handoff", "state="])
+        empty_field.env = .Some(env.clone())
+        let empty_out = run_fail(empty_field)?
+        assert empty_out.stdout.contains("\"success\":false")
+        assert empty_out.stdout.contains("INVALID_INPUT")
+        let no_fields = std.sys.argv_command(["./board", "--db", db.clone(), "post", "bob", "--template", "handoff"])
+        no_fields.env = .Some(env.clone())
+        let no_fields_out = run_fail(no_fields)?
+        assert no_fields_out.stdout.contains("INVALID_INPUT")
+        // stdin summary through '-'
+        let stdin_cmd = std.sys.argv_command(["/bin/sh", "-c", "printf '%s' 'stdin body summary' | \"$1\" --db \"$2\" post bob - note", "sh", "./board", db.clone()])
+        stdin_cmd.env = .Some(env.clone())
+        let out2 = run_ok(stdin_cmd)?
+        assert out2.stdout.contains("\"sequence\":2")
+        assert run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "get", "2"]))?.stdout.contains("stdin body summary")
+        let bad_reply = std.sys.argv_command(["./board", "--db", db.clone(), "post", "bob", "reply summary", "note", "--reply-to", "nope"])
+        bad_reply.env = .Some(env.clone())
+        let bad_reply_out = run_fail(bad_reply)?
+        assert bad_reply_out.stdout.contains("INVALID_INPUT")
+        let reply_ok = std.sys.argv_command(["./board", "--db", db.clone(), "post", "bob", "reply summary", "note", "--reply-to", "1"])
+        reply_ok.env = .Some(env.clone())
+        let out3 = run_ok(reply_ok)?
+        assert out3.stdout.contains("\"sequence\":3")
+        assert run_ok(std.sys.argv_command(["./board", "--db", db.clone(), "get", "3"]))?.stdout.contains("\"reply_to\":1")
+        let no_sender = std.sys.argv_command(["./board", "--db", db.clone(), "post", "bob", "no sender", "note"])
+        no_sender.env = .Some(["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=${t.path()}"])
+        let no_sender_out = run_fail(no_sender)?
+        assert no_sender_out.stdout.contains("INVALID_INPUT")
+        assert no_sender_out.stdout.contains("set BUS_SENDER")
+
+        // unknown mailbox: exactly one candidate suggests a typo unless --force
+        let bindir = t.join("bin")?
+        let _ = std.sys.Fs.make_dir_all(bindir.clone())?
+        let crss = "${bindir}/crss"
+        std.sys.Fs.write(crss.clone(), std.bytes.of_str("#!/bin/sh\nif [ \"$1\" = \"ls\" ] && [ -n \"$2\" ]; then\n  if [ \"$2\" = \"bob-extra\" ]; then exit 0; fi\n  exit 1\nfi\nif [ \"$1\" = \"ls\" ]; then printf '%s\\n' 'bob-extra up ready'; exit 0; fi\nexit 1\n"))?
+        let _ = run_ok(std.sys.argv_command(["/bin/chmod", "+x", crss]))?
+        let db2 = t.join("state2.sqlite")?
+        let env2: Vec<str> = ["BUS_SENDER=tester", "PATH=${bindir}:/usr/local/bin:/usr/bin:/bin", "HOME=${t.path()}"]
+        let refused = std.sys.argv_command(["./board", "--db", db2.clone(), "post", "bob", "hello bob", "note"])
+        refused.env = .Some(env2.clone())
+        let refused_out = run_fail(refused)?
+        assert refused_out.stdout.contains("unknown mailbox bob")
+        assert refused_out.stdout.contains("bob-extra")
+        let forced = std.sys.argv_command(["./board", "--db", db2.clone(), "post", "bob", "hello bob", "note", "--force"])
+        forced.env = .Some(env2.clone())
+        let forced_out = run_ok(forced)?
+        assert forced_out.stdout.contains("\"sequence\":1")
+        let candidate = std.sys.argv_command(["./board", "--db", db2.clone(), "post", "bob-extra", "hello extra", "note"])
+        candidate.env = .Some(env2.clone())
+        let candidate_out = run_ok(candidate)?
+        assert candidate_out.stdout.contains("\"sequence\":2")
+    }
+}
+
+test "bus/T22-cli-tx: JSON error envelope and exit status through the binary" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-cli-tx")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("state.sqlite")?
+        let missing = std.sys.argv_command(["./board", "--db", db.clone(), "ack", "--message-id", "msg-missing", "--recipient", "bob", "--note", "done"])
+        let missing_out = run_fail(missing)?
+        assert missing_out.stdout.contains("\"success\":false")
+        assert missing_out.stdout.contains("\"error_code\":\"COORDINATION_MESSAGE_NOT_FOUND\"")
+        assert missing_out.stdout.contains("\"message\":\"message not found for recipient\"")
+        let bad_ev = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "k1", "--recipient", "bob", "--kind", "note", "--summary", "s", "--evidence-json", "{bad"])
+        let bad_out = run_fail(bad_ev)?
+        assert bad_out.stdout.contains("\"success\":false")
+        assert bad_out.stdout.contains("\"error_code\":\"INVALID_INPUT\"")
+        let usage = std.sys.argv_command(["./board", "--db", db.clone(), "not-a-command"])
+        let usage_out = run_fail(usage)?
+        assert usage_out.stdout.contains("\"error_code\":\"INVALID_INPUT\"")
+    }
+}
+
+test "bus/T23-wire-contract: binary wire codes, retired, decision, size and checkpoint conflict" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("./board")? { return }
+        let t = std.r#test.TempDir.with_prefix("board-wire")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("state.sqlite")?
+        let post1 = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "k1", "--recipient", "bob", "--kind", "note", "--summary", "one"])
+        let _ = run_ok(post1)?
+        let conflict = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "k1", "--recipient", "bob", "--kind", "note", "--summary", "two"])
+        let conflict_out = run_fail(conflict)?
+        assert conflict_out.stdout.contains("\"error_code\":\"IDEMPOTENCY_CONFLICT\"")
+        let wrong_rec = std.sys.argv_command(["./board", "--db", db.clone(), "ack", "--message-id", "x", "--recipient", "carol", "--note", "done"])
+        let wrong_out = run_fail(wrong_rec)?
+        assert wrong_out.stdout.contains("COORDINATION_MESSAGE_NOT_FOUND")
+        let bad_decision = std.sys.argv_command(["./board", "--db", db.clone(), "post", "--sender", "alice", "--idempotency-key", "dr", "--recipient", "bob", "--kind", "decision_request", "--summary", "bad", "--evidence-json", "[]"])
+        let decision_out = run_fail(bad_decision)?
+        assert decision_out.stdout.contains("\"error_code\":\"INVALID_INPUT\"")
+        assert decision_out.stdout.contains("decision_request_invalid")
+        let old_db = t.join("old.sqlite")?
+        provide { sql.sqlite.Open(old_db.clone(), trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('bus_retired_json', '[\"old-mailbox\"]', '2026-01-01T00:00:00Z')", [])?
+        }
+        let retired = std.sys.argv_command(["./board", "--db", old_db, "post", "--sender", "alice", "--idempotency-key", "r1", "--recipient", "old-mailbox", "--kind", "note", "--summary", "x"])
+        let retired_out = run_fail(retired)?
+        assert retired_out.stdout.contains("\"error_code\":\"COORDINATION_RECIPIENT_RETIRED\"")
+        let big_file = t.join("big.txt")?
+        std.sys.Fs.write(big_file.clone(), std.bytes.of_str(std.text.repeat("x", 65537)))?
+        let too_big = std.sys.argv_command(["./board", "--db", db.clone(), "capture", "--sender", "hook", "--key", "big", "--recipient", "audit", "--kind", "note", "--summary", "big", "--class", "copy", "--body-file", big_file])
+        let big_out = run_fail(too_big)?
+        assert big_out.stdout.contains("\"error_code\":\"COORDINATION_CONTEXT_TOO_LARGE\"")
+    }
+}
+
+test "bus/T23-wire-contract: HTTP checkpoint conflict and stable schema versions" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let adm = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(adm.id, "2026-01-01T00:00:00Z")?
+            let hdrs = "{\"Authorization\":\"Bearer ${tok}\"}"
+            let first = board.http.handle(board.model.Request { method: "POST".clone(), path: "/v1/bus/checkpoint".clone(), query: "".clone(), headers_json: hdrs.clone(), body: "{\"campaign\":\"c\",\"actor\":\"tester\",\"expected_revision\":0,\"body\":\"one\"}".clone(), token: "".clone() }, "", "2026-01-01T00:00:00Z")?
+            assert first.status == 200
+            let stale = board.http.handle(board.model.Request { method: "POST".clone(), path: "/v1/bus/checkpoint".clone(), query: "".clone(), headers_json: hdrs, body: "{\"campaign\":\"c\",\"actor\":\"tester\",\"expected_revision\":0,\"body\":\"two\"}".clone(), token: "".clone() }, "", "2026-01-01T00:00:01Z")?
+            assert stale.status == 409
+            assert stale.body.contains("WORKFLOW_CHECKPOINT_REVISION_CONFLICT")
+            assert board.store_bus.status("", "2026-01-01T00:00:02Z")?.body.contains("\"schema_version\":\"AGENT_COORDINATION_STATUS_V1\"")
+            assert board.store_bus.unresolved_asks("bob", 10, false, 0)?.schema_version == "AGENT_COORDINATION_ASKS_V1"
+        }
+    }
+}
+
+test "bus/T07-ack-batch: ack-many reports acknowledged and remaining unacked" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let _ = board.cli.cmd_post(["--idempotency-key", "k1", "--sender", "alice", "--recipient", "bob", "--kind", "note", "--summary", "one"])?
+            let _ = board.cli.cmd_post(["--idempotency-key", "k2", "--sender", "alice", "--recipient", "bob", "--kind", "note", "--summary", "two"])?
+            let _ = board.cli.cmd_post(["--idempotency-key", "k3", "--sender", "alice", "--recipient", "bob", "--kind", "note", "--summary", "three"])?
+            let m1 = sql.scalar<str>("SELECT message_id FROM coordination_messages WHERE sequence = 1", [])?
+            let m2 = sql.scalar<str>("SELECT message_id FROM coordination_messages WHERE sequence = 2", [])?
+            let out = board.cli.cmd_ack_many(["bob", "--note", "done", m1.clone(), m2.clone()])?
+            assert out.contains("\"acknowledged\":2")
+            assert out.contains("\"duplicates\":0")
+            assert out.contains("\"unacked\":1")
+            let again = board.cli.cmd_ack_many(["bob", "--note", "done", m1, m2])?
+            assert again.contains("\"acknowledged\":0")
+            assert again.contains("\"duplicates\":2")
+            assert again.contains("\"unacked\":1")
+        }
+    }
+}

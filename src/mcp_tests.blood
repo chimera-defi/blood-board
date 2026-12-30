@@ -1,0 +1,84 @@
+namespace board.mcp_tests;
+
+test "mcp/catalog-validation: exactly four frozen tools and bounds reject malformed arguments" {
+    let cat = board.mcp.build_catalog()?
+    assert cat.contains("coordination_post")
+    assert cat.contains("coordination_read")
+    assert cat.contains("coordination_ack")
+    assert cat.contains("coordination_status")
+    assert !cat.contains("coordination_asks")
+    assert cat.contains("additionalProperties")
+    assert cat.contains("maxLength")
+    let good = board.mcp.validate_args("coordination_post", r#"{"idempotency_key":"k","sender":"alice","recipient":"bob","kind":"note","summary":"hello"}"#)
+    assert good is board.model.Verdict.Valid
+    let extra = board.mcp.validate_args("coordination_post", r#"{"idempotency_key":"k","sender":"alice","recipient":"bob","kind":"note","summary":"hello","extra":1}"#)
+    assert extra is board.model.Verdict.Invalid { .. }
+    let bad_limit = board.mcp.validate_args("coordination_read", r#"{"recipient":"bob","limit":101}"#)
+    assert bad_limit is board.model.Verdict.Invalid { .. }
+    let bad_ack = board.mcp.validate_args("coordination_ack", r#"{"recipient":"bob","up_to_sequence":0}"#)
+    assert bad_ack is board.model.Verdict.Invalid { .. }
+}
+
+test "mcp/post-read-ack-status: schema versions, defaults, batch ack and dry-run up-to-sequence" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let posted = board.mcp.tool_post(r#"{"idempotency_key":"m1","sender":"alice","recipient":"bob","kind":"note","summary":"mcp hello"}"#, "AGENT_COORDINATION_POST_V1")?
+            assert posted.contains("\"schema_version\":\"AGENT_COORDINATION_POST_V1\"")
+            assert posted.contains("\"sequence\":1")
+            assert posted.contains("\"recipient_freshness\"")
+            let msg = sql.scalar<str>("SELECT message_id FROM coordination_messages WHERE sequence = 1", [])?
+            let read_newest = board.mcp.tool_read(r#"{"recipient":"bob"}"#, "AGENT_COORDINATION_READ_V1")?
+            assert read_newest.contains("\"schema_version\":\"AGENT_COORDINATION_READ_V1\"")
+            assert read_newest.contains("\"acknowledged\":false")
+            let lookup = board.mcp.tool_read("{\"recipient\":\"bob\",\"message_id\":\"${msg}\"}", "AGENT_COORDINATION_READ_V1")?
+            assert lookup.contains("mcp hello")
+            let batch = board.mcp.tool_ack("{\"recipient\":\"bob\",\"message_ids\":[\"${msg}\"],\"note\":\"done\"}", "AGENT_COORDINATION_ACK_V1")?
+            assert batch.contains("\"schema_version\":\"AGENT_COORDINATION_ACK_V1\"")
+            assert batch.contains("\"acknowledged\":true")
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = 'bob'", [])? == 0
+            let status = board.mcp.tool_status(r#"{"recipient":"bob"}"#, "AGENT_COORDINATION_STATUS_V1")?
+            assert status.contains("AGENT_COORDINATION_STATUS_V1")
+            let second = board.mcp.tool_post(r#"{"idempotency_key":"m2","sender":"alice","recipient":"bob","kind":"question","summary":"mcp second"}"#, "AGENT_COORDINATION_POST_V1")?
+            assert second.contains("\"sequence\":2")
+            let dry = board.mcp.tool_ack(r#"{"recipient":"bob","up_to_sequence":2,"dry_run":true}"#, "AGENT_COORDINATION_ACK_V1")?
+            assert dry.contains("\"acknowledged\":0")
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = 'bob'", [])? == 1
+            let invalid = try {
+                let _ = board.mcp.tool_post(r#"{"idempotency_key":"m3","sender":"alice","recipient":"bob","kind":"note","summary":"bad","extra":1}"#, "AGENT_COORDINATION_POST_V1")?
+                false
+            } catch { _ => true }
+            assert invalid
+            let empty_batch = try {
+                let _ = board.mcp.tool_ack(r#"{"recipient":"bob","message_ids":[]}"#, "AGENT_COORDINATION_ACK_V1")?
+                false
+            } catch { _ => true }
+            assert empty_batch
+        }
+    }
+}
+
+test "bus/T08-ack-matching: MCP rejects dry_run and kind without up_to_sequence" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let posted = board.mcp.tool_post(r#"{"idempotency_key":"m1","sender":"alice","recipient":"bob","kind":"note","summary":"hello"}"#, "AGENT_COORDINATION_POST_V1")?
+            assert posted.contains("\"sequence\":1")
+            let bad_kind = try {
+                let _ = board.mcp.tool_ack(r#"{"recipient":"bob","kind":"note"}"#, "AGENT_COORDINATION_ACK_V1")?
+                false
+            } catch { _ => true }
+            assert bad_kind
+            let bad_dry = try {
+                let _ = board.mcp.tool_ack(r#"{"recipient":"bob","dry_run":true}"#, "AGENT_COORDINATION_ACK_V1")?
+                false
+            } catch { _ => true }
+            assert bad_dry
+            let matched_out = board.mcp.tool_ack(r#"{"recipient":"bob","up_to_sequence":1,"dry_run":true}"#, "AGENT_COORDINATION_ACK_V1")?
+            assert matched_out.contains("\"matched\":1")
+            assert matched_out.contains("\"acknowledged\":0")
+            assert matched_out.contains("\"schema_version\":\"AGENT_COORDINATION_ACK_V1\"")
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks", [])? == 0
+        }
+    }
+}

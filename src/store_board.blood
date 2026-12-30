@@ -1,0 +1,1132 @@
+namespace board.store_board;
+
+// Msgboard-compatible store: principals and credentials, channels and members, messages,
+// threads, reactions, pins, read markers, profile/prefs and audit. Long-poll waiting and
+// auth-token hashing live in http/rules.
+
+@derive(sql.Row)
+priv struct PrincipalRow {
+    id: str,
+    name: str,
+    kind: str,
+    role: str,
+    owner_id: str,
+    suspended: i64,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct CredRow {
+    id: str,
+    principal_id: str,
+    revoked_at: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct ChannelRow {
+    id: str,
+    name: str,
+    description: str,
+    kind: str,
+    post_mode: str,
+    created_by: str,
+    archived: i64,
+    next_seq: i64,
+    edit_rev: i64,
+}
+
+@derive(sql.Row)
+priv struct MessageRow {
+    id: str,
+    channel_id: str,
+    seq: i64,
+    sender_id: str,
+    body: str,
+    reply_to: str,
+    thread_id: str,
+    created_at: str,
+    edited_at: str,
+    edit_rev: i64,
+    attachments_json: str,
+    request_id: str,
+    payload_hash: str,
+    progress_json: str,
+    spin_off: str,
+}
+
+@derive(sql.Row)
+priv struct IdRow { id: str }
+
+@derive(sql.Row)
+priv struct CountRow { n: i64 }
+
+@derive(sql.Row)
+priv struct InviteRow {
+    id: str,
+    role: str,
+    max_uses: i64,
+    uses: i64,
+    expires_at: str,
+}
+
+@derive(sql.Row)
+priv struct JsonRow { value: str }
+
+priv fn invalid(code: str, message: str) -> board.model.Error {
+    board.model.Error.Invalid { code: code.clone(), message: message.clone() }
+}
+
+priv fn to_principal(r: PrincipalRow) -> board.model.Principal {
+    board.model.Principal {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        kind: r.kind.clone(),
+        role: r.role.clone(),
+        owner_id: r.owner_id.clone(),
+        suspended: r.suspended != 0,
+        created_at: r.created_at.clone(),
+    }
+}
+
+priv fn to_channel(r: ChannelRow) -> board.model.Channel {
+    board.model.Channel {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        description: r.description.clone(),
+        kind: r.kind.clone(),
+        post_mode: r.post_mode.clone(),
+        created_by: r.created_by.clone(),
+        archived: r.archived != 0,
+        next_seq: r.next_seq,
+        edit_rev: r.edit_rev,
+    }
+}
+
+priv fn to_message(r: MessageRow) -> board.model.BoardMessage {
+    board.model.BoardMessage {
+        id: r.id.clone(),
+        channel_id: r.channel_id.clone(),
+        seq: r.seq,
+        sender: r.sender_id.clone(),
+        body: r.body.clone(),
+        reply_to: r.reply_to.clone(),
+        thread_id: r.thread_id.clone(),
+        created_at: r.created_at.clone(),
+        edited_at: r.edited_at.clone(),
+        edit_rev: r.edit_rev,
+        attachments_json: r.attachments_json.clone(),
+        request_id: r.request_id.clone(),
+        payload_hash: r.payload_hash.clone(),
+        progress_json: r.progress_json.clone(),
+        spin_off: r.spin_off.clone(),
+    }
+}
+
+priv fn sha256_hex(s: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s).view_of()))
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            out.push(" ")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn bool_json(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn parse_json(raw: str) -> std.json.Doc fails { board.model.Error } {
+    try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => { fail invalid("invalid_json", "malformed json") },
+    }
+}
+
+priv fn node_raw(n: std.json.DocNode) -> str fails { board.model.Error } {
+    try {
+        std.text.from_utf8_slice(n.raw_bytes())?
+    } catch {
+        _ => { fail invalid("invalid_json", "invalid json raw") },
+    }
+}
+
+priv fn json_get_str(raw: str, key: str) -> Option<str> fails { board.model.Error } {
+    if raw.trim().is_empty() { return Option.None }
+    let doc = parse_json(raw)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { return Option.None }
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some(f) => {
+                if f.key_str() == key {
+                    let v = f.value
+                    if v.kind() == std.json.Kind.Str {
+                        return Option.Some(v.as_str() ?? "")
+                    }
+                    return Option.Some(node_raw(v)?)
+                }
+            },
+            Option.None => break,
+        }
+    }
+    Option.None
+}
+
+priv fn json_get_i64(raw: str, key: str) -> Option<i64> fails { board.model.Error } {
+    if raw.trim().is_empty() { return Option.None }
+    let doc = parse_json(raw)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { return Option.None }
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some(f) => {
+                if f.key_str() == key {
+                    let v = f.value
+                    let text = node_raw(v)?
+                    let parsed: Option<i64> = try {
+                        Option.Some(std.text.parse_i64(text.trim())?)
+                    } catch {
+                        _ => Option.None,
+                    }
+                    return parsed
+                }
+            },
+            Option.None => break,
+        }
+    }
+    Option.None
+}
+
+priv fn json_array_len(raw: str) -> u64 fails { board.model.Error } {
+    if raw.trim().is_empty() { return 0 }
+    let doc = parse_json(raw)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array {
+        fail invalid("invalid_json", "attachments must be a list")
+    }
+    root.len()
+}
+
+priv fn principal_by_id(id: str) -> board.model.Principal needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let found = sql"SELECT id, name, kind, role, owner_id, suspended, created_at FROM principals WHERE id = $id LIMIT 1".query_opt<PrincipalRow>()?
+    match found {
+        Option.Some(r) => to_principal(r),
+        Option.None => { fail board.model.Error.NotFound },
+    }
+}
+
+priv fn channel_row(channel_id: str) -> ChannelRow needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let found = sql"SELECT id, name, description, kind, post_mode, created_by, archived, next_seq, edit_rev FROM channels WHERE id = $channel_id AND deleted_at = '' LIMIT 1".query_opt<ChannelRow>()?
+    match found {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+}
+
+priv fn message_row(message_id: str) -> MessageRow needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let found = sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE id = $message_id AND deleted_at = '' LIMIT 1".query_opt<MessageRow>()?
+    match found {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+}
+
+priv fn is_member(principal_id: str, channel_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT COUNT(*) AS n FROM channel_members WHERE channel_id = $channel_id AND principal_id = $principal_id".scalar<i64>()?
+    n > 0
+}
+
+priv fn channel_visible_to(actor: board.model.Principal, ch: ChannelRow) -> bool needs { sql.Db } fails { sql.Error } {
+    board.rules.channel_visible(ch.kind, is_member(actor.id, ch.id)?, actor.role == "admin")
+}
+
+priv fn visible_channel(actor: board.model.Principal, channel_id: str) -> ChannelRow needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let ch = channel_row(channel_id)?
+    if !channel_visible_to(actor, ch)? {
+        fail board.model.Error.NotFound
+    }
+    ch
+}
+
+priv fn require_admin(actor: board.model.Principal) -> () fails { board.model.Error } {
+    if actor.role != "admin" && actor.role != "system" {
+        fail board.model.Error.Forbidden
+    }
+}
+
+priv fn audit_in_tx(tx: sql.Tx, actor_id: str, action: str, target: str, detail: str, at: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO audit_log(actor_id, action, target, detail, created_at) VALUES($actor_id, $action, $target, $detail, $at)")?
+}
+
+pub fn init_operator(data_dir: str, default_channels: bool) -> board.model.Principal needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.schema.ensure_schema()?
+    let token_path = "${data_dir}/operator.token"
+    let existing = sql"SELECT id, name, kind, role, owner_id, suspended, created_at FROM principals WHERE name = 'operator' LIMIT 1".query_opt<PrincipalRow>()?
+    let op_id = match existing {
+        Option.Some(r) => r.id,
+        Option.None => {
+            let hx = sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?
+    let id = "p_${hx}"
+            let _ = sql"INSERT INTO principals(id, kind, role, owner_id, name, created_at) VALUES($id, 'user', 'admin', '', 'operator', '1970-01-01T00:00:00Z')".exec()?
+            id
+        },
+    }
+    if default_channels {
+        let has_general = sql"SELECT COUNT(*) FROM channels WHERE name = 'general'".scalar<i64>()?
+        if has_general == 0 {
+            let cid = "c_${sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?}"
+            let _ = sql"INSERT INTO channels(id, name, description, kind, private, post_mode, created_by, created_at) VALUES($cid, 'general', 'General', 'public', 0, 'normal', $op_id, '1970-01-01T00:00:00Z')".exec()?
+            let _ = sql"INSERT OR IGNORE INTO channel_members(channel_id, principal_id, role, joined_at) VALUES($cid, $op_id, 'owner', '1970-01-01T00:00:00Z')".exec()?
+        }
+    }
+    let token_exists = try {
+        std.sys.Fs.exists(token_path)?
+    } catch {
+        _ => false,
+    }
+    if !token_exists {
+        let token = create_token(op_id, "1970-01-01T00:00:00Z")?
+        board.schema.write_token_file(token_path, token)?
+    }
+    principal_by_id(op_id)?
+}
+
+pub fn create_principal(name: str, kind: str, role: str, owner_id: str, at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let clean = name.trim()
+    if clean.is_empty() { fail invalid("invalid_request", "name is required") }
+    let k = if kind.trim().is_empty() { "user" } else { kind.trim() }
+    let r = if role.trim().is_empty() { "member" } else { role.trim() }
+    let hx = sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?
+    let id = "p_${hx}"
+    let ins = try {
+        sql"INSERT INTO principals(id, kind, role, owner_id, name, created_at) VALUES($id, $k, $r, $owner_id, $clean, $at)".exec()?
+    } catch {
+        sql.Error.Constraint => { fail board.model.Error.Conflict { code: "principal_exists" } },
+        _ => { fail sql.Error.Constraint },
+    }
+    let _ = ins
+    principal_by_id(id)?
+}
+
+pub fn create_token(principal_id: str, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let p = principal_by_id(principal_id)?
+    if p.suspended { fail board.model.Error.Unauthorized }
+    sql.tx_write(|mut tx: sql.Tx| -> str {
+        let _ = tx.exec(sql"UPDATE credentials SET revoked_at = $at WHERE rowid IN (SELECT rowid FROM credentials WHERE principal_id = $principal_id AND revoked_at IS NULL)")?
+        let token = tx.scalar<str>(sql"SELECT 'fbt_' || substr(lower(hex(randomblob(8))), 1, 16) || '.' || lower(hex(randomblob(32)))")?
+        let hash = sha256_hex(token)
+        let prefix = token[0..16]
+        let chx = tx.scalar<str>(sql"SELECT lower(hex(randomblob(12)))")?
+        let cred_id = "cred_${chx}"
+        let _ = tx.exec(sql"INSERT INTO credentials(id, principal_id, token_hash, token_prefix, created_at, revoked_at) VALUES($cred_id, $principal_id, $hash, $prefix, $at, NULL)")?
+        token
+    })?
+}
+
+pub fn authenticate(raw_token: str, at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if raw_token.trim().is_empty() { fail board.model.Error.Unauthorized }
+    let hash = sha256_hex(raw_token.trim())
+    let cred = sql"SELECT id, principal_id, revoked_at FROM credentials WHERE token_hash = $hash LIMIT 1".query_opt<CredRow>()?
+    let cr = match cred {
+        Option.Some(c) => c,
+        Option.None => { fail board.model.Error.Unauthorized },
+    }
+    match cr.revoked_at {
+        Option.Some(_) => { fail board.model.Error.Unauthorized },
+        Option.None => {},
+    }
+    let p = principal_by_id(cr.principal_id)?
+    if p.suspended { fail board.model.Error.Unauthorized }
+    if p.kind == "agent" && !p.owner_id.is_empty() {
+        let owner = principal_by_id(p.owner_id)?
+        if owner.suspended { fail board.model.Error.Unauthorized }
+    }
+    p
+}
+
+pub fn rotate_token(principal_id: str, old_token_id: str, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = principal_by_id(principal_id)?
+    if !old_token_id.trim().is_empty() {
+        revoke_token(old_token_id, at)?
+    }
+    create_token(principal_id, at)?
+}
+
+pub fn revoke_token(token_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let n = sql"UPDATE credentials SET revoked_at = $at WHERE rowid = (SELECT rowid FROM credentials WHERE id = $token_id AND revoked_at IS NULL)".exec()?
+    if n == 0 { fail board.model.Error.NotFound }
+}
+
+pub fn patch_principal(actor: board.model.Principal, target_id: str, role: str, profile_json: str, at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let target = principal_by_id(target_id)?
+    if actor.role != "admin" {
+        if actor.id != target_id { fail board.model.Error.Forbidden }
+        if !role.trim().is_empty() && role.trim() != target.role { fail board.model.Error.Forbidden }
+    }
+    if !role.trim().is_empty() {
+        if role != "admin" && role != "member" && role != "viewer" && role != "guest" && role != "reader" && role != "system" {
+            fail invalid("invalid_request", "unknown role")
+        }
+        if target.role == "admin" && role != "admin" {
+            let others = sql"SELECT COUNT(*) FROM principals WHERE role = 'admin' AND id != $target_id AND suspended = 0 AND disabled_at = ''".scalar<i64>()?
+            if board.rules.last_admin_guard(actor.role, target.role, others == 0) { fail board.model.Error.Forbidden }
+        }
+    }
+    if !profile_json.trim().is_empty() {
+        let _ = parse_json(profile_json)?
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        if !role.trim().is_empty() {
+            let _ = tx.exec(sql"UPDATE principals SET role = $role WHERE id = $target_id")?
+        }
+        if !profile_json.trim().is_empty() {
+            let _ = tx.exec(sql"UPDATE principals SET profile_json = $profile_json WHERE id = $target_id")?
+        }
+        audit_in_tx(tx, actor.id, "patch_principal", target_id, "", at)?
+    })?
+    principal_by_id(target_id)?
+}
+
+pub fn suspend_principal(actor: board.model.Principal, target_id: str, suspend: bool, at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    require_admin(actor)?
+    let target = principal_by_id(target_id)?
+    if suspend && target.role == "admin" {
+        let others = sql"SELECT COUNT(*) FROM principals WHERE role = 'admin' AND id != $target_id AND suspended = 0 AND disabled_at = ''".scalar<i64>()?
+        if others == 0 { fail board.model.Error.Forbidden }
+    }
+    let flag: i64 = if suspend { 1 } else { 0 }
+    let _ = sql"UPDATE principals SET suspended = $flag WHERE id = $target_id".exec()?
+    audit(actor.id, "suspend_principal", target_id, if suspend { "suspend" } else { "unsuspend" }, at)?
+    principal_by_id(target_id)?
+}
+
+pub fn create_invite(actor: board.model.Principal, role: str, max_uses: i64, expires_at: str, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    require_admin(actor)?
+    let r = if role.trim().is_empty() { "member" } else { role.trim() }
+    let code = sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?
+    let hash = sha256_hex(code)
+    let ihx = sql"SELECT lower(hex(randomblob(8)))".scalar<str>()?
+    let id = "inv_${ihx}"
+    let _ = sql"INSERT INTO invites(id, code_hash, role, max_uses, uses, expires_at, created_by, created_at) VALUES($id, $hash, $r, $max_uses, 0, $expires_at, ${actor.id}, $at)".exec()?
+    audit(actor.id, "create_invite", id, "", at)?
+    code
+}
+
+pub fn join_invite(code: str, name: str, at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let hash = sha256_hex(code.trim())
+    let found = sql"SELECT id, role, max_uses, uses, expires_at FROM invites WHERE code_hash = $hash LIMIT 1".query_opt<InviteRow>()?
+    let inv = match found {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if !inv.expires_at.is_empty() && inv.expires_at <= at { fail board.model.Error.Forbidden }
+    if inv.max_uses > 0 && inv.uses >= inv.max_uses { fail board.model.Error.TooMany }
+    let p = sql.tx_write(|mut tx: sql.Tx| -> board.model.Principal {
+        let claimed = tx.exec(sql"UPDATE invites SET uses = uses + 1 WHERE id = ${inv.id} AND (max_uses = 0 OR uses < max_uses)")?
+        if claimed == 0 { fail board.model.Error.TooMany }
+        let phx = tx.scalar<str>(sql"SELECT lower(hex(randomblob(16)))")?
+        let id = "p_${phx}"
+        let ins = try {
+            tx.exec(sql"INSERT INTO principals(id, kind, role, owner_id, name, created_at) VALUES($id, 'user', ${inv.role}, '', ${name.trim()}, $at)")?
+        } catch {
+            sql.Error.Constraint => { fail board.model.Error.Conflict { code: "principal_exists" } },
+            e => { fail e },
+        }
+        let _ = ins
+        let row = tx.query_one<PrincipalRow>(sql"SELECT id, name, kind, role, owner_id, suspended, created_at FROM principals WHERE id = $id")?
+        to_principal(row)
+    })?
+    p
+}
+
+pub fn get_settings() -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let rows = sql"SELECT value FROM settings WHERE key = 'allow_private_channels' LIMIT 1".query_opt<JsonRow>()?
+    let allow = match rows {
+        Option.Some(r) => r.value == "true" || r.value == "1",
+        Option.None => true,
+    }
+    "{\"allow_private_channels\":${bool_json(allow)}}"
+}
+
+pub fn patch_settings(actor: board.model.Principal, patch_json: str, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    require_admin(actor)?
+    let doc = parse_json(patch_json)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { fail invalid("invalid_json", "settings must be an object") }
+    let fields = root.fields()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        loop {
+            match fields.next(root) {
+                Option.Some(f) => {
+                    let key = f.key_str()
+                    let val = node_raw(f.value)?
+                    let _ = tx.exec(sql"INSERT INTO settings(key, value, updated_at) VALUES($key, $val, $at) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")?
+                },
+                Option.None => break,
+            }
+        }
+        audit_in_tx(tx, actor.id, "patch_settings", "settings", "", at)?
+    })?
+    get_settings()?
+}
+
+pub fn create_channel(actor: board.model.Principal, name: str, description: str, kind: str, mode: str, at: str) -> board.model.Channel needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let clean = name.trim()
+    if clean.is_empty() { fail invalid("invalid_request", "name is required") }
+    let k = if kind.trim().is_empty() { "public" } else { kind.trim() }
+    if k != "public" && k != "private" && k != "dm" { fail invalid("invalid_request", "unknown channel kind") }
+    let m = if mode.trim().is_empty() { "normal" } else { mode.trim() }
+    if m != "normal" && m != "human_only" && m != "agent_only" && m != "admin_only" { fail invalid("invalid_request", "unknown posting mode") }
+    if k == "private" || k == "dm" {
+        if actor.role != "admin" {
+            let allow = get_settings()?.contains("\"allow_private_channels\":true")
+            if !allow { fail board.model.Error.Forbidden }
+        }
+    }
+    let hx = sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?
+    let id = "c_${hx}"
+    let private_flag: i64 = if k == "public" { 0 } else { 1 }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let ins = try {
+            tx.exec(sql"INSERT INTO channels(id, name, description, kind, private, post_mode, created_by, created_at) VALUES($id, $clean, $description, $k, $private_flag, $m, ${actor.id}, $at)")?
+        } catch {
+            sql.Error.Constraint => { fail board.model.Error.Conflict { code: "channel_exists" } },
+            e => { fail e },
+        }
+        let _ = ins
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO channel_members(channel_id, principal_id, role, joined_at) VALUES($id, ${actor.id}, 'owner', $at)")?
+        audit_in_tx(tx, actor.id, "create_channel", id, "", at)?
+    })?
+    let row = sql"SELECT id, name, description, kind, post_mode, created_by, archived, next_seq, edit_rev FROM channels WHERE id = $id".query_one<ChannelRow>()?
+    to_channel(row)
+}
+
+pub fn list_channels(actor: board.model.Principal, include_archived: bool) -> Vec<board.model.Channel> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let rows = sql"SELECT id, name, description, kind, post_mode, created_by, archived, next_seq, edit_rev FROM channels WHERE deleted_at = '' ORDER BY created_at, id".query_as<ChannelRow>()?
+    let out = Vec.new<board.model.Channel>()
+    for r in rows {
+        if !include_archived && r.archived != 0 { continue }
+        if channel_visible_to(actor, r)? { out.push(to_channel(r)) }
+    }
+    out
+}
+
+pub fn get_channel(actor: board.model.Principal, channel_id: str) -> board.model.Channel needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    to_channel(visible_channel(actor, channel_id)?)
+}
+
+pub fn patch_channel(actor: board.model.Principal, channel_id: str, patch_json: str, at: str) -> board.model.Channel needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let ch = visible_channel(actor, channel_id)?
+    if actor.role != "admin" && ch.created_by != actor.id { fail board.model.Error.Forbidden }
+    let new_name = match json_get_str(patch_json, "name")? {
+        Option.Some(v) => v,
+        Option.None => ch.name.clone(),
+    }
+    let new_desc = match json_get_str(patch_json, "description")? {
+        Option.Some(v) => v,
+        Option.None => ch.description.clone(),
+    }
+    let new_kind = match json_get_str(patch_json, "kind")? {
+        Option.Some(v) => v,
+        Option.None => ch.kind.clone(),
+    }
+    let new_mode = match json_get_str(patch_json, "post_mode")? {
+        Option.Some(v) => v,
+        Option.None => ch.post_mode.clone(),
+    }
+    if new_kind != "public" && new_kind != "private" && new_kind != "dm" { fail invalid("invalid_request", "unknown channel kind") }
+    if new_mode != "normal" && new_mode != "human_only" && new_mode != "agent_only" && new_mode != "admin_only" { fail invalid("invalid_request", "unknown posting mode") }
+    let private_flag: i64 = if new_kind == "public" { 0 } else { 1 }
+    let res = try {
+        sql"UPDATE channels SET name = $new_name, description = $new_desc, kind = $new_kind, private = $private_flag, post_mode = $new_mode, edit_rev = edit_rev + 1 WHERE id = $channel_id".exec()?
+    } catch {
+        sql.Error.Constraint => { fail board.model.Error.Conflict { code: "channel_exists" } },
+        e => { fail e },
+    }
+    let _ = res
+    audit(actor.id, "patch_channel", channel_id, "", at)?
+    to_channel(channel_row(channel_id)?)
+}
+
+pub fn archive_channel(actor: board.model.Principal, channel_id: str, archived: bool, at: str) -> board.model.Channel needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let ch = visible_channel(actor, channel_id)?
+    if actor.role != "admin" && ch.created_by != actor.id { fail board.model.Error.Forbidden }
+    let flag: i64 = if archived { 1 } else { 0 }
+    let _ = sql"UPDATE channels SET archived = $flag, edit_rev = edit_rev + 1 WHERE id = $channel_id".exec()?
+    to_channel(channel_row(channel_id)?)
+}
+
+pub fn delete_channel(actor: board.model.Principal, channel_id: str, confirm: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let ch = visible_channel(actor, channel_id)?
+    if actor.role != "admin" && ch.created_by != actor.id { fail board.model.Error.Forbidden }
+    if confirm.trim().is_empty() { fail invalid("invalid_request", "confirm is required") }
+    if confirm != ch.name && confirm != ch.id { fail invalid("invalid_request", "confirm does not match channel") }
+    let _ = sql"UPDATE channels SET deleted_at = $at WHERE id = $channel_id".exec()?
+    audit(actor.id, "delete_channel", channel_id, "", at)?
+}
+
+pub fn add_member(actor: board.model.Principal, channel_id: str, principal_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let ch = visible_channel(actor, channel_id)?
+    if actor.role != "admin" && ch.created_by != actor.id && !is_member(actor.id, channel_id)? { fail board.model.Error.Forbidden }
+    let _ = principal_by_id(principal_id)?
+    let _ = sql"INSERT OR IGNORE INTO channel_members(channel_id, principal_id, role, joined_at) VALUES($channel_id, $principal_id, 'member', $at)".exec()?
+}
+
+pub fn remove_member(actor: board.model.Principal, channel_id: str, principal_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let ch = visible_channel(actor, channel_id)?
+    if actor.role != "admin" && ch.created_by != actor.id && actor.id != principal_id { fail board.model.Error.Forbidden }
+    let _ = sql"DELETE FROM channel_members WHERE channel_id = $channel_id AND principal_id = $principal_id".exec()?
+    let _ = at
+}
+
+pub fn list_members(actor: board.model.Principal, channel_id: str) -> Vec<board.model.Principal> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = visible_channel(actor, channel_id)?
+    let rows = sql"SELECT p.id, p.name, p.kind, p.role, p.owner_id, p.suspended, p.created_at FROM principals p JOIN channel_members m ON m.principal_id = p.id WHERE m.channel_id = $channel_id ORDER BY p.name, p.id".query_as<PrincipalRow>()?
+    let out = Vec.new<board.model.Principal>()
+    for r in rows { out.push(to_principal(r)) }
+    out
+}
+
+pub fn mention_candidates(actor: board.model.Principal, channel_id: str, prefix: str) -> Vec<board.model.Principal> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let members = list_members(actor, channel_id)?
+    let out = Vec.new<board.model.Principal>()
+    let pfx = prefix.trim()
+    for m in members {
+        if pfx.is_empty() || (m.name.len() >= pfx.len() && m.name[0..pfx.len()] == pfx) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+pub fn find_by_request(actor_id: str, key: str) -> Option<board.model.BoardMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let k = key.trim()
+    if k.is_empty() { return Option.None }
+    let found = sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE sender_id = $actor_id AND request_id = $k LIMIT 1".query_opt<MessageRow>()?
+    match found {
+        Option.Some(r) => Option.Some(to_message(r)),
+        Option.None => Option.None,
+    }
+}
+
+pub fn post_message(actor: board.model.Principal, input: board.model.MessageInput) -> board.model.BoardMessage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let ch = visible_channel(actor, input.channel_id)?
+    if ch.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
+    if !board.rules.posting_allowed(ch.post_mode, actor.kind == "agent", actor.role == "admin") {
+        fail board.model.Error.Forbidden
+    }
+    let key = input.key.trim()
+    if key.is_empty() { fail invalid("invalid_request", "Idempotency-Key is required") }
+    let att_count = json_array_len(input.attachments_json)?
+    match board.rules.validate_board_fields(input.body, att_count) {
+        board.model.Verdict.Valid => {},
+        board.model.Verdict.Invalid { code, message } => { fail board.model.Error.Invalid { code: code.clone(), message: message.clone() } },
+    }
+    let att = if input.attachments_json.trim().is_empty() { "[]" } else { input.attachments_json.clone() }
+    let prog = if input.progress_json.trim().is_empty() { "{}" } else { input.progress_json.clone() }
+    let spin = if input.spin_off.trim().is_empty() { "" } else { input.spin_off.clone() }
+    let reply = input.reply_to.trim()
+    let payload = board.rules.board_payload_hash(input.channel_id, input.body, reply, att, prog, spin)?
+    let body = input.body.clone()
+    let at = input.at.clone()
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.BoardMessage {
+        let existing = tx.query_opt<MessageRow>(sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE sender_id = ${actor.id} AND request_id = $key LIMIT 1")?
+        match existing {
+            Option.Some(r) => {
+                let stored_payload = board.rules.board_payload_hash(r.channel_id.clone(), r.body.clone(), r.reply_to.clone(), r.attachments_json.clone(), r.progress_json.clone(), r.spin_off.clone())?
+                if stored_payload != payload {
+                    fail board.model.Error.Conflict { code: "idempotency_conflict" }
+                }
+                return to_message(r)
+            },
+            Option.None => {},
+        }
+        let thread_id = ""
+        if !reply.is_empty() {
+            let parent = tx.query_opt<MessageRow>(sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE id = $reply AND deleted_at = '' LIMIT 1")?
+            let pr = match parent {
+                Option.Some(r) => r,
+                Option.None => { fail invalid("invalid_reply_to", "reply_to not found") },
+            }
+            if pr.channel_id != input.channel_id { fail invalid("invalid_reply_to", "cross-channel reply") }
+            thread_id = board.rules.thread_root(pr.id, pr.thread_id, pr.thread_id.is_empty())
+        }
+        let cur = tx.scalar<i64>(sql"SELECT next_seq FROM channels WHERE id = ${input.channel_id}")?
+        let seq = cur + 1
+        let _ = tx.exec(sql"UPDATE channels SET next_seq = $seq WHERE rowid = (SELECT rowid FROM channels WHERE id = ${input.channel_id})")?
+        let mhx = tx.scalar<str>(sql"SELECT lower(hex(randomblob(16)))")?
+        let id = "m_${mhx}"
+        let _ = tx.exec(sql"INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, created_at) VALUES($id, ${input.channel_id}, $seq, ${actor.id}, $body, $reply, $thread_id, $att, $key, '', $prog, $spin, $at)")?
+        let row = tx.query_one<MessageRow>(sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE id = $id")?
+        to_message(row)
+    })?
+}
+
+pub fn edit_message(actor: board.model.Principal, input: board.model.EditInput) -> board.model.BoardMessage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let msg = message_row(input.message_id)?
+    let ch = visible_channel(actor, msg.channel_id)?
+    if ch.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
+    if msg.sender_id != actor.id && actor.role != "admin" { fail board.model.Error.Forbidden }
+    match board.rules.validate_board_fields(input.body, 0) {
+        board.model.Verdict.Valid => {},
+        board.model.Verdict.Invalid { code, message } => { fail board.model.Error.Invalid { code: code.clone(), message: message.clone() } },
+    }
+    let new_rev = msg.edit_rev + 1
+    let at = input.at.clone()
+    let body = input.body.clone()
+    let mid = input.message_id.clone()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO message_revisions(message_id, edit_rev, body, edited_at, editor_id) VALUES($mid, ${msg.edit_rev}, ${msg.body}, $at, ${actor.id})")?
+        let _ = tx.exec(sql"UPDATE messages SET body = $body, edited_at = $at, edit_rev = $new_rev WHERE rowid = (SELECT rowid FROM messages WHERE id = $mid)")?
+    })?
+    to_message(message_row(input.message_id)?)
+}
+
+pub fn delete_message(actor: board.model.Principal, channel_id: str, message_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let msg = message_row(message_id)?
+    if msg.channel_id != channel_id { fail board.model.Error.NotFound }
+    let _ = visible_channel(actor, channel_id)?
+    if msg.sender_id != actor.id && actor.role != "admin" { fail board.model.Error.Forbidden }
+    let _ = sql"UPDATE messages SET deleted_at = $at, body = '' WHERE rowid = (SELECT rowid FROM messages WHERE id = $message_id)".exec()?
+}
+
+pub fn list_revisions(actor: board.model.Principal, channel_id: str, message_id: str) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let msg = message_row(message_id)?
+    if msg.channel_id != channel_id { fail board.model.Error.NotFound }
+    let _ = visible_channel(actor, channel_id)?
+    let rows = sql"SELECT body AS value FROM message_revisions WHERE message_id = $message_id ORDER BY edit_rev ASC".query_as<JsonRow>()?
+    let out = Vec.new<str>()
+    for r in rows { out.push(r.value.clone()) }
+    out
+}
+
+pub fn read_messages(actor: board.model.Principal, channel_id: str, after: i64, before: i64, limit: i64, top_level: bool, thread_id: str, edits_after: str) -> board.model.Page<board.model.BoardMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = visible_channel(actor, channel_id)?
+    let lim = board.rules.clamp_board_limit(limit)
+    let use_before = before > 0
+    let tid = thread_id.trim()
+    let rows = if use_before {
+        sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE channel_id = $channel_id AND deleted_at = '' AND seq < $before AND ($after <= 0 OR seq > $after) AND ($top_level = 0 OR thread_id = '') AND ($tid = '' OR thread_id = $tid OR id = $tid) AND ($edits_after = '' OR edited_at > $edits_after) ORDER BY seq DESC LIMIT ${lim + 1}".query_as<MessageRow>()?
+    } else {
+        sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE channel_id = $channel_id AND deleted_at = '' AND seq > $after AND ($top_level = 0 OR thread_id = '') AND ($tid = '' OR thread_id = $tid OR id = $tid) AND ($edits_after = '' OR edited_at > $edits_after) ORDER BY seq ASC LIMIT ${lim + 1}".query_as<MessageRow>()?
+    }
+    let total_len = rows.len()
+    let has_more_raw = total_len.to_i64() > lim
+    let picked = Vec.new<board.model.BoardMessage>()
+    let bytes = 0u64
+    let count: i64 = 0
+    let stopped_size = false
+    for r in rows {
+        if count >= lim { break }
+        let b = r.body.len()
+        if count > 0 && bytes + b > 4194304u64 {
+            stopped_size = true
+            break
+        }
+        picked.push(to_message(r))
+        bytes = bytes + b
+        count = count + 1
+    }
+    if use_before {
+        let n = picked.len()
+        let i: u64 = 0
+        while i < n / 2 {
+            let a = picked[i].clone()
+            let b = picked[n - 1 - i].clone()
+            picked[i] = b
+            picked[n - 1 - i] = a
+            i = i + 1
+        }
+    }
+    let next_cursor = if picked.len() == 0 {
+        if use_before { before } else { after }
+    } else if use_before {
+        picked[0].seq
+    } else {
+        picked[picked.len() - 1].seq
+    }
+    board.model.Page<board.model.BoardMessage> { items: picked, next_cursor, has_more: has_more_raw || stopped_size }
+}
+
+pub fn add_reaction(actor: board.model.Principal, channel_id: str, message_id: str, emoji: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let msg = message_row(message_id)?
+    if msg.channel_id != channel_id { fail board.model.Error.NotFound }
+    let _ = visible_channel(actor, channel_id)?
+    if emoji.trim().is_empty() { fail invalid("invalid_request", "emoji is required") }
+    let _ = sql"INSERT OR IGNORE INTO reactions(message_id, emoji, principal_id, channel_id, created_at) VALUES($message_id, $emoji, ${actor.id}, $channel_id, $at)".exec()?
+}
+
+pub fn remove_reaction(actor: board.model.Principal, channel_id: str, message_id: str, emoji: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let msg = message_row(message_id)?
+    if msg.channel_id != channel_id { fail board.model.Error.NotFound }
+    let _ = visible_channel(actor, channel_id)?
+    let _ = sql"DELETE FROM reactions WHERE message_id = $message_id AND emoji = $emoji AND principal_id = ${actor.id} AND channel_id = $channel_id".exec()?
+    let _ = at
+}
+
+pub fn set_progress(actor: board.model.Principal, channel_id: str, message_id: str, progress_json: str, at: str) -> board.model.BoardMessage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let msg = message_row(message_id)?
+    if msg.channel_id != channel_id { fail board.model.Error.NotFound }
+    let _ = visible_channel(actor, channel_id)?
+    if msg.sender_id != actor.id && actor.role != "admin" { fail board.model.Error.Forbidden }
+    let _ = parse_json(progress_json)?
+    let _ = sql"UPDATE messages SET progress_json = $progress_json, progress_rev = progress_rev + 1 WHERE rowid = (SELECT rowid FROM messages WHERE id = $message_id)".exec()?
+    let _ = at
+    to_message(message_row(message_id)?)
+}
+
+pub fn log_progress(actor: board.model.Principal, channel_id: str, message_id: str, step_json: str, at: str) -> board.model.BoardMessage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let msg = message_row(message_id)?
+    if msg.channel_id != channel_id { fail board.model.Error.NotFound }
+    let _ = visible_channel(actor, channel_id)?
+    if msg.sender_id != actor.id && actor.role != "admin" { fail board.model.Error.Forbidden }
+    let _ = parse_json(step_json)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO progress_log(message_id, step_json, created_at) VALUES($message_id, $step_json, $at)")?
+        let _ = tx.exec(sql"DELETE FROM progress_log WHERE message_id = $message_id AND id NOT IN (SELECT id FROM progress_log WHERE message_id = $message_id ORDER BY id DESC LIMIT 64)")?
+        let _ = tx.exec(sql"UPDATE messages SET progress_rev = progress_rev + 1 WHERE rowid = (SELECT rowid FROM messages WHERE id = $message_id)")?
+    })?
+    to_message(message_row(message_id)?)
+}
+
+pub fn pin_message(actor: board.model.Principal, channel_id: str, message_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let msg = message_row(message_id)?
+    if msg.channel_id != channel_id { fail board.model.Error.NotFound }
+    let _ = visible_channel(actor, channel_id)?
+    let count = sql"SELECT COUNT(*) FROM pins WHERE channel_id = $channel_id".scalar<i64>()?
+    if count >= board.model.MAX_PINS.to_i64() { fail board.model.Error.TooMany }
+    let _ = sql"INSERT OR IGNORE INTO pins(channel_id, message_id, pinned_by, created_at) VALUES($channel_id, $message_id, ${actor.id}, $at)".exec()?
+}
+
+pub fn unpin_message(actor: board.model.Principal, channel_id: str, message_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = visible_channel(actor, channel_id)?
+    let _ = sql"DELETE FROM pins WHERE channel_id = $channel_id AND message_id = $message_id".exec()?
+    let _ = at
+}
+
+pub fn list_pins(actor: board.model.Principal, channel_id: str) -> Vec<board.model.BoardMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = visible_channel(actor, channel_id)?
+    let rows = sql"SELECT m.id, m.channel_id, m.seq, m.sender_id, m.body, m.reply_to, m.thread_id, m.created_at, m.edited_at, m.edit_rev, m.attachments_json, m.request_id, m.payload_hash, m.progress_json, m.spin_off FROM pins p JOIN messages m ON m.id = p.message_id WHERE p.channel_id = $channel_id AND m.deleted_at = '' ORDER BY p.created_at, m.seq".query_as<MessageRow>()?
+    let out = Vec.new<board.model.BoardMessage>()
+    for r in rows { out.push(to_message(r)) }
+    out
+}
+
+pub fn mark_channel_read(mark: board.model.ReadMark) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if mark.thread_id.trim().is_empty() {
+        let _ = sql"INSERT INTO channel_reads(channel_id, principal_id, last_read_seq, updated_at) VALUES(${mark.channel_id}, ${mark.principal_id}, ${mark.seq}, ${mark.at}) ON CONFLICT(channel_id, principal_id) DO UPDATE SET last_read_seq = MAX(channel_reads.last_read_seq, excluded.last_read_seq), updated_at = excluded.updated_at".exec()?
+    } else {
+        let _ = sql"INSERT INTO thread_reads(channel_id, thread_id, principal_id, last_read_seq, updated_at) VALUES(${mark.channel_id}, ${mark.thread_id}, ${mark.principal_id}, ${mark.seq}, ${mark.at}) ON CONFLICT(channel_id, thread_id, principal_id) DO UPDATE SET last_read_seq = MAX(thread_reads.last_read_seq, excluded.last_read_seq), updated_at = excluded.updated_at".exec()?
+    }
+}
+
+pub fn mark_all_read(actor_id: str, seq_by_channel_json: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let doc = parse_json(seq_by_channel_json)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { fail invalid("invalid_json", "expected object of channel seqs") }
+    let fields = root.fields()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        loop {
+            match fields.next(root) {
+                Option.Some(f) => {
+                    let cid = f.key_str()
+                    let text = node_raw(f.value)?
+                    let seq: i64 = try {
+                        std.text.parse_i64(text.trim())?
+                    } catch {
+                        _ => { fail invalid("invalid_json", "sequence must be integer") },
+                    }
+                    let _ = tx.exec(sql"INSERT INTO channel_reads(channel_id, principal_id, last_read_seq, updated_at) VALUES($cid, $actor_id, $seq, $at) ON CONFLICT(channel_id, principal_id) DO UPDATE SET last_read_seq = MAX(channel_reads.last_read_seq, excluded.last_read_seq), updated_at = excluded.updated_at")?
+                },
+                Option.None => break,
+            }
+        }
+    })?
+}
+
+pub fn set_thread_subscription(actor_id: str, channel_id: str, thread_id: str, subscribed: bool, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let flag: i64 = if subscribed { 1 } else { 0 }
+    let _ = sql"INSERT INTO thread_subscriptions(channel_id, thread_id, principal_id, subscribed, updated_at) VALUES($channel_id, $thread_id, $actor_id, $flag, $at) ON CONFLICT(channel_id, thread_id, principal_id) DO UPDATE SET subscribed = excluded.subscribed, updated_at = excluded.updated_at".exec()?
+}
+
+pub fn list_thread_subscriptions(actor_id: str, channel_id: str, roots_json: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let keys = Vec.new<str>()
+    let vals = Vec.new<bool>()
+    if !roots_json.trim().is_empty() {
+        let doc = parse_json(roots_json)?
+        let root = doc.root()
+        if root.kind() == std.json.Kind.Array {
+            for i in 0..root.len() {
+                let item = root.at(i) ?? { fail invalid("invalid_json", "root item") }
+                if item.kind() == std.json.Kind.Str {
+                    keys.push(item.as_str() ?? "")
+                    vals.push(false)
+                }
+            }
+        }
+    }
+    let rows = sql"SELECT thread_id, subscribed FROM thread_subscriptions WHERE channel_id = $channel_id AND principal_id = $actor_id".query_as<SubRow>()?
+    for r in rows {
+        let found = false
+        let idx: u64 = 0
+        for k in keys {
+            if k == r.thread_id { found = true; break }
+            idx = idx + 1
+        }
+        if found {
+            vals[idx] = r.subscribed != 0
+        } else {
+            keys.push(r.thread_id.clone())
+            vals.push(r.subscribed != 0)
+        }
+    }
+    let out = "{"
+    let i: u64 = 0
+    for k in keys {
+        if i > 0 { out.push(",") }
+        out.push(json_escape(k))
+        out.push(":")
+        out.push(bool_json(vals[i]))
+        i = i + 1
+    }
+    out.push("}")
+    out
+}
+
+@derive(sql.Row)
+priv struct SubRow { thread_id: str, subscribed: i64 }
+
+pub fn mark_thread_read(actor_id: str, channel_id: str, thread_id: str, seq: i64, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = sql"INSERT INTO thread_reads(channel_id, thread_id, principal_id, last_read_seq, updated_at) VALUES($channel_id, $thread_id, $actor_id, $seq, $at) ON CONFLICT(channel_id, thread_id, principal_id) DO UPDATE SET last_read_seq = MAX(thread_reads.last_read_seq, excluded.last_read_seq), updated_at = excluded.updated_at".exec()?
+}
+
+pub fn pin_thread(actor_id: str, channel_id: str, thread_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = sql"INSERT OR IGNORE INTO thread_pins(channel_id, thread_id, principal_id, created_at) VALUES($channel_id, $thread_id, $actor_id, $at)".exec()?
+}
+
+pub fn unpin_thread(actor_id: str, channel_id: str, thread_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = sql"DELETE FROM thread_pins WHERE channel_id = $channel_id AND thread_id = $thread_id AND principal_id = $actor_id".exec()?
+    let _ = at
+}
+
+pub fn list_me_threads(actor_id: str, limit: i64, before: str, summary: bool) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let lim = board.rules.clamp_board_limit(limit)
+    let rows = sql"SELECT channel_id, thread_id FROM thread_pins WHERE principal_id = $actor_id AND ($before = '' OR thread_id < $before) ORDER BY thread_id ASC LIMIT $lim".query_as<PinRow>()?
+    let out = "["
+    let i: u64 = 0
+    for r in rows {
+        if i > 0 { out.push(",") }
+        out.push("{\"channel_id\":")
+        out.push(json_escape(r.channel_id))
+        out.push(",\"thread_id\":")
+        out.push(json_escape(r.thread_id))
+        if summary {
+            let last = sql"SELECT body FROM messages WHERE channel_id = ${r.channel_id} AND (id = ${r.thread_id} OR thread_id = ${r.thread_id}) AND deleted_at = '' ORDER BY seq DESC LIMIT 1".scalar_opt<str>()?
+            out.push(",\"summary\":")
+            match last {
+                Option.Some(s) => out.push(json_escape(s)),
+                Option.None => out.push("null"),
+            }
+        }
+        out.push("}")
+        i = i + 1
+    }
+    out.push("]")
+    out
+}
+
+@derive(sql.Row)
+priv struct PinRow { channel_id: str, thread_id: str }
+
+@derive(sql.Row)
+priv struct DelegateRow { delegate_id: str }
+
+pub fn list_pin_delegates(actor_id: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let rows = sql"SELECT delegate_id FROM pin_delegates WHERE principal_id = $actor_id ORDER BY delegate_id".query_as<DelegateRow>()?
+    let out = "["
+    let i: u64 = 0
+    for r in rows {
+        if i > 0 { out.push(",") }
+        out.push(json_escape(r.delegate_id))
+        i = i + 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn put_pin_delegate(actor_id: str, delegate_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = sql"INSERT OR IGNORE INTO pin_delegates(principal_id, delegate_id, created_at) VALUES($actor_id, $delegate_id, $at)".exec()?
+}
+
+pub fn delete_pin_delegate(actor_id: str, delegate_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = sql"DELETE FROM pin_delegates WHERE principal_id = $actor_id AND delegate_id = $delegate_id".exec()?
+    let _ = at
+}
+
+pub fn get_me(actor: board.model.Principal) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let out = "{\"id\":"
+    out.push(json_escape(actor.id))
+    out.push(",\"name\":")
+    out.push(json_escape(actor.name))
+    out.push(",\"kind\":")
+    out.push(json_escape(actor.kind))
+    out.push(",\"role\":")
+    out.push(json_escape(actor.role))
+    out.push(",\"owner_id\":")
+    out.push(json_escape(actor.owner_id))
+    out.push(",\"suspended\":")
+    out.push(bool_json(actor.suspended))
+    out.push("}")
+    out
+}
+
+pub fn get_prefs(actor_id: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let p = sql"SELECT prefs_json FROM principals WHERE id = $actor_id LIMIT 1".scalar_opt<str>()?
+    match p {
+        Option.Some(s) => if s.trim().is_empty() { "{}" } else { s },
+        Option.None => "{}",
+    }
+}
+
+pub fn put_prefs(actor_id: str, prefs_json: str, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let doc = parse_json(prefs_json)?
+    if doc.root().kind() != std.json.Kind.Object { fail invalid("invalid_json", "prefs must be an object") }
+    let _ = sql"UPDATE principals SET prefs_json = $prefs_json WHERE id = $actor_id".exec()?
+    let _ = at
+    get_prefs(actor_id)?
+}
+
+pub fn ping_trust(actor_id: str, trusted_json: str, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = trusted_json
+    let _ = at
+    let rows = sql"SELECT target_id AS delegate_id FROM trusted_users WHERE actor_id = $actor_id ORDER BY target_id".query_as<DelegateRow>()?
+    let out = "{\"trusted\":["
+    let i: u64 = 0
+    for r in rows {
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":")
+        out.push(json_escape(r.delegate_id))
+        out.push("}")
+        i = i + 1
+    }
+    out.push("]}")
+    out
+}
+
+pub fn set_trusted_user(actor_id: str, target_id: str, trusted: bool, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if trusted {
+        let _ = sql"INSERT OR IGNORE INTO trusted_users(actor_id, target_id, created_at) VALUES($actor_id, $target_id, $at)".exec()?
+    } else {
+        let _ = sql"DELETE FROM trusted_users WHERE actor_id = $actor_id AND target_id = $target_id".exec()?
+    }
+}
+
+pub fn list_channel_groups(actor_id: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let rows = sql"SELECT id, name, position FROM channel_groups ORDER BY position, id".query_as<GroupRow>()?
+    let out = "["
+    let i: u64 = 0
+    for r in rows {
+        if i > 0 { out.push(",") }
+        out.push("{\"id\":")
+        out.push(json_escape(r.id))
+        out.push(",\"name\":")
+        out.push(json_escape(r.name))
+        out.push(",\"position\":")
+        out.push(std.text.show(r.position))
+        out.push("}")
+        i = i + 1
+    }
+    out.push("]")
+    let _ = actor_id
+    out
+}
+
+@derive(sql.Row)
+priv struct GroupRow { id: str, name: str, position: i64 }
+
+pub fn move_channel_group(actor_id: str, group_id: str, channel_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let ch = channel_row(channel_id)?
+    let _ = ch
+    if !group_id.trim().is_empty() {
+        let g = sql"SELECT COUNT(*) FROM channel_groups WHERE id = $group_id".scalar_opt<i64>()?
+        match g {
+            Option.Some(n) => if n == 0 { fail board.model.Error.NotFound },
+            Option.None => { fail board.model.Error.NotFound },
+        }
+    }
+    let _ = sql"UPDATE channels SET group_id = $group_id WHERE rowid = (SELECT rowid FROM channels WHERE id = $channel_id)".exec()?
+    let _ = at
+    audit(actor_id, "move_channel_group", channel_id, group_id, at)?
+}
+
+pub fn list_principals(actor: board.model.Principal) -> Vec<board.model.Principal> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let rows = if actor.role == "guest" {
+        sql"SELECT DISTINCT p.id, p.name, p.kind, p.role, p.owner_id, p.suspended, p.created_at FROM principals p JOIN channel_members m ON m.principal_id = p.id JOIN channel_members am ON am.channel_id = m.channel_id AND am.principal_id = ${actor.id} ORDER BY p.name, p.id".query_as<PrincipalRow>()?
+    } else {
+        sql"SELECT id, name, kind, role, owner_id, suspended, created_at FROM principals ORDER BY name, id".query_as<PrincipalRow>()?
+    }
+    let out = Vec.new<board.model.Principal>()
+    for r in rows { out.push(to_principal(r)) }
+    out
+}
+
+pub fn list_suspended(actor: board.model.Principal) -> Vec<board.model.Principal> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    require_admin(actor)?
+    let rows = sql"SELECT id, name, kind, role, owner_id, suspended, created_at FROM principals WHERE suspended = 1 ORDER BY name, id".query_as<PrincipalRow>()?
+    let out = Vec.new<board.model.Principal>()
+    for r in rows { out.push(to_principal(r)) }
+    out
+}
+
+pub fn create_dm(actor: board.model.Principal, with_id: str, at: str) -> board.model.Channel needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = principal_by_id(with_id)?
+    if with_id == actor.id { fail invalid("invalid_request", "cannot dm yourself") }
+    let pair = if actor.id < with_id { "${actor.id}|${with_id}" } else { "${with_id}|${actor.id}" }
+    let tag = sha256_hex(pair)
+    let id = "dm_${tag[0..24]}"
+    let existing = sql"SELECT id, name, description, kind, post_mode, created_by, archived, next_seq, edit_rev FROM channels WHERE id = $id LIMIT 1".query_opt<ChannelRow>()?
+    match existing {
+        Option.Some(r) => return to_channel(r),
+        Option.None => {},
+    }
+    let name = "dm_${tag[0..24]}"
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO channels(id, name, description, kind, private, post_mode, created_by, created_at) VALUES($id, $name, '', 'dm', 1, 'normal', ${actor.id}, $at)")?
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO channel_members(channel_id, principal_id, role, joined_at) VALUES($id, ${actor.id}, 'member', $at)")?
+        let _ = tx.exec(sql"INSERT OR IGNORE INTO channel_members(channel_id, principal_id, role, joined_at) VALUES($id, $with_id, 'member', $at)")?
+    })?
+    let row = sql"SELECT id, name, description, kind, post_mode, created_by, archived, next_seq, edit_rev FROM channels WHERE id = $id".query_one<ChannelRow>()?
+    to_channel(row)
+}
+
+pub fn hide_dm(actor_id: str, channel_id: str, hidden: bool, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let flag: i64 = if hidden { 1 } else { 0 }
+    let n = sql"UPDATE channel_members SET hidden = $flag WHERE channel_id = $channel_id AND principal_id = $actor_id AND rowid IN (SELECT rowid FROM channel_members WHERE channel_id = $channel_id AND principal_id = $actor_id)".exec()?
+    let _ = n
+    let _ = at
+}
+
+pub fn audit(actor_id: str, action: str, target: str, detail: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = sql"INSERT INTO audit_log(actor_id, action, target, detail, created_at) VALUES($actor_id, $action, $target, $detail, $at)".exec()?
+}

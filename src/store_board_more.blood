@@ -1,0 +1,752 @@
+namespace board.store_board_more;
+
+// Board activity feed, full-text and substring search, and task workflow on the shared
+// bsqlite schema. Pure validation lives in board.rules.
+
+@derive(sql.Row)
+priv struct MsgRow {
+    id: str,
+    channel_id: str,
+    seq: i64,
+    sender_id: str,
+    body: str,
+    reply_to: str,
+    thread_id: str,
+    created_at: str,
+    edited_at: str,
+    edit_rev: i64,
+    attachments_json: str,
+    request_id: str,
+    payload_hash: str,
+    progress_json: str,
+    spin_off: str,
+}
+
+@derive(sql.Row)
+priv struct ActorRow {
+    id: str,
+    name: str,
+    kind: str,
+    role: str,
+    owner_id: str,
+}
+
+@derive(sql.Row)
+priv struct ChanVisRow {
+    id: str,
+    name: str,
+    kind: str,
+    private_flag: i64,
+    member: i64,
+}
+
+@derive(sql.Row)
+priv struct TaskRow {
+    id: str,
+    channel_id: str,
+    task_key: str,
+    status: str,
+    title: str,
+    body: str,
+    owner_id: str,
+    message_id: str,
+    sort_order: i64,
+    created_at: str,
+    updated_at: str,
+    edit_rev: i64,
+}
+
+@derive(sql.Row)
+priv struct IdRow { value: str }
+
+@derive(sql.Row)
+priv struct IdemRow {
+    task_id: str,
+    action: str,
+    result_json: str,
+}
+
+@derive(sql.Row)
+priv struct ReadRow { read_at: str }
+
+priv fn invalid(code: str, message: str) -> board.model.Error {
+    board.model.Error.Invalid { code: code.clone(), message: message.clone() }
+}
+
+priv fn to_message(r: MsgRow) -> board.model.BoardMessage {
+    board.model.BoardMessage {
+        id: r.id.clone(),
+        channel_id: r.channel_id.clone(),
+        seq: r.seq,
+        sender: r.sender_id.clone(),
+        body: r.body.clone(),
+        reply_to: r.reply_to.clone(),
+        thread_id: r.thread_id.clone(),
+        created_at: r.created_at.clone(),
+        edited_at: r.edited_at.clone(),
+        edit_rev: r.edit_rev,
+        attachments_json: r.attachments_json.clone(),
+        request_id: r.request_id.clone(),
+        payload_hash: r.payload_hash.clone(),
+        progress_json: r.progress_json.clone(),
+        spin_off: r.spin_off.clone(),
+    }
+}
+
+priv fn to_task(r: TaskRow) -> board.model.TaskItem {
+    board.model.TaskItem {
+        id: r.id.clone(),
+        channel_id: r.channel_id.clone(),
+        key: r.task_key.clone(),
+        status: r.status.clone(),
+        title: r.title.clone(),
+        body: r.body.clone(),
+        owner_id: r.owner_id.clone(),
+        message_id: r.message_id.clone(),
+        created_at: r.created_at.clone(),
+        updated_at: r.updated_at.clone(),
+        edit_rev: r.edit_rev,
+    }
+}
+
+priv fn sha256_hex(s: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s).view_of()))
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            out.push(" ")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn parse_json(raw: str) -> std.json.Doc fails { board.model.Error } {
+    try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => { fail invalid("invalid_json", "malformed json") },
+    }
+}
+
+priv fn node_raw(n: std.json.DocNode) -> str fails { board.model.Error } {
+    try {
+        std.text.from_utf8_slice(n.raw_bytes())?
+    } catch {
+        _ => { fail invalid("invalid_json", "invalid json raw") },
+    }
+}
+
+priv fn json_get_str(raw: str, key: str) -> Option<str> fails { board.model.Error } {
+    if raw.trim().is_empty() { return Option.None }
+    let doc = parse_json(raw)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { return Option.None }
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some(f) => {
+                if f.key_str() == key {
+                    let v = f.value
+                    if v.kind() == std.json.Kind.Str {
+                        return Option.Some(v.as_str() ?? "")
+                    }
+                    return Option.Some(node_raw(v)?)
+                }
+            },
+            Option.None => break,
+        }
+    }
+    Option.None
+}
+
+priv fn json_get_i64(raw: str, key: str) -> Option<i64> fails { board.model.Error } {
+    if raw.trim().is_empty() { return Option.None }
+    let doc = parse_json(raw)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { return Option.None }
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some(f) => {
+                if f.key_str() == key {
+                    let v = f.value
+                    let text = node_raw(v)?
+                    let parsed: Option<i64> = try {
+                        Option.Some(std.text.parse_i64(text.trim())?)
+                    } catch {
+                        _ => Option.None,
+                    }
+                    return parsed
+                }
+            },
+            Option.None => break,
+        }
+    }
+    Option.None
+}
+
+priv fn load_actor(id: str) -> ActorRow needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let found = sql"SELECT id, name, kind, role, owner_id FROM principals WHERE id = $id LIMIT 1".query_opt<ActorRow>()?
+    match found {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+}
+
+priv fn channel_visible_to(actor_id: str, is_admin: bool, channel_id: str) -> Option<ChanVisRow> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT c.id, c.name, c.kind, c.private AS private_flag, (SELECT COUNT(*) FROM channel_members cm WHERE cm.channel_id = c.id AND cm.principal_id = $actor_id) AS member FROM channels c WHERE c.id = $channel_id AND c.deleted_at = '' LIMIT 1".query_opt<ChanVisRow>()?
+    match found {
+        Option.Some(c) => {
+            if is_admin || c.kind == "public" || c.member > 0 {
+                Option.Some(c)
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn task_row(item_id: str) -> TaskRow needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let found = sql"SELECT id, channel_id, key AS task_key, status, title, body, owner_id, message_id, sort_order, created_at, updated_at, edit_rev FROM tasks WHERE id = $item_id LIMIT 1".query_opt<TaskRow>()?
+    match found {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+}
+
+priv fn task_visible(actor: board.model.Principal, row: TaskRow) -> bool needs { sql.Db } fails { sql.Error } {
+    match channel_visible_to(actor.id, actor.role == "admin", row.channel_id)? {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+priv fn extract_answer_body(raw: str) -> str fails { board.model.Error } {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    if t.starts_with("{") {
+        match json_get_str(raw, "body")? {
+            Option.Some(s) => s.clone(),
+            Option.None => "",
+        }
+    } else {
+        raw.clone()
+    }
+}
+
+pub fn activity(query: board.model.ActivityQuery, now: str) -> Vec<board.model.ActivityItem> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = now
+    let actor = load_actor(query.principal_id)?
+    let limit = board.rules.clamp_board_limit(query.limit)
+    if query.channels.len() > board.model.MAX_FOLLOW_CHANNELS {
+        fail invalid("invalid_request", "too many followed channels")
+    }
+    if query.unread && !query.after.trim().is_empty() {
+        fail invalid("invalid_request", "unread cannot be combined with after")
+    }
+    let fi: u64 = 0
+    while fi < query.channels.len() {
+        let cid = query.channels[fi].clone()
+        match channel_visible_to(actor.id, actor.role == "admin", cid.clone())? {
+            Option.Some(_) => {},
+            Option.None => { fail board.model.Error.NotFound },
+        }
+        fi = fi + 1
+    }
+    let cursor_row: i64 = if query.after.trim().is_empty() {
+        0
+    } else {
+        let c = sql"SELECT rowid AS n FROM messages WHERE id = ${query.after} AND deleted_at = '' LIMIT 1".scalar_opt<i64>()?
+        match c {
+            Option.Some(n) => n,
+            Option.None => { fail invalid("invalid_cursor", "unknown activity cursor") },
+        }
+    }
+    let rows = if query.after.trim().is_empty() {
+        sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE deleted_at = '' ORDER BY rowid DESC LIMIT 20000".query_as<MsgRow>()?
+    } else {
+        sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE deleted_at = '' AND rowid > $cursor_row ORDER BY rowid ASC LIMIT 20000".query_as<MsgRow>()?
+    }
+    let out = Vec.new<board.model.ActivityItem>()
+    let lower_name = std.text.lower(actor.name.clone())
+    let name_needle = "@${lower_name}"
+    for r in rows {
+        if out.len() >= limit.to_u64() { break }
+        if r.sender_id == actor.id { continue }
+        let mid = r.id.clone()
+        let cid = r.channel_id.clone()
+        let pid = actor.id.clone()
+        let ch = match channel_visible_to(actor.id, actor.role == "admin", r.channel_id.clone())? {
+            Option.Some(c) => c,
+            Option.None => { continue },
+        }
+        let mention_rows = sql"SELECT COUNT(*) FROM mentions WHERE message_id = $mid AND principal_id = $pid".scalar<i64>()?
+        let mentioned = mention_rows > 0 || std.text.lower(r.body.clone()).contains(name_needle.clone())
+        let followed = false
+        let fidx: u64 = 0
+        while fidx < query.channels.len() {
+            if query.channels[fidx] == r.channel_id { followed = true; break }
+            fidx = fidx + 1
+        }
+        let is_dm = ch.kind == "dm"
+        let is_reply = false
+        if !r.reply_to.is_empty() {
+            let root = if r.thread_id.is_empty() { r.id.clone() } else { r.thread_id.clone() }
+            let subs = sql"SELECT COUNT(*) FROM thread_subscriptions WHERE channel_id = $cid AND thread_id = $root AND principal_id = $pid AND subscribed = 1".scalar<i64>()?
+            let part = sql"SELECT COUNT(*) FROM messages WHERE sender_id = $pid AND deleted_at = '' AND (thread_id = $root OR id = $root)".scalar<i64>()?
+            is_reply = subs > 0 || part > 0
+        }
+        if !(mentioned || is_reply || is_dm || followed) { continue }
+        let last_read = sql"SELECT COALESCE((SELECT last_read_seq FROM channel_reads WHERE channel_id = $cid AND principal_id = $pid), 0)".scalar<i64>()?
+        let is_unread = r.seq > last_read
+        if query.unread && !is_unread { continue }
+        let reason = if mentioned {
+            "mention"
+        } else if is_reply {
+            "reply"
+        } else if is_dm {
+            "dm"
+        } else {
+            "channel"
+        }
+        out.push(board.model.ActivityItem {
+            message: to_message(r),
+            reason: reason.clone(),
+            unread: is_unread,
+        })
+    }
+    out
+}
+
+priv fn fts_phrase(q: str) -> str {
+    let inner = q.replace("\"", "\"\"")
+    "\"${inner}\""
+}
+
+priv fn search_filter_row(row: MsgRow, actor: ActorRow, query: board.model.SearchQuery, needle: Option<str>, use_substring: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    match channel_visible_to(actor.id, actor.role == "admin", row.channel_id.clone())? {
+        Option.Some(_) => {},
+        Option.None => return false,
+    }
+    if !query.channel.trim().is_empty() && row.channel_id != query.channel { return false }
+    if !query.sender.trim().is_empty() && row.sender_id != query.sender { return false }
+    if !query.after.trim().is_empty() && row.created_at < query.after { return false }
+    if !query.before.trim().is_empty() && row.created_at >= query.before { return false }
+    match needle {
+        Option.Some(n) => {
+            if use_substring && !std.text.lower(row.body.clone()).contains(n.clone()) { return false }
+        },
+        Option.None => {},
+    }
+    true
+}
+
+pub fn search(query: board.model.SearchQuery) -> Vec<board.model.BoardMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let actor = load_actor(query.reader_id)?
+    let sort = query.sort.trim()
+    let sort_norm = if sort.is_empty() {
+        "newest"
+    } else if sort == "asc" {
+        "oldest"
+    } else if sort == "desc" {
+        "newest"
+    } else {
+        sort
+    }
+    if sort_norm != "newest" && sort_norm != "oldest" && sort_norm != "relevance" {
+        fail invalid("invalid_request", "sort must be newest, oldest or relevance")
+    }
+    if !query.channel.trim().is_empty() {
+        match channel_visible_to(actor.id, actor.role == "admin", query.channel.clone())? {
+            Option.Some(_) => {},
+            Option.None => { fail board.model.Error.NotFound },
+        }
+    }
+    let limit = board.rules.clamp_bus_limit(query.limit)
+    let offset = if query.offset < 0 { 0 } else { query.offset }
+    let q = query.q.trim()
+    let out = Vec.new<board.model.BoardMessage>()
+    let use_asc = sort_norm == "oldest"
+    let candidates: Vec<MsgRow> = Vec.new<MsgRow>()
+    let substring_fallback = false
+    if !q.is_empty() {
+        let phrase = fts_phrase(q.clone())
+        let fts_rows: Vec<MsgRow> = try {
+            if use_asc {
+                sql"SELECT m.id, m.channel_id, m.seq, m.sender_id, m.body, m.reply_to, m.thread_id, m.created_at, m.edited_at, m.edit_rev, m.attachments_json, m.request_id, m.payload_hash, m.progress_json, m.spin_off FROM messages_fts JOIN messages m ON messages_fts.rowid = m.rowid WHERE messages_fts MATCH $phrase AND m.deleted_at = '' ORDER BY m.rowid ASC LIMIT 1000".query_as<MsgRow>()?
+            } else {
+                sql"SELECT m.id, m.channel_id, m.seq, m.sender_id, m.body, m.reply_to, m.thread_id, m.created_at, m.edited_at, m.edit_rev, m.attachments_json, m.request_id, m.payload_hash, m.progress_json, m.spin_off FROM messages_fts JOIN messages m ON messages_fts.rowid = m.rowid WHERE messages_fts MATCH $phrase AND m.deleted_at = '' ORDER BY m.rowid DESC LIMIT 1000".query_as<MsgRow>()?
+            }
+        } catch {
+            _ => Vec.new<MsgRow>(),
+        }
+        if fts_rows.len() > 0 {
+            candidates = fts_rows
+        } else {
+            substring_fallback = true
+            if use_asc {
+                candidates = sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE deleted_at = '' ORDER BY rowid ASC LIMIT 1000".query_as<MsgRow>()?
+            } else {
+                candidates = sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE deleted_at = '' ORDER BY rowid DESC LIMIT 1000".query_as<MsgRow>()?
+            }
+        }
+    } else {
+        if use_asc {
+            candidates = sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE deleted_at = '' ORDER BY rowid ASC LIMIT 1000".query_as<MsgRow>()?
+        } else {
+            candidates = sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE deleted_at = '' ORDER BY rowid DESC LIMIT 1000".query_as<MsgRow>()?
+        }
+    }
+    let needle: Option<str> = if q.is_empty() { Option.None } else { Option.Some(std.text.lower(q.clone())) }
+    let seen: i64 = 0
+    for row in candidates {
+        let use_sub = substring_fallback || q.is_empty()
+        if !search_filter_row(row.clone(), actor.clone(), query.clone(), needle.clone(), use_sub)? { continue }
+        if seen < offset {
+            seen = seen + 1
+            continue
+        }
+        if out.len() >= limit.to_u64() { break }
+        out.push(to_message(row))
+    }
+    out
+}
+
+pub fn list_tasks(actor: board.model.Principal, channel_id: str, status: str, limit: i64, offset: i64) -> board.model.Page<board.model.TaskItem> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if !channel_id.trim().is_empty() {
+        match channel_visible_to(actor.id, actor.role == "admin", channel_id.clone())? {
+            Option.Some(_) => {},
+            Option.None => { fail board.model.Error.NotFound },
+        }
+    }
+    let lim = board.rules.clamp_board_limit(limit)
+    let off = if offset < 0 { 0 } else { offset }
+    let rows = sql"SELECT id, channel_id, key AS task_key, status, title, body, owner_id, message_id, sort_order, created_at, updated_at, edit_rev FROM tasks ORDER BY sort_order ASC, created_at ASC, id ASC".query_as<TaskRow>()?
+    let out = Vec.new<board.model.TaskItem>()
+    let seen: i64 = 0
+    let has_more = false
+    for r in rows {
+        if !task_visible(actor.clone(), r.clone())? { continue }
+        if !channel_id.trim().is_empty() && r.channel_id != channel_id { continue }
+        if !status.trim().is_empty() && r.status != status { continue }
+        if seen < off {
+            seen = seen + 1
+            continue
+        }
+        if out.len() >= lim.to_u64() {
+            has_more = true
+            break
+        }
+        out.push(to_task(r))
+    }
+    let next_cursor = off + out.len().to_i64()
+    board.model.Page<board.model.TaskItem> { items: out, next_cursor, has_more }
+}
+
+pub fn get_task(actor: board.model.Principal, item_id: str) -> board.model.TaskItem needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let r = task_row(item_id)?
+    if !task_visible(actor, r.clone())? { fail board.model.Error.NotFound }
+    to_task(r)
+}
+
+pub fn upsert_task_by_key(actor: board.model.Principal, key: str, item_json: str, at: str) -> board.model.TaskItem needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let k = key.trim()
+    if k.is_empty() { fail invalid("invalid_request", "task key is required") }
+    if k.len() > 128u64 { fail invalid("invalid_request", "task key is too long") }
+    let doc = parse_json(item_json)?
+    if doc.root().kind() != std.json.Kind.Object {
+        fail invalid("invalid_json", "task body must be an object")
+    }
+    let cid_opt = json_get_str(item_json, "channel_id")?
+    let cid = match cid_opt {
+        Option.Some(s) => s.clone().trim(),
+        Option.None => { fail invalid("invalid_request", "channel_id is required") },
+    }
+    if cid.is_empty() { fail invalid("invalid_request", "channel_id is required") }
+    let ch = match channel_visible_to(actor.id, actor.role == "admin", cid.clone())? {
+        Option.Some(c) => c,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    let _ = ch
+    let archived = sql"SELECT archived FROM channels WHERE id = $cid LIMIT 1".scalar<i64>()?
+    if archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
+    let title_opt = json_get_str(item_json, "title")?
+    let title = match title_opt {
+        Option.Some(s) => s.clone().trim(),
+        Option.None => { fail invalid("invalid_request", "title is required") },
+    }
+    if title.is_empty() { fail invalid("invalid_request", "title is required") }
+    if title.len() > 240u64 { fail invalid("invalid_request", "title is too long") }
+    let body = match json_get_str(item_json, "body")? {
+        Option.Some(s) => s.clone(),
+        Option.None => match json_get_str(item_json, "description")? {
+            Option.Some(s) => s.clone(),
+            Option.None => "",
+        },
+    }
+    let status_opt = json_get_str(item_json, "status")?
+    let owner_opt = json_get_str(item_json, "owner_id")?
+    let default_owner = if actor.kind == "agent" && !actor.owner_id.is_empty() { actor.owner_id.clone() } else { actor.id.clone() }
+    let msg_opt = json_get_str(item_json, "message_id")?
+    let order_opt = json_get_i64(item_json, "sort_order")?
+    let existing = sql"SELECT id, channel_id, key AS task_key, status, title, body, owner_id, message_id, sort_order, created_at, updated_at, edit_rev FROM tasks WHERE channel_id = $cid AND key = $k LIMIT 1".query_opt<TaskRow>()?
+    match existing {
+        Option.Some(r) => {
+            let status = match status_opt { Option.Some(s) => s.clone(), Option.None => r.status.clone() }
+            let owner = match owner_opt { Option.Some(s) => s.clone(), Option.None => r.owner_id.clone() }
+            let message_id = match msg_opt { Option.Some(s) => s.clone(), Option.None => r.message_id.clone() }
+            let sort_order = match order_opt { Option.Some(n) => n, Option.None => r.sort_order }
+            if r.title == title && r.body == body && r.status == status && r.owner_id == owner && r.message_id == message_id && r.sort_order == sort_order {
+                return to_task(r)
+            }
+            let new_rev = r.edit_rev + 1
+            let _ = sql"UPDATE tasks SET title = $title, body = $body, status = $status, owner_id = $owner, message_id = $message_id, sort_order = $sort_order, updated_at = $at, edit_rev = $new_rev WHERE rowid = (SELECT rowid FROM tasks WHERE id = ${r.id})".exec()?
+            to_task(task_row(r.id.clone())?)
+        },
+        Option.None => {
+            let status = match status_opt { Option.Some(s) => s.clone(), Option.None => "open" }
+            let owner = match owner_opt { Option.Some(s) => s.clone(), Option.None => default_owner.clone() }
+            let message_id = match msg_opt { Option.Some(s) => s.clone(), Option.None => "" }
+            let sort_order = match order_opt {
+                Option.Some(n) => n,
+                Option.None => sql"SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tasks WHERE channel_id = $cid".scalar<i64>()?,
+            }
+            let hex = sql"SELECT lower(hex(randomblob(16)))".scalar<str>()?
+            let id = "t_${hex}"
+            let _ = sql"INSERT INTO tasks(id, channel_id, key, status, title, body, owner_id, message_id, sort_order, created_at, updated_at, edit_rev) VALUES($id, $cid, $k, $status, $title, $body, $owner, $message_id, $sort_order, $at, $at, 0)".exec()?
+            to_task(task_row(id)?)
+        },
+    }
+}
+
+pub fn task_action(actor: board.model.Principal, item_id: str, action: str, body_json: str, idempotency_key: str, at: str) -> board.model.TaskItem needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let act = action.trim()
+    if act != "answer" && act != "done" && act != "dismiss" && act != "restore" {
+        fail invalid("invalid_request", "action must be answer, done, dismiss or restore")
+    }
+    let key = idempotency_key.trim()
+    if key.is_empty() { fail invalid("invalid_request", "Idempotency-Key is required") }
+    if key.len() > 128u64 { fail invalid("invalid_request", "Idempotency-Key is too long") }
+    if act == "answer" && actor.kind != "user" {
+        fail board.model.Error.Forbidden
+    }
+    let row = task_row(item_id)?
+    if !task_visible(actor.clone(), row.clone())? { fail board.model.Error.NotFound }
+    let body_hash = sha256_hex(body_json.clone())
+    let prior = sql"SELECT task_id, action, result_json FROM task_idempotency WHERE principal_id = ${actor.id} AND idempotency_key = $key LIMIT 1".query_opt<IdemRow>()?
+    match prior {
+        Option.Some(p) => {
+            let prior_hash = match json_get_str(p.result_json, "body_hash")? { Option.Some(s) => s.clone(), Option.None => "" }
+            if p.task_id != item_id || p.action != act || prior_hash != body_hash {
+                fail board.model.Error.Conflict { code: "idempotency_conflict" }
+            }
+            return get_task(actor, p.task_id)?
+        },
+        Option.None => {},
+    }
+    let answer_message_id = row.message_id.clone()
+    if act == "answer" {
+        let text = extract_answer_body(body_json)?
+        if text.trim().is_empty() { fail invalid("invalid_request", "answer body is required") }
+        let reply_to = if row.message_id.trim().is_empty() {
+            ""
+        } else {
+            let count = sql"SELECT COUNT(*) FROM messages WHERE id = ${row.message_id} AND channel_id = ${row.channel_id} AND deleted_at = ''".scalar<i64>()?
+            if count > 0 { row.message_id.clone() } else { "" }
+        }
+        let key_src = "${actor.id}|${item_id}|${key}"
+        let msg_key = "taskans_${sha256_hex(key_src)}"
+        let msg = board.store_board.post_message(actor.clone(), board.model.MessageInput {
+            sender: actor.id.clone(),
+            channel_id: row.channel_id.clone(),
+            key: msg_key,
+            body: text,
+            reply_to,
+            attachments_json: "[]",
+            progress_json: "{}",
+            spin_off: "",
+            at: at.clone(),
+        })?
+        answer_message_id = msg.id.clone()
+    }
+    let new_status = if act == "answer" {
+        "closed"
+    } else if act == "done" {
+        "done"
+    } else if act == "dismiss" {
+        "dismissed"
+    } else {
+        "open"
+    }
+    let result_json = "{\"task_id\":${json_escape(item_id.clone())},\"action\":${json_escape(act.clone())},\"body_hash\":${json_escape(body_hash)},\"message_id\":${json_escape(answer_message_id)}}"
+    let new_rev = row.edit_rev + 1
+    let mid = item_id.clone()
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE tasks SET status = $new_status, message_id = $answer_message_id, updated_at = $at, edit_rev = $new_rev WHERE rowid = (SELECT rowid FROM tasks WHERE id = $mid)")?
+        let _ = tx.exec(sql"INSERT INTO task_idempotency(principal_id, idempotency_key, task_id, action, result_json, created_at) VALUES(${actor.id}, $key, $mid, $act, $result_json, $at)")?
+    })?
+    get_task(actor, item_id)?
+}
+
+pub fn move_task(actor: board.model.Principal, item_id: str, move_json: str, at: str) -> board.model.TaskItem needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let row = task_row(item_id)?
+    if !task_visible(actor.clone(), row.clone())? { fail board.model.Error.NotFound }
+    let doc = parse_json(move_json)?
+    if doc.root().kind() != std.json.Kind.Object {
+        fail invalid("invalid_json", "move body must be an object")
+    }
+    let sort_opt = json_get_i64(move_json, "sort_order")?
+    let before_opt = json_get_str(move_json, "before_id")?
+    let after_opt = json_get_str(move_json, "after_id")?
+    match sort_opt {
+        Option.Some(n) => {
+            let new_rev = row.edit_rev + 1
+            let mid = item_id.clone()
+            let _ = sql"UPDATE tasks SET sort_order = $n, updated_at = $at, edit_rev = $new_rev WHERE rowid = (SELECT rowid FROM tasks WHERE id = $mid)".exec()?
+            return get_task(actor, item_id)?
+        },
+        Option.None => {},
+    }
+    let neighbor_opt: Option<str> = match before_opt {
+        Option.Some(s) => {
+            if !after_opt.is_none() { fail invalid("invalid_request", "specify only before_id or after_id") }
+            Option.Some(s.clone())
+        },
+        Option.None => match after_opt {
+            Option.Some(s) => Option.Some(s.clone()),
+            Option.None => Option.None,
+        },
+    }
+    let neighbor_id = match neighbor_opt {
+        Option.Some(s) => s.clone().trim(),
+        Option.None => { fail invalid("invalid_request", "move requires sort_order or before_id/after_id") },
+    }
+    if neighbor_id == item_id { fail invalid("invalid_request", "an item cannot be its own neighbor") }
+    let nb = task_row(neighbor_id.clone())?
+    if nb.channel_id != row.channel_id { fail invalid("invalid_request", "neighbor must be in the same channel") }
+    if !task_visible(actor.clone(), nb)? { fail board.model.Error.NotFound }
+    let ids = sql"SELECT id AS value FROM tasks WHERE channel_id = ${row.channel_id} ORDER BY sort_order ASC, id ASC".query_as<IdRow>()?
+    let remaining = Vec.new<str>()
+    let neighbor_pos: i64 = -1
+    let idx: i64 = 0
+    for it in ids {
+        if it.value == item_id { continue }
+        if it.value == neighbor_id { neighbor_pos = idx }
+        remaining.push(it.value.clone())
+        idx = idx + 1
+    }
+    if neighbor_pos < 0 { fail board.model.Error.NotFound }
+    let insert_at = if !before_opt.is_none() { neighbor_pos } else { neighbor_pos + 1 }
+    let ordered = Vec.new<str>()
+    let inserted = false
+    let i: i64 = 0
+    let rlen = remaining.len().to_i64()
+    while i <= rlen {
+        if i == insert_at && !inserted {
+            ordered.push(item_id.clone())
+            inserted = true
+        }
+        if i < rlen { ordered.push(remaining[i.to_u64()].clone()) }
+        i = i + 1
+    }
+    let mid = item_id.clone()
+    let new_rev = row.edit_rev + 1
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let pos: i64 = 1
+        for oid in ordered {
+            if oid == mid {
+                let _ = tx.exec(sql"UPDATE tasks SET sort_order = $pos, updated_at = $at, edit_rev = $new_rev WHERE rowid = (SELECT rowid FROM tasks WHERE id = $oid)")?
+            } else {
+                let _ = tx.exec(sql"UPDATE tasks SET sort_order = $pos WHERE rowid = (SELECT rowid FROM tasks WHERE id = $oid)")?
+            }
+            pos = pos + 1
+        }
+    })?
+    get_task(actor, item_id)?
+}
+
+pub fn task_unread(actor: board.model.Principal) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let rows = sql"SELECT id, channel_id, key AS task_key, status, title, body, owner_id, message_id, sort_order, created_at, updated_at, edit_rev FROM tasks WHERE status = 'open' ORDER BY sort_order ASC, id ASC".query_as<TaskRow>()?
+    let open: i64 = 0
+    let unread: i64 = 0
+    for r in rows {
+        if !task_visible(actor.clone(), r.clone())? { continue }
+        open = open + 1
+        let mark = sql"SELECT read_at FROM task_reads WHERE task_id = ${r.id} AND principal_id = ${actor.id} LIMIT 1".query_opt<ReadRow>()?
+        match mark {
+            Option.Some(m) => {
+                if m.read_at < r.updated_at { unread = unread + 1 }
+            },
+            Option.None => { unread = unread + 1 },
+        }
+    }
+    "{\"unread\":${std.text.show(unread)},\"open\":${std.text.show(open)}}"
+}
+
+pub fn mark_tasks_read(actor_id: str, ids_json: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let actor = load_actor(actor_id)?
+    if actor.kind != "user" { fail board.model.Error.Forbidden }
+    let doc = parse_json(ids_json)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array {
+        fail invalid("invalid_json", "ids must be a list")
+    }
+    if root.len() > 200u64 { fail invalid("invalid_request", "ids must be at most 200 task IDs") }
+    let ids = Vec.new<str>()
+    let i: u64 = 0
+    while i < root.len() {
+        let item = root.at(i) ?? { fail invalid("invalid_json", "task id item") }
+        if item.kind() != std.json.Kind.Str {
+            fail invalid("invalid_request", "task ids must be strings")
+        }
+        let id = item.as_str() ?? ""
+        let dup = false
+        let j: u64 = 0
+        while j < ids.len() {
+            if ids[j] == id { dup = true }
+            j = j + 1
+        }
+        if !dup { ids.push(id.clone()) }
+        i = i + 1
+    }
+    let principal = board.model.Principal {
+        id: actor.id.clone(),
+        name: actor.name.clone(),
+        kind: actor.kind.clone(),
+        role: actor.role.clone(),
+        owner_id: actor.owner_id.clone(),
+        suspended: false,
+        created_at: "",
+    }
+    let j: u64 = 0
+    while j < ids.len() {
+        let r = task_row(ids[j].clone())?
+        if !task_visible(principal.clone(), r)? { fail board.model.Error.NotFound }
+        j = j + 1
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let k: u64 = 0
+        while k < ids.len() {
+            let tid = ids[k].clone()
+            let _ = tx.exec(sql"INSERT INTO task_reads(task_id, principal_id, read_at) VALUES($tid, ${actor.id}, $at) ON CONFLICT(task_id, principal_id) DO UPDATE SET read_at = excluded.read_at")?
+            k = k + 1
+        }
+    })?
+}

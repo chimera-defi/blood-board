@@ -1,0 +1,367 @@
+namespace board.mcp;
+
+// MCP stdio server over Blood's mcp.stdio.Runner. Exactly four coordination tools are exposed.
+// The server itself is transport-only: validation and writes are the same store functions used
+// by the CLI, and every result carries the stable AGENT_COORDINATION_* schema_version string.
+
+priv const POST_SCHEMA: str = r#"{"type":"object","properties":{"idempotency_key":{"type":"string","minLength":1,"maxLength":128},"sender":{"type":"string","minLength":1,"maxLength":64},"recipient":{"type":"string","minLength":1,"maxLength":64},"task_id":{"type":"string","maxLength":128},"kind":{"type":"string","minLength":1,"maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":4000},"evidence":{"type":"array","items":{"type":"object"},"maxItems":16,"description":"At most 8000 characters, counted on the list as compact ASCII-escaped sorted-key JSON (each non-ASCII character counts as its \\u escape)."}},"required":["idempotency_key","sender","recipient","kind","summary"],"additionalProperties":false}"#;
+priv const READ_SCHEMA: str = r#"{"type":"object","properties":{"recipient":{"type":"string","minLength":1,"maxLength":64},"after_sequence":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100},"include_acknowledged":{"type":"boolean"},"order":{"type":"string","enum":["asc","desc"]},"message_id":{"type":"string","maxLength":64},"sequence":{"type":"integer","minimum":1}},"required":["recipient"],"additionalProperties":false}"#;
+priv const ACK_SCHEMA: str = r#"{"type":"object","properties":{"message_id":{"type":"string","minLength":1,"maxLength":64},"message_ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":64},"minItems":1,"maxItems":50},"recipient":{"type":"string","minLength":1,"maxLength":64},"up_to_sequence":{"type":"integer","minimum":1},"kind":{"type":"string","maxLength":64},"dry_run":{"type":"boolean"},"status":{"type":"string","const":"ACKNOWLEDGED"},"note":{"type":"string","maxLength":1000}},"required":["recipient"],"additionalProperties":false}"#;
+priv const STATUS_SCHEMA: str = r#"{"type":"object","properties":{"recipient":{"type":"string","maxLength":64}},"additionalProperties":false}"#;
+priv const OUTPUT_SCHEMA: str = r#"{"type":"object","properties":{"request_id":{"type":"string"},"schema_version":{"type":"string"},"server_id":{"type":"string"},"generated_at":{"type":"string"},"success":{"type":"boolean"},"warnings":{"type":"array","items":{"type":"string"}},"error_code":{"type":["string","null"]}},"required":["schema_version","success","error_code"],"additionalProperties":true}"#;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PostArgs {
+    pub idempotency_key: str,
+    pub sender: str,
+    pub recipient: str,
+    pub kind: str,
+    pub summary: str,
+    pub task_id: str = "",
+    pub evidence: Vec<std.json.Value> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReadArgs {
+    pub recipient: str,
+    pub after_sequence: Option<i64> = .None,
+    pub limit: Option<i64> = .None,
+    pub include_acknowledged: bool = false,
+    pub order: Option<str> = .None,
+    pub message_id: Option<str> = .None,
+    pub sequence: Option<i64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AckArgs {
+    pub recipient: str,
+    pub message_id: Option<str> = .None,
+    pub message_ids: Option<Vec<str>> = .None,
+    pub up_to_sequence: Option<i64> = .None,
+    pub kind: Option<str> = .None,
+    pub dry_run: Option<bool> = .None,
+    pub status: Option<str> = .None,
+    pub note: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct StatusArgs {
+    pub recipient: Option<str> = .None,
+}
+
+priv fn invalid(message: str) -> board.model.Error {
+    board.model.Error.Invalid { code: "INVALID_INPUT", message: message.clone() }
+}
+
+priv fn verdict_invalid(message: str) -> board.model.Verdict {
+    board.model.Verdict.Invalid { code: "INVALID_INPUT", message: message.clone() }
+}
+
+priv fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn with_schema(raw: str, schema_version: str) -> str {
+    if raw.starts_with("{") && raw.len() > 2 {
+        let out = "{\"schema_version\":${std.json.encode(schema_version)},"
+        out.push(raw[1..raw.len()])
+        out
+    } else {
+        "{\"schema_version\":${std.json.encode(schema_version)},\"result\":${raw}}"
+    }
+}
+
+priv fn parse_schema(raw: str) -> mcp.Schema fails { board.model.Error } {
+    try {
+        mcp.Schema.parse(raw)?
+    } catch {
+        _ => fail invalid("bad static MCP schema"),
+    }
+}
+
+priv fn tool_result(move json: str) -> mcp.Tool.Result {
+    let parsed = try {
+        mcp.JsonObject.parse(json)?
+        true
+    } catch {
+        _ => false,
+    }
+    if parsed {
+        match try mcp.JsonObject.parse(json) {
+            .Ok(obj) => mcp.Tool.Result { content: [.Text(json.clone())], structured: .Some(obj), status: .Ok },
+            .Err(_) => mcp.Tool.Result.text(move json),
+        }
+    } else {
+        mcp.Tool.Result.text(json)
+    }
+}
+
+priv fn make_tool(move name: str, move description: str, schema_raw: str, read_only: bool) -> mcp.Tool fails { board.model.Error } {
+    let tool = mcp.Tool.new(name.clone(), move description, parse_schema(schema_raw)?)
+    let titled = mcp.Tool.with_title(move tool, match name {
+        "coordination_post" => "Coordination Post",
+        "coordination_read" => "Coordination Read",
+        "coordination_ack" => "Coordination Ack",
+        _ => "Coordination Status",
+    })
+    let with_out = mcp.Tool.with_output_schema(move titled, parse_schema(OUTPUT_SCHEMA)?)
+    mcp.Tool.with_annotations(move with_out, mcp.Tool.Annotations {
+        read_only_hint: .Some(read_only),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    })
+}
+
+priv fn catalog() -> mcp.Catalog fails { board.model.Error } {
+    let tools: Vec<mcp.Tool> = [
+        make_tool("coordination_post", "Append a bounded inter-agent handoff or verification message.", POST_SCHEMA, false)?,
+        make_tool("coordination_read", "Read coordination messages for one agent: newest-first (last 20) without a cursor, ascending after after_sequence, or one message by message_id/sequence.", READ_SCHEMA, true)?,
+        make_tool("coordination_ack", "Append an idempotent acknowledgement for one coordination message (message_id) or up to 50 (message_ids), or every unacked message up to up_to_sequence (optional kind, max 200 per call; dry_run=true previews the count by kind without acking).", ACK_SCHEMA, false)?,
+        make_tool("coordination_status", "Read aggregate coordination backlog and integrity status without message bodies.", STATUS_SCHEMA, true)?,
+    ]
+    try {
+        mcp.Catalog.new(tools: move tools)?
+    } catch {
+        _ => fail invalid("cannot build MCP catalog"),
+    }
+}
+
+pub fn build_catalog() -> str fails { board.model.Error } {
+    // A compact machine-readable description used by tests and by embedders that only need to
+    // inspect the frozen surface. The server itself uses the typed catalog above.
+    let _ = catalog()?
+    let out = r#"{"tools":["coordination_post","coordination_read","coordination_ack","coordination_status"],"schemas":{"coordination_post":""#
+    out.push(POST_SCHEMA)
+    out.push(r#","coordination_read":"#)
+    out.push(READ_SCHEMA)
+    out.push(r#","coordination_ack":"#)
+    out.push(ACK_SCHEMA)
+    out.push(r#","coordination_status":"#)
+    out.push(STATUS_SCHEMA)
+    out.push("}}")
+    out
+}
+
+priv fn valid_lengths(sender: str, key: str, recipient: str, task_id: str, kind: str, summary: str) -> bool {
+    !sender.trim().is_empty() && sender.len() <= 64 && !key.trim().is_empty() && key.len() <= 128 &&
+    !recipient.trim().is_empty() && recipient.len() <= 64 && task_id.len() <= 128 &&
+    !kind.trim().is_empty() && kind.len() <= 64 && !summary.trim().is_empty() && summary.len() <= 4000
+}
+
+priv fn validate_post(args: PostArgs) -> () fails { board.model.Error } {
+    if !valid_lengths(args.sender, args.idempotency_key, args.recipient, args.task_id, args.kind, args.summary) {
+        fail invalid("coordination_post argument outside schema bounds")
+    }
+    if args.evidence.len() > board.model.MAX_EVIDENCE_ITEMS { fail invalid("evidence has too many items") }
+}
+
+priv fn freshness_json(recipient: str) -> str needs { sql.Db } fails { sql.Error } {
+    let cur = sql.scalar_opt<i64>("SELECT cursor FROM coordination_consumers WHERE recipient = ?", [sql.text(recipient)])?
+    match cur {
+        .Some(c) => "{\"consumer_registered\":true,\"cursor\":${c},\"warnings\":[]}",
+        .None => "{\"consumer_registered\":false,\"cursor\":0,\"warnings\":[\"recipient has never been seen consuming\"]}",
+    }
+}
+
+pub fn tool_post(args_json: str, schema_version: str) -> str needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if schema_version != "AGENT_COORDINATION_POST_V1" { fail invalid("unsupported post schema_version") }
+    let args = try {
+        std.json.decode<PostArgs>(args_json)?
+    } catch {
+        _ => fail invalid("invalid coordination_post arguments"),
+    }
+    validate_post(args)?
+    let evidence_json = std.json.encode(args.evidence)
+    let input = board.model.PostInput {
+        sender: args.sender, key: args.idempotency_key, recipient: args.recipient, task_id: args.task_id,
+        kind: args.kind, summary: args.summary, evidence_json, wake_hint: true, at: now_iso(),
+    }
+    let posted = board.store_bus.post(input)?
+    let base = board.cli.post_json(posted)
+    let with_fresh = base[0..base.len() - 1].clone()
+    with_fresh.push(",\"recipient_freshness\":${freshness_json(posted.recipient)?}")
+    with_fresh.push("}")
+    with_schema(with_fresh, schema_version)
+}
+
+pub fn tool_read(args_json: str, schema_version: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if schema_version != "AGENT_COORDINATION_READ_V1" { fail invalid("unsupported read schema_version") }
+    let args = try {
+        std.json.decode<ReadArgs>(args_json)?
+    } catch {
+        _ => fail invalid("invalid coordination_read arguments"),
+    }
+    if args.recipient.trim().is_empty() || args.recipient.len() > 64 { fail invalid("recipient outside schema bounds") }
+    let lookup = args.message_id is .Some(_) || args.sequence is .Some(_)
+    let newest_first = !lookup && args.after_sequence is .None
+    let after = args.after_sequence ?? 0
+    if after < 0 { fail invalid("after_sequence must be nonnegative") }
+    let limit = args.limit ?? if newest_first { 20 } else { 50 }
+    if limit < 1 || limit > 100 { fail invalid("limit outside schema bounds") }
+    let order_text = args.order ?? if newest_first { "desc" } else { "asc" }
+    let order = if order_text == "desc" { board.model.Order.Desc } else if order_text == "asc" { board.model.Order.Asc } else { fail invalid("order must be asc or desc") }
+    let message_id = args.message_id ?? ""
+    let sequence = args.sequence ?? 0
+    if sequence < 0 { fail invalid("sequence must be positive") }
+    let page = board.store_bus.read(board.model.ReadQuery {
+        recipient: args.recipient, after_sequence: after, limit, include_acknowledged: args.include_acknowledged,
+        order, message_id, sequence,
+    })?
+    with_schema(board.cli.read_page_json(page), schema_version)
+}
+
+priv fn ack_match_json(o: board.model.AckMatchOutcome) -> str {
+    "{\"matched\":${o.matched},\"acknowledged\":${o.acknowledged},\"by_kind\":${o.by_kind},\"last_sequence\":${o.last_sequence},\"has_more\":${o.has_more},\"refused_dismissals\":${board.cli.vec_str_json(o.refused_dismissals)}}"
+}
+
+pub fn tool_ack(args_json: str, schema_version: str) -> str needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if schema_version != "AGENT_COORDINATION_ACK_V1" { fail invalid("unsupported ack schema_version") }
+    let args = try {
+        std.json.decode<AckArgs>(args_json)?
+    } catch {
+        _ => fail invalid("invalid coordination_ack arguments"),
+    }
+    if args.recipient.trim().is_empty() || args.recipient.len() > 64 { fail invalid("recipient outside schema bounds") }
+    if args.note.len() > 1000 { fail invalid("note outside schema bounds") }
+    if args.status is .Some(s) && s != "ACKNOWLEDGED" { fail invalid("status must be ACKNOWLEDGED") }
+    let at = now_iso()
+    if args.up_to_sequence is .Some(up_to) {
+        let dry = args.dry_run ?? false
+        let out = board.store_bus.ack_matching(args.recipient, up_to, args.kind ?? "", args.note, dry, at)?
+        return with_schema(ack_match_json(out), schema_version)
+    }
+    if args.dry_run is .Some(_) || args.kind is .Some(_) {
+        fail invalid("dry_run and kind require up_to_sequence")
+    }
+    let ids: Vec<str> = []
+    if args.message_id is .Some(mid) {
+        if mid.len() > 64 { fail invalid("message_id outside schema bounds") }
+        ids.push(mid.clone())
+    }
+    if args.message_ids is .Some(list) {
+        if list.len() < 1 { fail invalid("message_ids must not be empty") }
+        for id in list {
+            if id.len() > 64 { fail invalid("message_ids item outside schema bounds") }
+            ids.push(id.clone())
+        }
+    }
+    if ids.len() == 0 { fail invalid("message_id or message_ids is required") }
+    if ids.len() > board.model.MAX_ACK_BATCH { fail invalid("message_ids must contain at most 50 ids") }
+    if ids.len() == 1 {
+        let one = board.store_bus.ack(ids[0], args.recipient, args.note, at)?
+        return with_schema(board.cli.ack_json(one), schema_version)
+    }
+    let batch = board.store_bus.ack_batch(ids, args.recipient, args.note, at)?
+    let acks = "["
+    for i in 0..batch.acks.len() {
+        if i > 0 { acks.push(",") }
+        acks.push(board.cli.ack_json(batch.acks[i]))
+    }
+    acks.push("]")
+    with_schema("{\"acks\":${acks},\"acknowledged\":${batch.acknowledged},\"duplicates\":${batch.duplicates}}", schema_version)
+}
+
+pub fn tool_status(args_json: str, schema_version: str) -> str needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if schema_version != "AGENT_COORDINATION_STATUS_V1" { fail invalid("unsupported status schema_version") }
+    let args = try {
+        std.json.decode<StatusArgs>(args_json)?
+    } catch {
+        _ => fail invalid("invalid coordination_status arguments"),
+    }
+    let recipient = args.recipient ?? ""
+    if recipient.len() > 64 { fail invalid("recipient outside schema bounds") }
+    // status() already emits the schema in its body; return it unchanged as the tool payload.
+    board.cli.status_json(board.store_bus.status(recipient, now_iso())?)
+}
+
+pub fn validate_args(tool: str, args_json: str) -> board.model.Verdict {
+    if tool == "coordination_post" {
+        let decoded = try { std.json.decode<PostArgs>(args_json)? } catch { _ => return verdict_invalid("invalid coordination_post arguments") }
+        if !valid_lengths(decoded.sender, decoded.idempotency_key, decoded.recipient, decoded.task_id, decoded.kind, decoded.summary) || decoded.evidence.len() > 16 {
+            return verdict_invalid("coordination_post argument outside schema bounds")
+        }
+    } else if tool == "coordination_read" {
+        let decoded = try { std.json.decode<ReadArgs>(args_json)? } catch { _ => return verdict_invalid("invalid coordination_read arguments") }
+        if decoded.recipient.trim().is_empty() || decoded.recipient.len() > 64 { return verdict_invalid("recipient outside schema bounds") }
+        if decoded.limit is .Some(n) && (n < 1 || n > 100) { return verdict_invalid("limit outside schema bounds") }
+        if decoded.after_sequence is .Some(n) && n < 0 { return verdict_invalid("after_sequence outside schema bounds") }
+        if decoded.sequence is .Some(n) && n < 1 { return verdict_invalid("sequence outside schema bounds") }
+        if decoded.order is .Some(o) && o != "asc" && o != "desc" { return verdict_invalid("order outside schema bounds") }
+    } else if tool == "coordination_ack" {
+        let decoded = try { std.json.decode<AckArgs>(args_json)? } catch { _ => return verdict_invalid("invalid coordination_ack arguments") }
+        if decoded.recipient.trim().is_empty() || decoded.recipient.len() > 64 { return verdict_invalid("recipient outside schema bounds") }
+        if decoded.note.len() > 1000 { return verdict_invalid("note outside schema bounds") }
+        if decoded.message_ids is .Some(ids) && (ids.len() < 1 || ids.len() > 50) { return verdict_invalid("message_ids outside schema bounds") }
+        if decoded.up_to_sequence is .Some(n) && n < 1 { return verdict_invalid("up_to_sequence outside schema bounds") }
+        if decoded.status is .Some(s) && s != "ACKNOWLEDGED" { return verdict_invalid("status must be ACKNOWLEDGED") }
+    } else if tool == "coordination_status" {
+        let decoded = try { std.json.decode<StatusArgs>(args_json)? } catch { _ => return verdict_invalid("invalid coordination_status arguments") }
+        if decoded.recipient is .Some(r) && r.len() > 64 { return verdict_invalid("recipient outside schema bounds") }
+    } else {
+        return verdict_invalid("unknown tool")
+    }
+    board.model.Verdict.Valid
+}
+
+pub fn reply_error(code: str, message: str) -> str {
+    board.cli.error_json(code, message)
+}
+
+pub fn write_scope_allows(profile: str, tool: str) -> bool {
+    let write_tool = tool == "coordination_post" || tool == "coordination_ack"
+    !write_tool || !(profile == "read_only" || profile == "read-only" || profile == "readonly")
+}
+
+priv fn write_allowed(profile: str) -> bool {
+    !(profile == "read_only" || profile == "read-only" || profile == "readonly")
+}
+
+pub fn run_server(profile: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error, mcp.stdio.Error } {
+    let cat = catalog()?
+    let session = try {
+        mcp.Session.new(mcp.Session.Config.new("board-core", "0.1.0"), move cat)?
+    } catch {
+        _ => fail invalid("cannot start MCP session"),
+    }
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .CallTool(call) => {
+                let write_tool = call.name == "coordination_post" || call.name == "coordination_ack"
+                let text = if write_tool && !write_allowed(profile) {
+                    reply_error("INVALID_INPUT", "tool profile does not include write scope")
+                } else {
+                    try {
+                        if call.name == "coordination_post" {
+                            tool_post(call.arguments_raw, "AGENT_COORDINATION_POST_V1")?
+                        } else if call.name == "coordination_read" {
+                            tool_read(call.arguments_raw, "AGENT_COORDINATION_READ_V1")?
+                        } else if call.name == "coordination_ack" {
+                            tool_ack(call.arguments_raw, "AGENT_COORDINATION_ACK_V1")?
+                        } else if call.name == "coordination_status" {
+                            tool_status(call.arguments_raw, "AGENT_COORDINATION_STATUS_V1")?
+                        } else {
+                            reply_error("INVALID_INPUT", "unknown coordination tool")
+                        }
+                    } catch {
+                        board.model.Error.Invalid { code, message } => reply_error(code, message),
+                        board.model.Error.Conflict { code } => reply_error(code, "conflict"),
+                        board.model.Error.NotFound => reply_error("COORDINATION_MESSAGE_NOT_FOUND", "message not found for recipient"),
+                        board.model.Error.TooLarge => reply_error("COORDINATION_CONTEXT_TOO_LARGE", "value too large"),
+                        board.model.Error.TooMany => reply_error("COORDINATION_CONTEXT_TOO_LARGE", "too many items"),
+                        _ => reply_error("INTERNAL_ERROR", "coordination tool failed"),
+                    }
+                }
+                let result = if text.contains("\"success\":false") { mcp.Tool.Result.error(move text) } else { tool_result(move text) }
+                let _ = session.reply_tool(call.id, move result)
+            },
+            _ => (),
+        }
+    }
+    0
+}

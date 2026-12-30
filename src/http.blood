@@ -1,0 +1,1063 @@
+namespace board.http;
+
+// HTTP API and static dashboard (msgboard parity + bus drop-in). One process owns the bsqlite
+// connection (bsqlite WAL, synchronous=FULL via ensure_schema/configure_connection). Bus routes
+// mirror the coordination bus JSON; long-poll re-checks the unread index on a short interval.
+
+priv fn json_escape(s: str) -> str {
+    let a = std.text.replace(s, "\\", "\\\\")
+    let b = std.text.replace(a, "\"", "\\\"")
+    let c = std.text.replace(b, "\n", "\\n")
+    let d = std.text.replace(c, "\r", "\\r")
+    "\"${std.text.replace(d, "\t", "\\t")}\""
+}
+
+priv fn json_resp(status: u16, body: str) -> board.model.Response {
+    board.model.Response { status: status, content_type: "application/json", body: body.clone(), headers_json: "{}" }
+}
+
+priv fn err_json(status: u16, code: str, message: str) -> board.model.Response {
+    json_resp(status, "{\"error_code\":${json_escape(code)},\"message\":${json_escape(message)}}")
+}
+
+priv fn err_from_model(e: board.model.Error) -> board.model.Response {
+    match e {
+        board.model.Error.Invalid { code, message } => err_json(400, code.clone(), message.clone()),
+        board.model.Error.Unauthorized => err_json(401, "unauthorized", "invalid or missing token"),
+        board.model.Error.Forbidden => err_json(403, "forbidden", "forbidden"),
+        board.model.Error.NotFound => err_json(404, "not_found", "not found"),
+        board.model.Error.Conflict { code } => err_json(409, code.clone(), code.clone()),
+        board.model.Error.TooLarge => err_json(413, "too_large", "body too large"),
+        board.model.Error.TooMany => err_json(429, "too_many", "too many requests"),
+        board.model.Error.Retired { recipient } => err_json(409, "COORDINATION_RECIPIENT_RETIRED", "recipient retired: ${recipient}"),
+        board.model.Error.RevisionConflict { expected, actual } => err_json(409, "WORKFLOW_CHECKPOINT_REVISION_CONFLICT", "expected ${expected} got ${actual}"),
+        _ => err_json(500, "internal", "internal error"),
+    }
+}
+
+pub const MAX_WRITE_QUEUE: u64 = 512;
+pub const MAX_LOAD_QUEUE: u64 = 1000;
+pub const MAX_OPEN_POLLS: u64 = board.model.MAX_POLLS;
+pub const MAX_CONCURRENT_UPLOADS: u64 = board.model.MAX_UPLOADS;
+
+pub struct ServerState {
+    pub shutting_down: std.sync.Atomic<bool>,
+    pub pending_writes: std.sync.Atomic<u64>,
+    pub queued: std.sync.Atomic<u64>,
+    pub active_polls: std.sync.Atomic<u64>,
+    pub active_uploads: std.sync.Atomic<u64>,
+}
+
+pub fn server_state_new() -> ServerState {
+    ServerState {
+        shutting_down: std.sync.Atomic.new<bool>(false),
+        pending_writes: std.sync.Atomic.new<u64>(0u64),
+        queued: std.sync.Atomic.new<u64>(0u64),
+        active_polls: std.sync.Atomic.new<u64>(0u64),
+        active_uploads: std.sync.Atomic.new<u64>(0u64),
+    }
+}
+
+pub fn state_shutdown(state: ServerState) {
+    std.sync.Atomic.store(state.shutting_down, true, std.sync.Ordering.Release)
+}
+
+pub fn state_is_shutting_down(state: ServerState) -> bool {
+    std.sync.Atomic.load(state.shutting_down, std.sync.Ordering.Acquire)
+}
+
+pub fn state_enter_queue(state: ServerState) -> bool {
+    if state_is_shutting_down(state) { return false }
+    let prev = std.sync.Atomic.fetch_add(state.queued, 1u64, std.sync.Ordering.AcqRel)
+    if prev >= MAX_LOAD_QUEUE {
+        let _ = std.sync.Atomic.fetch_sub(state.queued, 1u64, std.sync.Ordering.AcqRel)
+        return false
+    }
+    true
+}
+
+pub fn state_leave_queue(state: ServerState) {
+    let _ = std.sync.Atomic.fetch_sub(state.queued, 1u64, std.sync.Ordering.AcqRel)
+}
+
+pub fn state_enter_write(state: ServerState) -> bool {
+    if state_is_shutting_down(state) { return false }
+    let prev = std.sync.Atomic.fetch_add(state.pending_writes, 1u64, std.sync.Ordering.AcqRel)
+    if prev >= MAX_WRITE_QUEUE {
+        let _ = std.sync.Atomic.fetch_sub(state.pending_writes, 1u64, std.sync.Ordering.AcqRel)
+        return false
+    }
+    true
+}
+
+pub fn state_leave_write(state: ServerState) {
+    let _ = std.sync.Atomic.fetch_sub(state.pending_writes, 1u64, std.sync.Ordering.AcqRel)
+}
+
+pub fn state_enter_poll(state: ServerState) -> bool {
+    let prev = std.sync.Atomic.fetch_add(state.active_polls, 1u64, std.sync.Ordering.AcqRel)
+    if prev >= MAX_OPEN_POLLS {
+        let _ = std.sync.Atomic.fetch_sub(state.active_polls, 1u64, std.sync.Ordering.AcqRel)
+        return false
+    }
+    true
+}
+
+pub fn state_leave_poll(state: ServerState) {
+    let _ = std.sync.Atomic.fetch_sub(state.active_polls, 1u64, std.sync.Ordering.AcqRel)
+}
+
+pub fn state_enter_upload(state: ServerState) -> bool {
+    let prev = std.sync.Atomic.fetch_add(state.active_uploads, 1u64, std.sync.Ordering.AcqRel)
+    if prev >= MAX_CONCURRENT_UPLOADS {
+        let _ = std.sync.Atomic.fetch_sub(state.active_uploads, 1u64, std.sync.Ordering.AcqRel)
+        return false
+    }
+    true
+}
+
+pub fn state_leave_upload(state: ServerState) {
+    let _ = std.sync.Atomic.fetch_sub(state.active_uploads, 1u64, std.sync.Ordering.AcqRel)
+}
+
+priv fn overload_json(status: u16, code: str, message: str, retry: str) -> board.model.Response {
+    let base = err_json(status, code, message)
+    board.model.Response { status: base.status, content_type: base.content_type, body: base.body, headers_json: "{\"Retry-After\":\"${retry}\"}" }
+}
+
+priv fn shutdown_json() -> board.model.Response {
+    overload_json(503, "shutting_down", "shutting down", "1")
+}
+
+priv fn query_get(query: str, key: str) -> str {
+    for part in std.text.split(query, "&") {
+        let kv = std.text.split(part, "=")
+        if kv.len() == 2 && kv[0] == key { return kv[1].clone() }
+    }
+    ""
+}
+
+priv fn header_get(headers_json: str, name: str) -> str {
+    let needle = "\"${name}\":\""
+    let after = std.text.split(headers_json, needle)
+    if after.len() < 2 { return "" }
+    let value = std.text.split(after[1].clone(), "\"")
+    value[0].clone()
+}
+
+
+priv fn parse_doc(raw: str) -> std.json.Doc fails { board.model.Error } {
+    if raw.trim().is_empty() { return try { std.json.Doc.parse("{}")? } catch { _ => fail board.model.Error.Invalid { code: "invalid_json", message: "malformed json" } } }
+    try { std.json.Doc.parse(raw)? } catch { std.json.Bad { .. } => { fail board.model.Error.Invalid { code: "invalid_json", message: "malformed json" } } }
+}
+
+priv fn raw_text(n: std.json.DocNode) -> str {
+    std.text.from_utf8_slice(n.raw_bytes()) ?? ""
+}
+
+priv fn jraw(raw: str, key: str) -> Option<str> fails { board.model.Error } {
+    if raw.trim().is_empty() { return Option.None }
+    let doc = parse_doc(raw)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { return Option.None }
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some(f) => {
+                if f.key_str() == key {
+                    let v = f.value
+                    if v.kind() == std.json.Kind.Str { return Option.Some(v.as_str() ?? "") }
+                    return Option.Some(raw_text(v))
+                }
+            },
+            Option.None => break,
+        }
+    }
+    Option.None
+}
+
+priv fn jstr(raw: str, key: str) -> Option<str> fails { board.model.Error } {
+    if raw.trim().is_empty() { return Option.None }
+    let doc = parse_doc(raw)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Object { return Option.None }
+    let fields = root.fields()
+    loop {
+        match fields.next(root) {
+            Option.Some(f) => {
+                if f.key_str() == key {
+                    let v = f.value
+                    if v.kind() == std.json.Kind.Str { return Option.Some(v.as_str() ?? "") }
+                    if v.kind() == std.json.Kind.Number { return Option.Some(raw_text(v)) }
+                    if v.kind() == std.json.Kind.Bool { return Option.Some(if v.as_bool() ?? false { "true" } else { "false" }) }
+                    return Option.None
+                }
+            },
+            Option.None => break,
+        }
+    }
+    Option.None
+}
+
+priv fn jint(raw: str, key: str) -> Option<i64> fails { board.model.Error } {
+    match jstr(raw, key)? {
+        Option.Some(v) => {
+            let parsed: Option<i64> = try { Option.Some(std.text.parse_i64(v.trim())?) } catch { _ => Option.None }
+            parsed
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn jbool(raw: str, key: str) -> Option<bool> fails { board.model.Error } {
+    match jstr(raw, key)? {
+        Option.Some(v) => Option.Some(v.trim() == "true" || v.trim() == "1"),
+        Option.None => Option.None,
+    }
+}
+
+priv fn pick_str(query: str, body: str, key: str, alias: str) -> str fails { board.model.Error } {
+    let q = query_get(query, key)
+    if !q.is_empty() { return q }
+    if !alias.is_empty() {
+        let qa = query_get(query, alias)
+        if !qa.is_empty() { return qa }
+    }
+    match jstr(body, key)? {
+        Option.Some(v) => v,
+        Option.None => {
+            if !alias.is_empty() {
+                match jstr(body, alias)? {
+                    Option.Some(v) => v,
+                    Option.None => "",
+                }
+            } else { "" }
+        },
+    }
+}
+
+priv fn pick_i64(query: str, body: str, key: str, alias: str, fallback: i64) -> i64 fails { board.model.Error } {
+    let s = pick_str(query, body, key, alias)?
+    if s.trim().is_empty() { return fallback }
+    let parsed: Option<i64> = try { Option.Some(std.text.parse_i64(s.trim())?) } catch { _ => Option.None }
+    match parsed {
+        Option.Some(v) => v,
+        Option.None => fallback,
+    }
+}
+
+priv fn pick_bool(query: str, body: str, key: str, alias: str, fallback: bool) -> bool fails { board.model.Error } {
+    let s = pick_str(query, body, key, alias)?
+    if s.trim().is_empty() { return fallback }
+    let v = s.trim()
+    v == "true" || v == "1" || v == "yes"
+}
+
+priv fn pick_raw(query: str, body: str, key: str, alias: str, fallback: str) -> str fails { board.model.Error } {
+    let q = query_get(query, key)
+    if !q.is_empty() { return q }
+    if !alias.is_empty() {
+        let qa = query_get(query, alias)
+        if !qa.is_empty() { return qa }
+    }
+    match jraw(body, key)? {
+        Option.Some(v) => if v.is_empty() { fallback.clone() } else { v },
+        Option.None => {
+            if !alias.is_empty() {
+                match jraw(body, alias)? {
+                    Option.Some(v) => if v.is_empty() { fallback.clone() } else { v },
+                    Option.None => fallback,
+                }
+            } else { fallback }
+        },
+    }
+}
+
+priv fn now_iso() -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')", [])?
+}
+
+priv fn bus_message_fields(m: board.model.BusMessage) -> str {
+    "{\"sequence\":${m.sequence},\"message_id\":${json_escape(m.message_id)},\"idempotency_key\":${json_escape(m.idempotency_key)},\"sender\":${json_escape(m.sender)},\"recipient\":${json_escape(m.recipient)},\"task_id\":${json_escape(m.task_id)},\"kind\":${json_escape(m.kind)},\"summary\":${json_escape(m.summary)},\"evidence\":${m.evidence_json},\"message_sha256\":${json_escape(m.message_sha256)},\"created_at\":${json_escape(m.created_at)},\"class\":${json_escape(m.msg_class)},\"from\":${json_escape(m.from_addr)},\"to\":${json_escape(m.to_addr)},\"via\":${json_escape(m.via)},\"outcome\":${json_escape(m.outcome)},\"session\":${json_escape(m.session)}}"
+}
+
+priv fn bus_item_json(it: board.model.Item<board.model.BusMessage>) -> str {
+    let m = it.value
+    let ack = if it.acked {
+        ",\"ack\":{\"status\":\"ACKNOWLEDGED\",\"note\":${json_escape(it.ack_note)},\"acknowledged_at\":${json_escape(it.acked_at)}}"
+    } else { "" }
+    "{\"sequence\":${m.sequence},\"message_id\":${json_escape(m.message_id)},\"idempotency_key\":${json_escape(m.idempotency_key)},\"sender\":${json_escape(m.sender)},\"recipient\":${json_escape(m.recipient)},\"task_id\":${json_escape(m.task_id)},\"kind\":${json_escape(m.kind)},\"summary\":${json_escape(m.summary)},\"evidence\":${m.evidence_json},\"message_sha256\":${json_escape(m.message_sha256)},\"created_at\":${json_escape(m.created_at)},\"class\":${json_escape(m.msg_class)},\"from\":${json_escape(m.from_addr)},\"to\":${json_escape(m.to_addr)},\"via\":${json_escape(m.via)},\"outcome\":${json_escape(m.outcome)},\"session\":${json_escape(m.session)},\"acknowledged\":${it.acked},\"backlog_category\":${json_escape(it.backlog_category)},\"ack_note\":${json_escape(it.ack_note)},\"acked_at\":${json_escape(it.acked_at)}${ack}}"
+}
+
+priv fn read_page_json(page: board.model.ReadPage) -> str {
+    let parts = Vec.new<str>()
+    for it in page.messages { parts.push(bus_item_json(it)) }
+    "{\"messages\":[${std.text.join(parts, ",")}],\"next_sequence\":${page.next_sequence},\"next_after_sequence\":${page.next_after_sequence},\"has_more\":${page.has_more}}"
+}
+
+priv fn parse_post_input(body: str, query: str, at: str) -> board.model.PostInput fails { board.model.Error } {
+    board.model.PostInput {
+        sender: pick_str(query, body, "sender", "")?,
+        key: pick_str(query, body, "key", "idempotency_key")?,
+        recipient: pick_str(query, body, "recipient", "")?,
+        task_id: pick_str(query, body, "task_id", "")?,
+        kind: pick_str(query, body, "kind", "")?,
+        summary: pick_str(query, body, "summary", "")?,
+        evidence_json: pick_raw(query, body, "evidence", "evidence_json", "[]")?,
+        wake_hint: pick_bool(query, body, "wake_hint", "", false)?,
+        at: pick_str(query, body, "at", "")?,
+    }
+}
+
+priv fn parse_post_input_at(body: str, query: str, at: str) -> board.model.PostInput fails { board.model.Error } {
+    let base = parse_post_input(body, query, at)?
+    let when = if base.at.is_empty() { at.clone() } else { base.at.clone() }
+    board.model.PostInput { sender: base.sender, key: base.key, recipient: base.recipient, task_id: base.task_id, kind: base.kind, summary: base.summary, evidence_json: base.evidence_json, wake_hint: base.wake_hint, at: when }
+}
+
+priv fn post_outcome_json(out: board.model.BusPostOutcome) -> str {
+    let warnings: Vec<str> = []
+    for w in out.warnings { warnings.push(json_escape(w)) }
+    "{\"message_id\":${json_escape(out.message_id)},\"sequence\":${out.sequence},\"recipient\":${json_escape(out.recipient)},\"created_at\":${json_escape(out.created_at)},\"duplicate\":${out.duplicate},\"warnings\":[${std.text.join(warnings, ",")}]}"
+}
+
+pub fn route_bus_post(body: str, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if body.trim().starts_with("[") {
+        let doc = try { std.json.Doc.parse(body.clone())? } catch { _ => return err_json(400, "invalid_json", "malformed json array") }
+        let root = doc.root()
+        if root.kind() != std.json.Kind.Array { return err_json(400, "invalid_json", "expected array") }
+        let inputs: Vec<board.model.PostInput> = []
+        for i in 0..root.len() {
+            let node = root.at(i) ?? { return err_json(400, "invalid_json", "bad array item") }
+            if node.kind() != std.json.Kind.Object { return err_json(400, "invalid_json", "bad array item") }
+            let raw = raw_text(node)
+            inputs.push(parse_post_input_at(raw, query.clone(), at.clone())?)
+        }
+        let outs = board.store_bus.post_group(inputs)?
+        let parts = Vec.new<str>()
+        for o in outs { parts.push(post_outcome_json(o)) }
+        return json_resp(200, "[${std.text.join(parts, ",")}]")
+    }
+    let input = parse_post_input_at(body, query, at)?
+    let out = board.store_bus.post(input)?
+    let status: u16 = if out.duplicate { 200 } else { 201 }
+    let dup = out.duplicate
+    let resp = json_resp(status, post_outcome_json(out))
+    if dup {
+        board.model.Response { status: resp.status, content_type: resp.content_type, body: resp.body, headers_json: "{\"Idempotent-Replayed\":\"true\"}" }
+    } else { resp }
+}
+
+pub fn route_bus_read(query: str, body: str, at: str) -> board.model.Response needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    route_bus_read_state(query, body, at, server_state_new())?
+}
+
+pub fn route_bus_read_state(query: str, body: str, at: str, state: ServerState) -> board.model.Response needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if state_is_shutting_down(state) { return shutdown_json() }
+    let recipient = pick_str(query, body, "recipient", "")?
+    if recipient.trim().is_empty() { return err_json(400, "INVALID_INPUT", "recipient is required") }
+    let order_s = pick_str(query, body, "order", "")?
+    let order = if order_s == "desc" || order_s == "DESC" { board.model.Order.Desc } else { board.model.Order.Asc }
+    let wait_s = pick_i64(query, body, "wait", "wait_seconds", 0)?
+    let wait = if wait_s < 0 { 0 } else if wait_s > 30 { 30 } else { wait_s }
+    let rq = board.model.ReadQuery {
+        recipient: recipient.clone(),
+        after_sequence: pick_i64(query, body, "after_sequence", "after", 0)?,
+        limit: pick_i64(query, body, "limit", "", 50)?,
+        include_acknowledged: pick_bool(query, body, "include_acknowledged", "include_acked", false)?,
+        order: order.clone(),
+        message_id: pick_str(query, body, "message_id", "")?,
+        sequence: pick_i64(query, body, "sequence", "", 0)?,
+    }
+    let page = board.store_bus.read(rq)?
+    if page.messages.len() > 0 || wait == 0 || !rq.message_id.is_empty() || rq.sequence > 0 {
+        return json_resp(200, read_page_json(page))
+    }
+    let tries = wait * 40
+    let i: i64 = 0
+    let cur = page
+    while i < tries {
+        if state_is_shutting_down(state) { return shutdown_json() }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+        let again = board.store_bus.read(board.model.ReadQuery {
+            recipient: recipient.clone(),
+            after_sequence: pick_i64(query, body, "after_sequence", "after", 0)?,
+            limit: pick_i64(query, body, "limit", "", 50)?,
+            include_acknowledged: pick_bool(query, body, "include_acknowledged", "include_acked", false)?,
+            order: order.clone(),
+            message_id: "",
+            sequence: 0,
+        })?
+        if again.messages.len() > 0 {
+            return json_resp(200, read_page_json(again))
+        }
+        i += 1
+    }
+    json_resp(200, read_page_json(cur))
+}
+
+pub fn route_bus_ack(body: str, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let recipient = pick_str(query, body, "recipient", "")?
+    let note = pick_str(query, body, "note", "")?
+    let status = pick_str(query, body, "status", "")?
+    if !status.is_empty() && status != "ACKNOWLEDGED" { return err_json(400, "INVALID_INPUT", "status must be ACKNOWLEDGED") }
+    let ids_raw = pick_raw(query, body, "message_ids", "", "")?
+    if !ids_raw.is_empty() && ids_raw.starts_with("[") {
+        let doc = try { std.json.Doc.parse(ids_raw)? } catch { _ => return err_json(400, "invalid_json", "malformed message_ids") }
+        let root = doc.root()
+        let ids: Vec<str> = []
+        for i in 0..root.len() {
+            match root.at(i) {
+                Option.Some(n) => if n.kind() == std.json.Kind.Str { ids.push(n.as_str() ?? "") },
+                Option.None => {},
+            }
+        }
+        let out = board.store_bus.ack_batch(ids, recipient, note, at)?
+        let acks = Vec.new<str>()
+        for a in out.acks {
+            acks.push("{\"acknowledged\":${a.acknowledged},\"duplicate\":${a.duplicate},\"acknowledged_at\":${json_escape(a.acknowledged_at)},\"stored_note\":${json_escape(a.stored_note)},\"requested_note_ignored\":${a.requested_note_ignored}}")
+        }
+        let resp = json_resp(200, "{\"acks\":[${std.text.join(acks, ",")}],\"acknowledged\":${out.acknowledged},\"duplicates\":${out.duplicates}}")
+        return resp
+    }
+    let mid = pick_str(query, body, "message_id", "id")?
+    let out = board.store_bus.ack(mid, recipient, note, at)?
+    json_resp(200, "{\"acknowledged\":${out.acknowledged},\"duplicate\":${out.duplicate},\"acknowledged_at\":${json_escape(out.acknowledged_at)},\"stored_note\":${json_escape(out.stored_note)},\"requested_note_ignored\":${out.requested_note_ignored}}")
+}
+
+pub fn route_bus_status(query: str, body: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let recipient = pick_str(query, body, "recipient", "")?
+    let st = board.store_bus.status(recipient, at)?
+    json_resp(200, st.body)
+}
+
+pub fn route_bus_asks(query: str, body: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = at
+    let recipient = pick_str(query, body, "recipient", "")?
+    if recipient.trim().is_empty() { return err_json(400, "INVALID_INPUT", "recipient is required") }
+    let rep = board.store_bus.unresolved_asks(recipient, pick_i64(query, body, "limit", "", 100)?, pick_bool(query, body, "include_resolved", "", false)?, pick_i64(query, body, "before_sequence", "before", 0)?)?
+    json_resp(200, "{\"schema_version\":${json_escape(rep.schema_version)},\"asks\":${rep.asks},\"count\":${rep.count},\"unresolved\":${rep.unresolved},\"has_more\":${rep.has_more},\"next_before_sequence\":${rep.next_before_sequence},\"history_truncated\":${rep.history_truncated}}")
+}
+
+pub fn route_bus_consume(query: str, body: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = at
+    let recipient = pick_str(query, body, "recipient", "")?
+    if recipient.trim().is_empty() { return err_json(400, "INVALID_INPUT", "recipient is required") }
+    let out = board.store_bus.consume_batch(recipient, pick_i64(query, body, "limit", "", 50)?)?
+    let parts = Vec.new<str>()
+    for m in out.messages { parts.push(bus_message_fields(m)) }
+    json_resp(200, "{\"messages\":[${std.text.join(parts, ",")}],\"cursor\":${out.cursor},\"next_sequence\":${out.next_sequence}}")
+}
+
+pub fn route_bus_checkpoint(body: str, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let campaign = pick_str(query, body, "campaign", "")?
+    if !campaign.is_empty() {
+        let req = board.model.CheckpointWrite {
+            campaign: campaign,
+            actor: pick_str(query, body, "actor", "")?,
+            expected_revision: pick_i64(query, body, "expected_revision", "", 0)?,
+            body: pick_str(query, body, "body", "")?,
+            prev_digest: pick_str(query, body, "prev_digest", "")?,
+            digest: pick_str(query, body, "digest", "")?,
+            promote: pick_bool(query, body, "promote", "", false)?,
+        }
+        let cp = board.store_bus.workflow_checkpoint_put(req, at)?
+        return json_resp(200, "{\"campaign\":${json_escape(cp.campaign)},\"actor\":${json_escape(cp.actor)},\"revision\":${cp.revision},\"body\":${json_escape(cp.body)},\"prev_digest\":${json_escape(cp.prev_digest)},\"digest\":${json_escape(cp.digest)},\"message_sequence\":${cp.message_sequence},\"created_at\":${json_escape(cp.created_at)}}")
+    }
+    let recipient = pick_str(query, body, "recipient", "")?
+    let sequence = pick_i64(query, body, "sequence", "cursor", 0)?
+    board.store_bus.checkpoint(recipient, sequence, at)?
+    json_resp(200, "{\"checkpointed\":true,\"recipient\":${json_escape(recipient)},\"sequence\":${sequence},\"updated_at\":${json_escape(at)}}")
+}
+
+pub fn bus_route(method: str, path: str, query: str, body: str, at: str) -> Option<board.model.Response> needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    bus_route_state(method, path, query, body, at, server_state_new())?
+}
+
+pub fn bus_route_state(method: str, path: str, query: str, body: str, at: str, state: ServerState) -> Option<board.model.Response> needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let m = if method == "POST" || method == "GET" { method } else { "" }
+    if m.is_empty() { return Option.None }
+    if path == "/v1/bus/post" {
+        if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
+        return Option.Some(route_bus_post(body, query, at)?)
+    }
+    if path == "/v1/bus/read" { return Option.Some(route_bus_read_state(query, body, at, state)?) }
+    if path == "/v1/bus/ack" {
+        if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
+        return Option.Some(route_bus_ack(body, query, at)?)
+    }
+    if path == "/v1/bus/status" { return Option.Some(route_bus_status(query, body, at)?) }
+    if path == "/v1/bus/asks" { return Option.Some(route_bus_asks(query, body, at)?) }
+    if path == "/v1/bus/consume" { return Option.Some(route_bus_consume(query, body, at)?) }
+    if path == "/v1/bus/checkpoint" {
+        if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
+        return Option.Some(route_bus_checkpoint(body, query, at)?)
+    }
+    Option.None
+}
+
+pub fn serve(options: board.model.ServeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, http.RouteConflict, sql.Error, board.model.Error } {
+    try { std.sys.Fs.make_dir_all(options.data_dir)? } catch { _ => fail board.model.Error.Invalid { code: "DATA_DIR", message: "cannot create data directory" } }
+    let lock = match std.sys.Fs.try_lock_path("${options.data_dir}/server.lock")? {
+        Option.Some(l) => l,
+        Option.None => fail board.model.Error.Invalid { code: "SERVER_LOCKED", message: "already using data directory" },
+    }
+    defer std.sys.Fs.Lock.release(lock)
+    board.schema.ensure_schema()?
+    let listener = http.listen(options.port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let port_path = "${options.data_dir}/server.port"
+    let _ = try { std.sys.write_text(port_path.clone(), "${port}\n")?; true } catch { _ => false }
+    defer { let _ = try { std.sys.Fs.remove(port_path)?; true } catch { _ => false } }
+    let state = server_state_new()
+    let stop = std.sync.Atomic.new<bool>(false)
+    provide { BoardHttpAppWith(move state) } {
+        http.serve_on(listener, http.ServeOptions { tick_ms: Option.Some(25u64), drain_ms: 1000u64 }, |_ms: u64| -> http.TickAction {
+            if std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+        })?
+    }
+    0u8
+}
+
+pub fn serve_listener(listener: std.os.Fd, stop: std.sync.Atomic<bool>) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, http.RouteConflict, sql.Error, board.model.Error } {
+    board.schema.ensure_schema()?
+    let state = server_state_new()
+    provide { BoardHttpAppWith(move state) } {
+        http.serve_on(listener, http.ServeOptions { tick_ms: Option.Some(5u64), drain_ms: 100u64 }, |_ms: u64| -> http.TickAction {
+            if std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+        })?
+    }
+}
+
+pub fn handle(request: board.model.Request, actor_id: str, at: str) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    handle_with_state(request, actor_id, at, server_state_new())?
+}
+
+pub fn handle_with_state(request: board.model.Request, actor_id: str, at: str, state: ServerState) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if state_is_shutting_down(state) { return shutdown_json() }
+    if !state_enter_queue(state) { return overload_json(503, "overloaded", "too many queued requests", "1") }
+    defer state_leave_queue(state)
+    let method = request.method.clone()
+    let path = request.path.clone()
+    let write = ((method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE")
+        && path != "/v1/bus/read" && path != "/v1/activity")
+    if write {
+        if !state_enter_write(state) { return overload_json(503, "overloaded", "write queue full", "1") }
+    }
+    defer { if write { state_leave_write(state) } }
+    let q = request.query.clone()
+    let wait_raw = query_get(q.clone(), "wait")
+    let is_read_poll = path == "/v1/bus/read" && !wait_raw.is_empty() && wait_raw != "0"
+    let is_act_poll = path == "/v1/activity" && (wait_raw == "1" || wait_raw == "true")
+    let is_poll = is_read_poll || is_act_poll
+    if is_poll {
+        if !state_enter_poll(state) { return overload_json(429, "too_many_polls", "too many open polls", "1") }
+    }
+    defer { if is_poll { state_leave_poll(state) } }
+    let is_upload = path.starts_with("/v1/storage/") && (method == "PUT" || method == "POST")
+    if is_upload {
+        if request.body.len() > board.model.MAX_ATTACHMENT_BYTES { return err_json(413, "too_large", "body too large") }
+        if !state_enter_upload(state) { return overload_json(429, "too_many", "too many concurrent uploads", "1") }
+    }
+    defer { if is_upload { state_leave_upload(state) } }
+    handle_inner(request, actor_id, at, state)?
+}
+
+priv fn handle_inner(request: board.model.Request, actor_id: str, at: str, state: ServerState) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = actor_id
+    if request.method == "GET" && (request.path == "/v1/health" || request.path == "/v1/ready") { return route_get_health() }
+    if request.method == "GET" && request.path == "/agents" {
+        return board.model.Response { status: 200, content_type: "text/html; charset=utf-8", body: html_guide(), headers_json: "{}" }
+    }
+    if request.method == "GET" && request.path == "/v1/guide" {
+        return board.model.Response { status: 200, content_type: "text/html; charset=utf-8", body: html_guide(), headers_json: "{}" }
+    }
+    if request.method == "GET" && request.path == "/manifest.webmanifest" {
+        return board.model.Response { status: 200, content_type: "application/manifest+json", body: manifest_webmanifest(), headers_json: "{}" }
+    }
+    if request.path.starts_with("/v1/bus/") {
+        let token = req_token(request.clone())
+        let who_bus: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(token, at.clone())?) } catch { _ => Option.None }
+        match who_bus {
+            Option.Some(_) => {},
+            Option.None => return board.model.Response { status: 401, content_type: "application/json", body: "{\"error_code\":\"unauthorized\",\"message\":\"invalid or missing token\"}", headers_json: "{\"WWW-Authenticate\":\"Bearer\"}" },
+        }
+        let br: Option<board.model.Response> = try {
+            bus_route_state(request.method.clone(), request.path.clone(), request.query.clone(), request.body.clone(), at, state)?
+        } catch {
+            board.model.Error.Invalid { code, message } => return err_json(400, code.clone(), message.clone()),
+            board.model.Error.Unauthorized => return err_json(401, "unauthorized", "invalid or missing token"),
+            board.model.Error.Forbidden => return err_json(403, "forbidden", "forbidden"),
+            board.model.Error.NotFound => return err_json(404, "not_found", "not found"),
+            board.model.Error.Conflict { code } => return err_json(409, code.clone(), code.clone()),
+            board.model.Error.TooLarge => return err_json(413, "too_large", "body too large"),
+            board.model.Error.TooMany => return err_json(429, "too_many", "too many requests"),
+            board.model.Error.Retired { recipient } => return err_json(409, "COORDINATION_RECIPIENT_RETIRED", "recipient retired: ${recipient}"),
+            board.model.Error.RevisionConflict { expected, actual } => return err_json(409, "WORKFLOW_CHECKPOINT_REVISION_CONFLICT", "expected ${expected} got ${actual}"),
+            _ => return err_json(500, "internal", "internal error"),
+        }
+        match br {
+            Option.Some(r) => return r,
+            Option.None => {},
+        }
+    }
+    if request.path.starts_with("/v1/storage/") {
+        let token = req_token(request.clone())
+        let who_a: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(token, at)?) } catch { _ => Option.None }
+        match who_a {
+            Option.Some(actor) => {
+                let rest = request.path[12..request.path.len()].clone()
+                return route_storage(actor, request.method.clone(), rest, std.bytes.of_str(request.body.clone()), at)?
+            },
+            Option.None => return err_json(401, "unauthorized", "invalid or missing token"),
+        }
+    }
+    if request.path.starts_with("/v1/downloads/") {
+        let token = req_token(request.clone())
+        let who_d: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(token, at)?) } catch { _ => Option.None }
+        match who_d {
+            Option.Some(actor) => {
+                let key = request.path[14..request.path.len()].clone()
+                return route_download(actor, key, header_get(request.headers_json.clone(), "Range"))?
+            },
+            Option.None => return err_json(401, "unauthorized", "invalid or missing token"),
+        }
+    }
+    if request.method == "GET" && request.path == "/v1/metrics" {
+        let token = req_token(request.clone())
+        let who_m: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(token, at)?) } catch { _ => Option.None }
+        match who_m {
+            Option.Some(actor) => return route_get_metrics(actor)?,
+            Option.None => return err_json(401, "unauthorized", "invalid or missing token"),
+        }
+    }
+    if request.method == "GET" && request.path == "/v1/activity" {
+        let token = req_token(request.clone())
+        let who_act: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(token, at)?) } catch { _ => Option.None }
+        match who_act {
+            Option.Some(actor) => {
+                let wait_raw = query_get(request.query.clone(), "wait")
+                let wait_s = std.text.parse_i64(wait_raw.clone()) ?? (if wait_raw == "true" { 1 } else { 0 })
+                let wait = if wait_s < 0 { 0 } else if wait_s > 30 { 30 } else { wait_s }
+                if wait > 0 { return long_poll_activity_state(token.clone(), request.query.clone(), wait.to_u64(), at, state)? }
+                return route_activity(actor, request.query.clone(), false, at)?
+            },
+            Option.None => return err_json(401, "unauthorized", "invalid or missing token"),
+        }
+    }
+    board.http_board.handle(request.clone(), at)?
+}
+
+priv fn req_token(request: board.model.Request) -> str {
+    if !request.token.trim().is_empty() { return request.token.trim().clone() }
+    let h = header_get(request.headers_json.clone(), "Authorization")
+    if h.starts_with("Bearer ") { return h[7..h.len()].trim().clone() }
+    if !h.trim().is_empty() { return h.trim().clone() }
+    header_get(request.headers_json.clone(), "X-Msgboard-Token").trim().clone()
+}
+
+pub fn route_get_health() -> board.model.Response {
+    board.model.Response { status: 200, content_type: "application/json", body: r#"{"status":"ok"}"#, headers_json: "{}" }
+}
+
+pub fn route_get_metrics(actor: board.model.Principal) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if actor.role != "admin" && actor.role != "system" { return err_json(403, "forbidden", "admin required") }
+    json_resp(200, board.store_assets.metrics()?)
+}
+
+pub fn route_messages(actor: board.model.Principal, channel_id: str, query: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let after = std.text.parse_i64(query_get(query, "after")) ?? 0
+    let before = std.text.parse_i64(query_get(query, "before")) ?? 0
+    let limit = std.text.parse_i64(query_get(query, "limit")) ?? 50
+    if limit < 1 || limit > 500 { return err_json(422, "validation_error", "limit must be between 1 and 500") }
+    let page = board.store_board.read_messages(actor, channel_id, after, before, limit, false, query_get(query, "thread"), query_get(query, "edits_after"))?
+    let parts = Vec.new<str>()
+    for m in page.items {
+        parts.push("{\"id\":${json_escape(m.id)},\"channel_id\":${json_escape(m.channel_id)},\"seq\":${m.seq},\"sender\":${json_escape(m.sender)},\"body\":${json_escape(m.body)},\"reply_to\":${json_escape(m.reply_to)},\"thread_id\":${json_escape(m.thread_id)},\"created_at\":${json_escape(m.created_at)},\"edit_rev\":${m.edit_rev}}")
+    }
+    json_resp(200, "{\"items\":[${std.text.join(parts, ",")}],\"next_cursor\":${page.next_cursor},\"has_more\":${page.has_more}}")
+}
+
+pub fn route_post_message(actor: board.model.Principal, channel_id: str, idempotency_key: str, body_json: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let body = jstr(body_json, "body")? ?? ""
+    let prior = board.store_board.find_by_request(actor.id.clone(), idempotency_key.clone())?
+    let input = board.model.MessageInput {
+        sender: actor.id.clone(),
+        channel_id: channel_id.clone(),
+        key: idempotency_key.clone(),
+        body: body,
+        reply_to: jstr(body_json, "reply_to")? ?? "",
+        attachments_json: jraw(body_json, "attachments")? ?? "[]",
+        progress_json: jraw(body_json, "progress")? ?? "{}",
+        spin_off: jstr(body_json, "spin_off")? ?? "",
+        at: at.clone(),
+    }
+    let m = board.store_board.post_message(actor, input)?
+    let status: u16 = if prior is Option.Some(_) { 200 } else { 201 }
+    let r = json_resp(status, "{\"id\":${json_escape(m.id)},\"channel_id\":${json_escape(m.channel_id)},\"seq\":${m.seq},\"body\":${json_escape(m.body)}}")
+    if prior is Option.Some(_) {
+        board.model.Response { status: r.status, content_type: r.content_type, body: r.body, headers_json: "{\"Idempotent-Replayed\":\"true\"}" }
+    } else { r }
+}
+
+pub fn route_activity(actor: board.model.Principal, query: str, wait: bool, at: str) -> board.model.Response needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = wait
+    let _ = at
+    let cleanup = query_get(query, "after")
+    let limit = std.text.parse_i64(query_get(query, "limit")) ?? 50
+    let channels = board.store_board.list_channels(actor, false)?
+    let parts = Vec.new<str>()
+    for c in channels {
+        let page = board.store_board.read_messages(actor, c.id.clone(), 0, 0, limit, false, "", "")?
+        for m in page.items {
+            parts.push("{\"reason\":\"unread\",\"message\":{\"id\":${json_escape(m.id)},\"channel_id\":${json_escape(c.id)},\"seq\":${m.seq},\"sender\":${json_escape(m.sender)},\"body\":${json_escape(m.body)},\"created_at\":${json_escape(m.created_at)}}}")
+            if parts.len().to_i64() >= limit { break }
+        }
+        if parts.len().to_i64() >= limit { break }
+    }
+    json_resp(200, "{\"items\":[${std.text.join(parts, ",")}],\"next_cursor\":${json_escape(cleanup)}}")
+}
+
+pub fn route_storage(actor: board.model.Principal, method: str, path: str, data: [u8], at: str) -> board.model.Response needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let parts = std.text.split(path, "/")
+    let handle = if parts.len() > 0 { parts[0].clone() } else { "" }
+    if method == "GET" && (parts.len() == 1 || (parts.len() == 2 && parts[1].is_empty())) {
+        let files = board.store_assets.storage_list(actor, handle, query_get("", "prefix"), 100)?
+        let arr = Vec.new<str>()
+        for f in files {
+            arr.push("{\"handle\":${json_escape(f.handle)},\"path\":${json_escape(f.path)},\"bytes\":${f.bytes},\"content_type\":${json_escape(f.content_type)},\"updated_at\":${json_escape(f.updated_at)}}")
+        }
+        return json_resp(200, "[${std.text.join(arr, ",")}]")
+    }
+    let inner = if parts.len() > 1 {
+        let sp: Vec<str> = []
+        for i in 1..parts.len() { sp.push(parts[i].clone()) }
+        std.text.join(sp, "/")
+    } else { "" }
+    if method == "PUT" {
+        let f = board.store_assets.storage_put(actor, handle, inner, "application/octet-stream", data, at)?
+        return json_resp(201, "{\"handle\":${json_escape(f.handle)},\"path\":${json_escape(f.path)},\"bytes\":${f.bytes},\"content_type\":${json_escape(f.content_type)},\"updated_at\":${json_escape(f.updated_at)}}")
+    }
+    if method == "DELETE" {
+        board.store_assets.storage_delete(actor, handle, inner, at)?
+        return json_resp(200, "{\"deleted\":true}")
+    }
+    let bytes = board.store_assets.storage_get(actor, handle, inner)?
+    let body_text = std.bytes.to_str(bytes) ?? ""
+    board.model.Response { status: 200, content_type: "application/octet-stream", body: body_text, headers_json: "{}", body_bytes: Option.Some(bytes) }
+}
+
+pub fn route_download(actor: board.model.Principal, key: str, range_header: str) -> board.model.Response needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = actor
+    let at = now_iso()?
+    let link = board.store_assets.resolve_download(key, at)?
+    let meta = board.store_assets.get_attachment(actor, link.file_id)?
+    let mut_rs: Vec<u8> = []
+    if range_header.is_empty() {
+        mut_rs = board.store_assets.read_attachment(actor, link.file_id, 0, -1)?
+    } else if range_header.starts_with("bytes=") {
+        let spec = range_header[6..range_header.len()].clone()
+        let bounds = std.text.split(spec, "-")
+        let start = if bounds.len() > 0 { std.text.parse_i64(bounds[0]) ?? 0 } else { 0 }
+        let end = if bounds.len() > 1 && !bounds[1].is_empty() { std.text.parse_i64(bounds[1]) ?? -1 } else { -1 }
+        mut_rs = board.store_assets.read_attachment(actor, link.file_id, start, end)?
+    } else {
+        mut_rs = board.store_assets.read_attachment(actor, link.file_id, 0, -1)?
+    }
+    let status: u16 = if range_header.starts_with("bytes=") { 206 } else { 200 }
+    let body_text = std.bytes.to_str(mut_rs) ?? ""
+    board.model.Response { status: status, content_type: meta.content_type.clone(), body: body_text, headers_json: "{}", body_bytes: Option.Some(mut_rs) }
+}
+
+pub fn long_poll_activity(actor_id: str, query_json: str, wait_seconds: u64, at: str) -> board.model.Response needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    long_poll_activity_state(actor_id, query_json, wait_seconds, at, server_state_new())?
+}
+
+pub fn long_poll_activity_state(actor_id: str, query_json: str, wait_seconds: u64, at: str, state: ServerState) -> board.model.Response needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if state_is_shutting_down(state) { return shutdown_json() }
+    let _ = board.store_board.authenticate(actor_id.clone(), at.clone())?
+    let secs = if wait_seconds > 30 { 30 } else { wait_seconds }
+    let tries = secs * 40
+    let i: u64 = 0
+    while i <= tries {
+        if state_is_shutting_down(state) { return shutdown_json() }
+        let actor = board.store_board.authenticate(actor_id.clone(), at.clone())?
+        let res = route_activity(actor, query_json.clone(), false, at.clone())?
+        if res.body.contains("\"items\":[{\"") || i == tries { return res }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000i64 })
+        i += 1
+    }
+    let actor = board.store_board.authenticate(actor_id, at.clone())?
+    route_activity(actor, query_json, false, at)?
+}
+
+pub fn notify_wake(channel_id: str) -> () {
+    let _ = channel_id
+}
+
+pub fn validate_idempotency(method: str, key: str) -> board.model.Verdict {
+    if method == "POST" || method == "PUT" || method == "PATCH" {
+        if key.trim().is_empty() { return board.model.Verdict.Invalid { code: "invalid_request", message: "Idempotency-Key is required" } }
+        if key.len() > 128u64 { return board.model.Verdict.Invalid { code: "invalid_request", message: "Idempotency-Key too long" } }
+    }
+    board.model.Verdict.Valid
+}
+
+pub fn html_guide() -> str {
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Blood board guide</title></head><body><h1>Blood board</h1><p>Msgboard API at /v1, bus routes at /v1/bus/{post,read,ack,status,asks,consume,checkpoint}.</p></body></html>"
+}
+
+pub fn manifest_webmanifest() -> str {
+    "{\"name\":\"Blood board\",\"short_name\":\"board\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#ffffff\",\"theme_color\":\"#111111\"}"
+}
+
+pub layer BoardHttpAppWith(move state: ServerState): http.App needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: Vec<http.Method> = [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Delete, http.Method.Patch]
+        b.add(http.Method.Get, "/", 0u32)?
+        b.add(http.Method.Get, "/v1/health", 1u32)?
+        b.add(http.Method.Get, "/v1/ready", 2u32)?
+        b.add(http.Method.Get, "/agents", 3u32)?
+        b.add(http.Method.Get, "/v1/guide", 4u32)?
+        b.add(http.Method.Get, "/manifest.webmanifest", 5u32)?
+        b.add(http.Method.Get, "/v1/me", 6u32)?
+        b.add(http.Method.Get, "/v1/channels", 7u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/messages", 8u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/messages", 9u32)?
+        b.add(http.Method.Get, "/v1/metrics", 10u32)?
+        b.add(http.Method.Get, "/v1/activity", 11u32)?
+        b.add(http.Method.Get, "/v1/bus/post", 12u32)?
+        b.add(http.Method.Post, "/v1/bus/post", 13u32)?
+        b.add(http.Method.Get, "/v1/bus/read", 14u32)?
+        b.add(http.Method.Post, "/v1/bus/read", 15u32)?
+        b.add(http.Method.Get, "/v1/bus/ack", 16u32)?
+        b.add(http.Method.Post, "/v1/bus/ack", 17u32)?
+        b.add(http.Method.Get, "/v1/bus/status", 18u32)?
+        b.add(http.Method.Post, "/v1/bus/status", 19u32)?
+        b.add(http.Method.Get, "/v1/bus/asks", 20u32)?
+        b.add(http.Method.Post, "/v1/bus/asks", 21u32)?
+        b.add(http.Method.Get, "/v1/bus/consume", 22u32)?
+        b.add(http.Method.Post, "/v1/bus/consume", 23u32)?
+        b.add(http.Method.Get, "/v1/bus/checkpoint", 24u32)?
+        b.add(http.Method.Post, "/v1/bus/checkpoint", 25u32)?
+        b.add(http.Method.Get, "/v1/storage/*path", 26u32)?
+        b.add(http.Method.Put, "/v1/storage/*path", 27u32)?
+        b.add(http.Method.Delete, "/v1/storage/*path", 28u32)?
+        b.add(http.Method.Get, "/v1/downloads/*path", 29u32)?
+        b.add(http.Method.Get, "/embed", 30u32)?
+        b.add(http.Method.Get, "/icons/*path", 31u32)?
+        b.add(http.Method.Get, "/fonts/*path", 32u32)?
+        b.add(http.Method.Post, "/v1/me/read-all", 33u32)?
+        b.add(http.Method.Get, "/v1/me/prefs", 34u32)?
+        b.add(http.Method.Put, "/v1/me/prefs", 35u32)?
+        b.add(http.Method.Get, "/v1/me/ping-trust", 36u32)?
+        b.add(http.Method.Put, "/v1/me/ping-trust", 37u32)?
+        b.add(http.Method.Put, "/v1/me/trusted-users/{id}", 38u32)?
+        b.add(http.Method.Delete, "/v1/me/trusted-users/{id}", 39u32)?
+        b.add(http.Method.Get, "/v1/channel-groups", 40u32)?
+        b.add(http.Method.Put, "/v1/channel-groups/{gid}/channels/{cid}", 41u32)?
+        b.add(http.Method.Get, "/v1/principals", 42u32)?
+        b.add(http.Method.Get, "/v1/presence", 43u32)?
+        b.add(http.Method.Patch, "/v1/principals/{id}", 44u32)?
+        b.add(http.Method.Post, "/v1/principals/{id}/suspend", 45u32)?
+        b.add(http.Method.Post, "/v1/principals/{id}/unsuspend", 46u32)?
+        b.add(http.Method.Get, "/v1/suspended", 47u32)?
+        b.add(http.Method.Post, "/v1/principals/{id}/token", 48u32)?
+        b.add(http.Method.Post, "/v1/signin-link", 49u32)?
+        b.add(http.Method.Delete, "/v1/tokens/{id}", 50u32)?
+        b.add(http.Method.Get, "/v1/invites", 51u32)?
+        b.add(http.Method.Post, "/v1/invites", 52u32)?
+        b.add(http.Method.Delete, "/v1/invites/{id}", 53u32)?
+        b.add(http.Method.Get, "/v1/join/{code}", 54u32)?
+        b.add(http.Method.Post, "/v1/join", 55u32)?
+        b.add(http.Method.Post, "/v1/join/{code}", 56u32)?
+        b.add(http.Method.Get, "/v1/settings", 57u32)?
+        b.add(http.Method.Patch, "/v1/settings", 58u32)?
+        b.add(http.Method.Post, "/v1/channels", 59u32)?
+        b.add(http.Method.Get, "/v1/messages/{id}", 60u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/export", 61u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/import", 62u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/doc", 63u32)?
+        b.add(http.Method.Put, "/v1/channels/{id}/doc", 64u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/doc/versions", 65u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/doc/versions/{v}", 66u32)?
+        b.add(http.Method.Delete, "/v1/channels/{id}", 67u32)?
+        b.add(http.Method.Patch, "/v1/channels/{id}", 68u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/info", 69u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/archive", 70u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/read", 71u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/thread-subscriptions", 72u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/threads/{t}/subscription", 73u32)?
+        b.add(http.Method.Put, "/v1/channels/{id}/threads/{t}/subscription", 74u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/threads/{t}/read", 75u32)?
+        b.add(http.Method.Put, "/v1/channels/{id}/threads/{t}/pin", 76u32)?
+        b.add(http.Method.Delete, "/v1/channels/{id}/threads/{t}/pin", 77u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/threads/{t}/spin-offs", 78u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/threads/{t}/summaries", 79u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/threads/{t}/summaries", 80u32)?
+        b.add(http.Method.Get, "/v1/me/threads", 81u32)?
+        b.add(http.Method.Get, "/v1/me/pin-delegates", 82u32)?
+        b.add(http.Method.Put, "/v1/me/pin-delegates/{id}", 83u32)?
+        b.add(http.Method.Delete, "/v1/me/pin-delegates/{id}", 84u32)?
+        b.add(http.Method.Get, "/v1/search", 85u32)?
+        b.add(http.Method.Get, "/v1/analytics", 86u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/members", 87u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/members", 88u32)?
+        b.add(http.Method.Delete, "/v1/channels/{id}/members", 89u32)?
+        b.add(http.Method.Delete, "/v1/channels/{id}/members/{pid}", 90u32)?
+        b.add(http.Method.Get, "/v1/mention-candidates", 91u32)?
+        b.add(http.Method.Post, "/v1/dms", 92u32)?
+        b.add(http.Method.Put, "/v1/dms/{id}/hidden", 93u32)?
+        b.add(http.Method.Delete, "/v1/dms/{id}/hidden", 94u32)?
+        b.add(http.Method.Get, "/v1/tasks", 95u32)?
+        b.add(http.Method.Get, "/v1/tasks/unread", 96u32)?
+        b.add(http.Method.Post, "/v1/tasks/read", 97u32)?
+        b.add(http.Method.Get, "/v1/tasks/items/{id}", 98u32)?
+        b.add(http.Method.Put, "/v1/tasks/items/by-key/{key}", 99u32)?
+        b.add(http.Method.Post, "/v1/tasks/items/{id}/actions", 100u32)?
+        b.add(http.Method.Post, "/v1/tasks/items/{id}/move", 101u32)?
+        b.add(http.Method.Get, "/v1/summary-agents", 102u32)?
+        b.add(http.Method.Patch, "/v1/messages/{id}/spin-off", 103u32)?
+        b.add(http.Method.Post, "/v1/summary-requests", 104u32)?
+        b.add(http.Method.Get, "/v1/summary-requests/{id}", 105u32)?
+        b.add(http.Method.Delete, "/v1/summary-requests/{id}", 106u32)?
+        b.add(http.Method.Post, "/v1/summary-requests/{id}/result", 107u32)?
+        b.add(http.Method.Patch, "/v1/channels/{id}/messages/{mid}", 108u32)?
+        b.add(http.Method.Delete, "/v1/channels/{id}/messages/{mid}", 109u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/messages/{mid}/revisions", 110u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/messages/{mid}/reactions", 111u32)?
+        b.add(http.Method.Put, "/v1/channels/{id}/messages/{mid}/reactions/{emoji}", 112u32)?
+        b.add(http.Method.Delete, "/v1/channels/{id}/messages/{mid}/reactions/{emoji}", 113u32)?
+        b.add(http.Method.Put, "/v1/channels/{id}/messages/{mid}/progress", 114u32)?
+        b.add(http.Method.Delete, "/v1/channels/{id}/messages/{mid}/progress", 115u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/messages/{mid}/progress/log", 116u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/pins", 117u32)?
+        b.add(http.Method.Put, "/v1/channels/{id}/pins", 118u32)?
+        b.add(http.Method.Put, "/v1/channels/{id}/pins/{mid}", 119u32)?
+        b.add(http.Method.Delete, "/v1/channels/{id}/pins/{mid}", 120u32)?
+        b.add(http.Method.Get, "/v1/messages/{id}/reactions", 121u32)?
+        b.add(http.Method.Put, "/v1/messages/{id}/reactions/{emoji}", 122u32)?
+        b.add(http.Method.Delete, "/v1/messages/{id}/reactions/{emoji}", 123u32)?
+        b.add(http.Method.Put, "/v1/messages/{id}/progress", 124u32)?
+        b.add(http.Method.Delete, "/v1/messages/{id}/progress", 125u32)?
+        b.add(http.Method.Post, "/v1/messages/{id}/progress/log", 126u32)?
+        b.add(http.Method.Get, "/v1/principals/{id}/profile", 127u32)?
+        b.add(http.Method.Get, "/v1/principals/{id}/avatar", 128u32)?
+        b.add(http.Method.Put, "/v1/principals/{id}/avatar", 129u32)?
+        b.add(http.Method.Delete, "/v1/principals/{id}/avatar", 130u32)?
+        b.add(http.Method.Put, "/v1/principals/{id}/pattern", 131u32)?
+        b.add(http.Method.Put, "/v1/channels/{id}/attachments/{upload_id}", 132u32)?
+        b.add(http.Method.Get, "/v1/attachments/{id}", 133u32)?
+        b.add(http.Method.Get, "/v1/attachments/{id}/info", 134u32)?
+        let _ = methods
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is Option.Some(res) { return to_http_response(board.model.Response { status: 404, content_type: "application/json", body: "{\"error_code\":\"not_found\",\"message\":\"no such route\"}", headers_json: "{}" }) }
+        let method = http.method_name(req.method())
+        let path = std.bytes.to_str(req.path()) ?? ""
+        let query = std.bytes.to_str(req.query()) ?? ""
+        let body = std.bytes.to_str(req.body_bytes()) ?? ""
+        let hdrs = "{\"Idempotency-Key\":${json_escape(req.header("Idempotency-Key") ?? "")},\"Authorization\":${json_escape(req.header("Authorization") ?? "")},\"X-Msgboard-Token\":${json_escape(req.header("X-Msgboard-Token") ?? "")},\"Range\":${json_escape(req.header("Range") ?? "")},\"X-Filename\":${json_escape(req.header("X-Filename") ?? "")},\"X-Checksum-Sha256\":${json_escape(req.header("X-Checksum-Sha256") ?? "")}}"
+        let at = try { now_iso()? } catch { _ => "1970-01-01T00:00:00Z" }
+        let breq = board.model.Request { method: method, path: path, query: query, headers_json: hdrs, body: body, token: "" }
+        let res: board.model.Response = try {
+            handle_with_state(breq, "", at, state)?
+        } catch {
+            board.model.Error.Invalid { code, message } => err_json(400, code.clone(), message.clone()),
+            board.model.Error.Unauthorized => err_json(401, "unauthorized", "invalid or missing token"),
+            board.model.Error.Forbidden => err_json(403, "forbidden", "forbidden"),
+            board.model.Error.NotFound => err_json(404, "not_found", "not found"),
+            board.model.Error.Conflict { code } => err_json(409, code.clone(), code.clone()),
+            board.model.Error.TooLarge => err_json(413, "too_large", "body too large"),
+            board.model.Error.TooMany => err_json(429, "too_many", "too many requests"),
+            board.model.Error.Retired { recipient } => err_json(409, "COORDINATION_RECIPIENT_RETIRED", "recipient retired: ${recipient}"),
+            board.model.Error.RevisionConflict { expected, actual } => err_json(409, "WORKFLOW_CHECKPOINT_REVISION_CONFLICT", "expected ${expected} got ${actual}"),
+            _ => err_json(500, "internal", "internal error"),
+        }
+        to_http_response(res)
+    }
+}
+
+pub layer BoardHttpApp: http.App needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } {
+    let state: ServerState = server_state_new()
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: Vec<http.Method> = [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Delete, http.Method.Patch]
+        b.add(http.Method.Get, "/", 0u32)?
+        b.add(http.Method.Get, "/v1/health", 1u32)?
+        b.add(http.Method.Get, "/v1/ready", 2u32)?
+        b.add(http.Method.Get, "/agents", 3u32)?
+        b.add(http.Method.Get, "/v1/guide", 4u32)?
+        b.add(http.Method.Get, "/manifest.webmanifest", 5u32)?
+        b.add(http.Method.Get, "/v1/me", 6u32)?
+        b.add(http.Method.Get, "/v1/channels", 7u32)?
+        b.add(http.Method.Get, "/v1/channels/{id}/messages", 8u32)?
+        b.add(http.Method.Post, "/v1/channels/{id}/messages", 9u32)?
+        b.add(http.Method.Get, "/v1/metrics", 10u32)?
+        b.add(http.Method.Get, "/v1/activity", 11u32)?
+        b.add(http.Method.Get, "/v1/bus/post", 12u32)?
+        b.add(http.Method.Post, "/v1/bus/post", 13u32)?
+        b.add(http.Method.Get, "/v1/bus/read", 14u32)?
+        b.add(http.Method.Post, "/v1/bus/read", 15u32)?
+        b.add(http.Method.Get, "/v1/bus/ack", 16u32)?
+        b.add(http.Method.Post, "/v1/bus/ack", 17u32)?
+        b.add(http.Method.Get, "/v1/bus/status", 18u32)?
+        b.add(http.Method.Post, "/v1/bus/status", 19u32)?
+        b.add(http.Method.Get, "/v1/bus/asks", 20u32)?
+        b.add(http.Method.Post, "/v1/bus/asks", 21u32)?
+        b.add(http.Method.Get, "/v1/bus/consume", 22u32)?
+        b.add(http.Method.Post, "/v1/bus/consume", 23u32)?
+        b.add(http.Method.Get, "/v1/bus/checkpoint", 24u32)?
+        b.add(http.Method.Post, "/v1/bus/checkpoint", 25u32)?
+        b.add(http.Method.Get, "/v1/storage/*path", 26u32)?
+        b.add(http.Method.Put, "/v1/storage/*path", 27u32)?
+        b.add(http.Method.Delete, "/v1/storage/*path", 28u32)?
+        b.add(http.Method.Get, "/v1/downloads/*path", 29u32)?
+        let _ = methods
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is Option.Some(res) { return to_http_response(board.model.Response { status: 404, content_type: "application/json", body: "{\"error_code\":\"not_found\",\"message\":\"no such route\"}", headers_json: "{}" }) }
+        let method = http.method_name(req.method())
+        let path = std.bytes.to_str(req.path()) ?? ""
+        let query = std.bytes.to_str(req.query()) ?? ""
+        let body = std.bytes.to_str(req.body_bytes()) ?? ""
+        let hdrs = "{\"Idempotency-Key\":${json_escape(req.header("Idempotency-Key") ?? "")},\"Authorization\":${json_escape(req.header("Authorization") ?? "")},\"X-Msgboard-Token\":${json_escape(req.header("X-Msgboard-Token") ?? "")},\"Range\":${json_escape(req.header("Range") ?? "")},\"X-Filename\":${json_escape(req.header("X-Filename") ?? "")},\"X-Checksum-Sha256\":${json_escape(req.header("X-Checksum-Sha256") ?? "")}}"
+        let at = try { now_iso()? } catch { _ => "1970-01-01T00:00:00Z" }
+        let breq = board.model.Request { method: method, path: path, query: query, headers_json: hdrs, body: body, token: "" }
+        let res: board.model.Response = try {
+            handle_with_state(breq, "", at, state)?
+        } catch {
+            board.model.Error.Invalid { code, message } => err_json(400, code.clone(), message.clone()),
+            board.model.Error.Unauthorized => err_json(401, "unauthorized", "invalid or missing token"),
+            board.model.Error.Forbidden => err_json(403, "forbidden", "forbidden"),
+            board.model.Error.NotFound => err_json(404, "not_found", "not found"),
+            board.model.Error.Conflict { code } => err_json(409, code.clone(), code.clone()),
+            board.model.Error.TooLarge => err_json(413, "too_large", "body too large"),
+            board.model.Error.TooMany => err_json(429, "too_many", "too many requests"),
+            board.model.Error.Retired { recipient } => err_json(409, "COORDINATION_RECIPIENT_RETIRED", "recipient retired: ${recipient}"),
+            board.model.Error.RevisionConflict { expected, actual } => err_json(409, "WORKFLOW_CHECKPOINT_REVISION_CONFLICT", "expected ${expected} got ${actual}"),
+            _ => err_json(500, "internal", "internal error"),
+        }
+        to_http_response(res)
+    }
+}
+
+pub fn to_http_response(r: board.model.Response) -> http.Response {
+    let base = match r.body_bytes {
+        Option.Some(b) => http.Response.bytes(r.status, b.clone()).with_content_type(r.content_type.clone()),
+        Option.None => http.Response.text(r.status, r.body.clone()).with_content_type(r.content_type.clone()),
+    }
+    let out1 = if r.headers_json.contains("\"Idempotent-Replayed\"") {
+        base.with_header("Idempotent-Replayed", "true")
+    } else { base }
+    let out2 = if r.headers_json.contains("\"Retry-After\":\"1\"") {
+        out1.with_header("Retry-After", "1")
+    } else { out1 }
+    let out3 = if r.headers_json.contains("\"WWW-Authenticate\"") {
+        out2.with_header("WWW-Authenticate", "Bearer")
+    } else { out2 }
+    if r.headers_json.contains("\"X-Content-Type-Options\"") {
+        out3.with_header("X-Content-Type-Options", "nosniff")
+    } else { out3 }
+}
