@@ -216,6 +216,21 @@ test "http/bus-ack: first wins, duplicate note ignored, wrong status refused" {
     }
 }
 
+test "bus/wire-status-old-shape: status emits legacy keys and recipient tracking" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let empty = board.http.route_bus_status("", "", "2026-01-01T00:00:01Z")?
+            assert empty.status == 200
+            let expected = "{\"schema_version\":\"AGENT_COORDINATION_STATUS_V1\",\"total_messages\":0,\"unacknowledged_messages\":0,\"unacked_actionable\":0,\"unacked_stale\":0,\"unacked_by_recipient\":{},\"backlog\":{\"counts\":{\"unreviewed\":0,\"consumer_declined\":0,\"admitted_requests\":0},\"by_recipient\":{},\"by_kind\":{},\"classification\":\"consumer_disposition_v2\",\"semantics\":\"Unacknowledged audit rows, not task state. Only an ACK resolves a message. unreviewed: no consumer decision recorded. consumer_declined: the consumer ignored or rejected it, so any ask in it is unanswered. admitted_requests: JOB_REQUESTs with a job, not necessarily complete. Categories never authorize ACKs.\"},\"routing\":{\"routed_to_owner\":0,\"consumed_by_router\":0,\"pending_handoffs\":0},\"dispositions\":{},\"consumer_cursors\":[],\"consumers\":[],\"warnings\":[],\"lag_threshold_messages\":50,\"heartbeat_stale_seconds\":3600,\"latest_sequence\":0,\"healthy\":true}"
+            assert empty.body == expected
+            let scoped = board.http.route_bus_status("recipient=bob", "", "2026-01-01T00:00:01Z")?
+            assert scoped.body.contains("\"recipient_tracking\":{\"recipient\":\"bob\",\"consumer_cursor\":null,\"read_tracking\":\"NONE\",\"acked_messages\":0,\"max_acked_sequence\":null,\"unacked_below_high_water\":0,\"last_ack_at\":null,\"last_sent_sequence\":null,\"last_poll_at\":\"unknown\",\"watcher_cursor\":\"unknown\",\"cursor_filter\":\"unknown\",\"waiting_since\":\"unknown\",\"backlog_since\":\"unknown\",\"last_wake_at\":\"unknown\"")
+            assert !empty.body.contains("\"now\"")
+        }
+    }
+}
+
 test "http/bus-status-asks: status body and asks pagination" {
     provide { std.sys.Host } {
         provide { sql.sqlite.Memory } {
@@ -224,7 +239,7 @@ test "http/bus-status-asks: status body and asks pagination" {
             let st = board.http.route_bus_status("recipient=bob", "", "2026-01-01T00:00:01Z")?
             assert st.status == 200
             assert st.body.contains("AGENT_COORDINATION_STATUS_V1")
-            assert st.body.contains("\"unacked\":1")
+            assert st.body.contains("\"unacknowledged_messages\":1")
             let asks = board.http.route_bus_asks("recipient=bob&limit=10", "", "2026-01-01T00:00:02Z")?
             assert asks.status == 200
             assert asks.body.contains("AGENT_COORDINATION_ASKS_V1")

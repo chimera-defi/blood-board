@@ -147,7 +147,7 @@ priv fn server_base_url(db: str) -> str needs { std.sys.Fs, std.sys.Env } {
     "http://127.0.0.1:${port}"
 }
 
-priv fn http_bus(db: str, method: str, path: str, body: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Net } {
+priv fn http_bus(db: str, method: str, path: str, body: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Net } fails { board.model.Error } {
     let base = server_base_url(db)
     if base.is_empty() { return Option.None }
     let token = {
@@ -189,7 +189,15 @@ priv fn http_bus(db: str, method: str, path: str, body: str) -> Option<str> need
     } catch { _ => false }
     if !ok_read { return Option.None }
     let resp = std.bytes.to_str(rx.view_of()) ?? ""
-    if !(resp.starts_with("HTTP/1.1 2") || resp.starts_with("HTTP/1.0 2")) { return Option.None }
+    if !(resp.starts_with("HTTP/1.1 2") || resp.starts_with("HTTP/1.0 2")) {
+        if resp.starts_with("HTTP/") {
+            let line = std.text.split(resp.clone(), "\r\n")[0].clone()
+            let words = std.text.split(line, " ")
+            let status = if words.len() > 1 { words[1].clone() } else { "error" }
+            fail board.model.Error.Invalid { code: "HTTP_${status}", message: "server returned HTTP ${status}" }
+        }
+        return Option.None
+    }
     let parts = std.text.split(resp, "\r\n\r\n")
     if parts.len() < 2 { return Option.None }
     let out = parts[1].clone()
@@ -257,16 +265,6 @@ pub fn post_json(o: board.model.BusPostOutcome) -> str {
 
 pub fn ack_json(o: board.model.AckOutcome) -> str {
     "{\"acknowledged\":${bool_json(o.acknowledged)},\"duplicate\":${bool_json(o.duplicate)},\"acknowledged_at\":${str_json(o.acknowledged_at)},\"note\":${str_json(o.stored_note)},\"stored_note\":${str_json(o.stored_note)},\"requested_note_ignored\":${bool_json(o.requested_note_ignored)}}"
-}
-
-pub fn read_page_json(p: board.model.ReadPage) -> str {
-    let items = "["
-    for i in 0..p.messages.len() {
-        if i > 0 { items.push(",") }
-        items.push(item_json(p.messages[i]))
-    }
-    items.push("]")
-    "{\"messages\":${items},\"next_sequence\":${p.next_sequence},\"next_after_sequence\":${p.next_after_sequence},\"has_more\":${bool_json(p.has_more)}}"
 }
 
 pub fn status_json(s: board.model.BusStatus) -> str {
@@ -399,8 +397,13 @@ pub fn cmd_post(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.
         let sender_for_wake = sender.clone()
         let input = board.model.PostInput { sender, key, recipient, task_id, kind, summary, evidence_json: evidence, wake_hint: wake, at }
         let dbp = match std.sys.Env.var("BOARD_DB") { .Some(v) => v, .None => "" }
-        match http_bus(current_db_path()?, "POST", "/v1/bus/post", post_input_json(input)) {
-            .Some(v) => v,
+        match http_bus(current_db_path()?, "POST", "/v1/bus/post", post_input_json(input))? {
+            .Some(v) => {
+                if !v.contains("\"duplicate\":true") {
+                    let _ = try { wake_hint(dbp, sender_for_wake, wake)?; true } catch { _ => false }
+                }
+                v
+            },
             .None => {
                 let out = board.store_bus.post(input)?
                 if !out.duplicate {
@@ -452,8 +455,13 @@ pub fn cmd_post(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.
         let sender_for_wake = sender.clone()
         let input = board.model.PostInput { sender, key, recipient, task_id: "", kind, summary: mut_summary, evidence_json: add_reply_evidence(reply_to), wake_hint: true, at }
         let dbp = match std.sys.Env.var("BOARD_DB") { .Some(v) => v, .None => "" }
-        match http_bus(current_db_path()?, "POST", "/v1/bus/post", post_input_json(input)) {
-            .Some(v) => v,
+        match http_bus(current_db_path()?, "POST", "/v1/bus/post", post_input_json(input))? {
+            .Some(v) => {
+                if !v.contains("\"duplicate\":true") {
+                    let _ = try { wake_hint(dbp, sender_for_wake, true)?; true } catch { _ => false }
+                }
+                v
+            },
             .None => {
                 let out = board.store_bus.post(input)?
                 if !out.duplicate {
@@ -512,9 +520,9 @@ pub fn cmd_read(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.
     let ord = if order is board.model.Order.Desc { "desc" } else { "asc" }
     let inc = if include { "true" } else { "false" }
     let path = "/v1/bus/read?recipient=${recipient}&after=${after}&limit=${limit}&include_acknowledged=${inc}&order=${ord}&message_id=${message_id}&sequence=${sequence}"
-    match http_bus(current_db_path()?, "GET", path, "") {
+    match http_bus(current_db_path()?, "GET", path, "")? {
         .Some(v) => v,
-        .None => read_page_json(board.store_bus.read(q)?),
+        .None => board.bus_wire.read_page_json(board.store_bus.read(q)?),
     }
 }
 
@@ -530,7 +538,7 @@ pub fn cmd_ack(args: Vec<str>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys
     } else { a.pos[1].clone() }
     let note = if opt(a, "note") is .Some(_) { opt_or(a, "note", "") } else if !low && a.pos.len() > 2 { a.pos[2].clone() } else { "read" }
     let body = "{\"message_id\":${str_json(message_id)},\"recipient\":${str_json(recipient)},\"note\":${str_json(note)}}"
-    match http_bus(current_db_path()?, "POST", "/v1/bus/ack", body) {
+    match http_bus(current_db_path()?, "POST", "/v1/bus/ack", body)? {
         .Some(v) => v,
         .None => ack_json(board.store_bus.ack(message_id, recipient, note, now_iso())?),
     }
@@ -560,7 +568,7 @@ pub fn cmd_consume(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.s
     need_pos(a, 1, "bus consume NAME [LIMIT]")?
     let limit = if a.pos.len() > 1 { parse_i64_arg(a.pos[1], "limit")? } else { parse_i64_arg(opt_or(a, "limit", "100"), "limit")? }
     let path = "/v1/bus/consume?recipient=${a.pos[0]}&limit=${limit}"
-    match http_bus(current_db_path()?, "GET", path, "") {
+    match http_bus(current_db_path()?, "GET", path, "")? {
         .Some(v) => v,
         .None => {
             let b = board.store_bus.consume_batch(a.pos[0], limit)?
@@ -574,7 +582,7 @@ pub fn cmd_checkpoint(args: Vec<str>) -> str needs { std.sys.Clock, std.sys.Fs, 
     need_pos(a, 2, "bus checkpoint NAME SEQUENCE")?
     let seq = parse_i64_arg(a.pos[1], "sequence")?
     let body = "{\"recipient\":${str_json(a.pos[0])},\"sequence\":${seq}}"
-    match http_bus(current_db_path()?, "POST", "/v1/bus/checkpoint", body) {
+    match http_bus(current_db_path()?, "POST", "/v1/bus/checkpoint", body)? {
         .Some(v) => v,
         .None => {
             board.store_bus.checkpoint(a.pos[0], seq, now_iso())?
@@ -601,24 +609,20 @@ pub fn cmd_archive(args: Vec<str>) -> str needs { std.sys.Fs, sql.Db, sql.sqlite
 pub fn cmd_asks(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Net, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let a = parse_args(args)
     let recipient = if a.pos.len() > 0 { a.pos[0].clone() } else { opt_or(a, "recipient", "") }
-    if recipient.trim().is_empty() { fail invalid("recipient required") }
-    let limit = parse_i64_arg(opt_or(a, "limit", "100"), "limit")?
+    let limit = parse_i64_arg(opt_or(a, "limit", "20"), "limit")?
     let before = parse_i64_arg(opt_or(a, "before-sequence", opt_or(a, "before_sequence", "0")), "before-sequence")?
     let incr = has_flag(a, "include-resolved") || has_flag(a, "include_resolved")
     let path = "/v1/bus/asks?recipient=${recipient}&limit=${limit}&before_sequence=${before}&include_resolved=${bool_json(incr)}"
-    match http_bus(current_db_path()?, "GET", path, "") {
+    match http_bus(current_db_path()?, "GET", path, "")? {
         .Some(v) => v,
-        .None => {
-            let r = board.store_bus.unresolved_asks(recipient, limit, incr, before)?
-            "{\"schema_version\":${str_json(r.schema_version)},\"asks\":${r.asks},\"count\":${r.count},\"unresolved\":${r.unresolved},\"has_more\":${bool_json(r.has_more)},\"next_before_sequence\":${r.next_before_sequence},\"history_truncated\":${bool_json(r.history_truncated)}}"
-        },
+        .None => board.bus_wire.asks_report_json(board.bus_wire.unresolved_asks(recipient, limit, incr, before)?),
     }
 }
 
-pub fn cmd_status(args: Vec<str>) -> str needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+pub fn cmd_status(args: Vec<str>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let a = parse_args(args)
     let recipient = if a.pos.len() > 0 { a.pos[0].clone() } else { opt_or(a, "recipient", "") }
-    status_json(board.store_bus.status(recipient, now_iso())?)
+    status_json(board.bus_wire.status(recipient, now_iso())?)
 }
 
 priv fn one_line(text: str, max: u64) -> str {

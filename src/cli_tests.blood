@@ -9,7 +9,7 @@ test "cli/post-read-ack-json: low-level bus post, unread read, ack and error env
             assert posted.contains("\"recipient\":\"bob\"")
             let msg = sql.scalar<str>("SELECT message_id FROM coordination_messages WHERE sequence = 1", [])?
             let unread = board.cli.cmd_read(["--recipient", "bob"])?
-            assert unread.contains("\"messages\":[{\"sequence\":1")
+            assert unread.contains("\"messages\":[{\"message_id\":") && unread.contains("\"sequence\":1")
             assert unread.contains("\"acknowledged\":false")
             let acked = board.cli.cmd_ack(["--message-id", msg, "--recipient", "bob", "--note", "seen"])?
             assert acked.contains("\"acknowledged\":true")
@@ -20,6 +20,64 @@ test "cli/post-read-ack-json: low-level bus post, unread read, ack and error env
             } catch { _ => true }
             assert missing
             assert board.cli.error_json("E", "a \"quote\"").contains("a \\\"quote\\\"")
+        }
+    }
+}
+
+test "bus/wire-read-old-shape: read emits legacy keys, order and ack object" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let posted = board.cli.cmd_post(["--idempotency-key", "wr1", "--sender", "alice", "--recipient", "bob", "--kind", "question", "--summary", "ask one", "--evidence-json", "[]"])?
+            let mid = sql.scalar<str>("SELECT message_id FROM coordination_messages WHERE sequence = 1", [])?
+            let unread = board.cli.cmd_read(["--recipient", "bob", "--limit", "50"])?
+            let expected = "{\"messages\":[{\"message_id\":\"${mid}\",\"sequence\":1,\"sender\":\"alice\",\"recipient\":\"bob\",\"task_id\":\"\",\"kind\":\"question\",\"summary\":\"ask one\",\"created_at\":${std.json.encode(sql.scalar<str>("SELECT created_at FROM coordination_messages WHERE sequence = 1", [])?)},\"evidence\":[],\"acknowledged\":false,\"backlog_category\":\"unreviewed\"}],\"order\":\"asc\",\"has_more\":false,\"next_sequence\":1,\"next_after_sequence\":1}"
+            assert unread == expected
+            let _ = sql.exec("INSERT INTO coordination_messages(sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at) VALUES(2, 'msg-bad-ev', 'wr2', 'alice', 'bob', '', 'note', 'bad evidence', 'not-json', 'd', '2026-01-01T00:00:01Z')", [])?
+            let malformed = board.cli.cmd_read(["--recipient", "bob", "--limit", "50"])?
+            assert malformed.contains("\"evidence\":null")
+            let _ = board.cli.cmd_ack(["--message-id", mid, "--recipient", "bob", "--note", "done"])?
+            let acked = board.cli.cmd_read(["--recipient", "bob", "--include-acknowledged"])?
+            assert acked.contains("\"acknowledged\":true")
+            assert acked.contains("\"ack\":{\"status\":\"ACKNOWLEDGED\",\"note\":\"done\",")
+            assert !acked.contains("\"idempotency_key\"")
+            assert !acked.contains("\"message_sha256\"")
+        }
+    }
+}
+
+test "bus/wire-asks-old-shape: asks emits legacy ask, job, result, ack and view" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let _ = board.cli.cmd_post(["--idempotency-key", "wa1", "--sender", "alice", "--recipient", "bob", "--kind", "question", "--summary", "ask one", "--evidence-json", "[]"])?
+            let mid = sql.scalar<str>("SELECT message_id FROM coordination_messages WHERE sequence = 1", [])?
+            let created = sql.scalar<str>("SELECT created_at FROM coordination_messages WHERE sequence = 1", [])?
+            let asks = board.cli.cmd_asks(["--recipient", "bob", "--limit", "20"])?
+            let expected = "{\"schema_version\":\"AGENT_COORDINATION_ASKS_V1\",\"asks\":[{\"ask\":{\"present\":true,\"sequence\":1,\"message_id\":\"${mid}\",\"sender\":\"alice\",\"recipient\":\"bob\",\"task_id\":\"unknown\",\"kind\":\"question\",\"created_at\":\"${created}\",\"summary\":\"ask one\"},\"answer\":{\"present\":false,\"sequence\":\"unknown\",\"message_id\":\"unknown\",\"sender\":\"unknown\",\"kind\":\"unknown\",\"summary\":\"unknown\"},\"job\":{\"present\":false,\"task_id\":\"unknown\",\"run_id\":\"unknown\",\"status\":\"unknown\"},\"result\":{\"present\":false,\"status\":\"unknown\",\"exit_code\":\"unknown\",\"verified\":\"unknown\"},\"acknowledged\":false,\"ack\":{\"present\":false,\"status\":\"unknown\",\"note\":\"unknown\",\"acknowledged_at\":\"unknown\"},\"resolution\":\"OPEN\"}],\"count\":1,\"unresolved\":1,\"has_more\":false,\"next_before_sequence\":null,\"history_truncated\":false,\"view\":\"unresolved_asks\"}"
+            assert asks == expected
+        }
+    }
+}
+
+test "bus/wire-global-asks-old-shape: asks without recipient returns all recipients and pagination" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let _ = board.cli.cmd_post(["--idempotency-key", "wg1", "--sender", "alice", "--recipient", "bob", "--kind", "question", "--summary", "ask bob", "--evidence-json", "[]"])?
+            let _ = board.cli.cmd_post(["--idempotency-key", "wg2", "--sender", "alice", "--recipient", "carol", "--kind", "question", "--summary", "ask carol", "--evidence-json", "[]"])?
+            let cli = board.cli.cmd_asks(["--limit", "20"])?
+            assert cli.contains("\"count\":2")
+            assert cli.contains("\"recipient\":\"bob\"")
+            assert cli.contains("\"recipient\":\"carol\"")
+            assert cli.contains("\"view\":\"unresolved_asks\"")
+            let http = board.http.route_bus_asks("limit=20", "", "2026-01-01T00:00:01Z")?
+            assert http.status == 200
+            assert http.body == cli
+            let page = board.http.route_bus_asks("limit=1", "", "2026-01-01T00:00:01Z")?
+            assert page.body.contains("\"has_more\":true")
+            assert page.body.contains("\"next_before_sequence\":2")
+            assert page.body.contains("\"count\":1")
         }
     }
 }
@@ -196,6 +254,43 @@ test "cli/binary-board-verbs: init, backup, restore, rotate, demo and deploy-spa
             _ => true,
         }
         assert failed
+    }
+}
+
+
+test "cli/http-bus-503: server error fails instead of falling back direct" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("board-cli-503")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.write_text("${t.path()}/server.port", "${port}\n")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+                board.schema.ensure_schema()?
+                let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "seed", recipient: "bob", task_id: "", kind: "note", summary: "direct row", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+                scope {
+                    let srv = fork {
+                        let conn = std.sys.Net.accept(listener)?
+                        defer { std.sys.Net.close(move conn) ?? () }
+                        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        let _ = std.sys.Net.recv_upto(conn, mut rx, 4096)?
+                        let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nConnection: close\r\n\r\n{\"error_code\":\"overloaded\",\"message\":\"shed\"}"
+                        std.sys.Net.send(conn, std.bytes.of_str(resp))?
+                        true
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let failed = try {
+                        let _ = board.cli.cmd_read(["--recipient", "bob"])?
+                        false
+                    } catch { _ => true }
+                    assert failed
+                    assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages", [])? == 1
+                }
+            }
+        }
     }
 }
 
@@ -748,8 +843,8 @@ test "bus/T23-wire-contract: HTTP checkpoint conflict and stable schema versions
             let stale = board.http.handle(board.model.Request { method: "POST".clone(), path: "/v1/bus/checkpoint".clone(), query: "".clone(), headers_json: hdrs, body: "{\"campaign\":\"c\",\"actor\":\"tester\",\"expected_revision\":0,\"body\":\"two\"}".clone(), token: "".clone() }, "", "2026-01-01T00:00:01Z")?
             assert stale.status == 409
             assert stale.body.contains("WORKFLOW_CHECKPOINT_REVISION_CONFLICT")
-            assert board.store_bus.status("", "2026-01-01T00:00:02Z")?.body.contains("\"schema_version\":\"AGENT_COORDINATION_STATUS_V1\"")
-            assert board.store_bus.unresolved_asks("bob", 10, false, 0)?.schema_version == "AGENT_COORDINATION_ASKS_V1"
+            assert board.bus_wire.status("", "2026-01-01T00:00:02Z")?.body.contains("\"schema_version\":\"AGENT_COORDINATION_STATUS_V1\"")
+            assert board.bus_wire.unresolved_asks("bob", 10, false, 0)?.schema_version == "AGENT_COORDINATION_ASKS_V1"
         }
     }
 }

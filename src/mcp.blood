@@ -212,7 +212,7 @@ pub fn tool_read(args_json: str, schema_version: str) -> str needs { sql.Db, sql
         recipient: args.recipient, after_sequence: after, limit, include_acknowledged: args.include_acknowledged,
         order, message_id, sequence,
     })?
-    with_schema(board.cli.read_page_json(page), schema_version)
+    with_schema(board.bus_wire.read_page_json(page), schema_version)
 }
 
 priv fn ack_match_json(o: board.model.AckMatchOutcome) -> str {
@@ -266,7 +266,7 @@ pub fn tool_ack(args_json: str, schema_version: str) -> str needs { std.sys.Cloc
     with_schema("{\"acks\":${acks},\"acknowledged\":${batch.acknowledged},\"duplicates\":${batch.duplicates}}", schema_version)
 }
 
-pub fn tool_status(args_json: str, schema_version: str) -> str needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+pub fn tool_status(args_json: str, schema_version: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     if schema_version != "AGENT_COORDINATION_STATUS_V1" { fail invalid("unsupported status schema_version") }
     let args = try {
         std.json.decode<StatusArgs>(args_json)?
@@ -276,7 +276,7 @@ pub fn tool_status(args_json: str, schema_version: str) -> str needs { std.sys.C
     let recipient = args.recipient ?? ""
     if recipient.len() > 64 { fail invalid("recipient outside schema bounds") }
     // status() already emits the schema in its body; return it unchanged as the tool payload.
-    board.cli.status_json(board.store_bus.status(recipient, now_iso())?)
+    board.cli.status_json(board.bus_wire.status(recipient, now_iso())?)
 }
 
 pub fn validate_args(tool: str, args_json: str) -> board.model.Verdict {
@@ -321,7 +321,7 @@ priv fn write_allowed(profile: str) -> bool {
     !(profile == "read_only" || profile == "read-only" || profile == "readonly")
 }
 
-pub fn run_server(profile: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error, mcp.stdio.Error } {
+pub fn run_server(profile: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error, mcp.stdio.Error } {
     let cat = catalog()?
     let session = try {
         mcp.Session.new(mcp.Session.Config.new("board-core", "0.1.0"), move cat)?

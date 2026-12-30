@@ -286,6 +286,7 @@ pub struct ReadQuery {
 
 pub struct ReadPage {
     pub messages: Vec<Item<BusMessage>>,
+    pub order: str,
     pub next_sequence: i64,
     pub next_after_sequence: i64,
     pub has_more: bool,
