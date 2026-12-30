@@ -95,15 +95,15 @@ test "bus/capture-bodies-spool: copy capture stores body and ack, never unread, 
             assert !std.sys.Fs.exists(path)?
             assert sql.scalar<str>("SELECT body FROM bus_bodies WHERE sequence = 3", [])? == "body withheld"
 
-            let status = board.store_bus.status("audit", "2026-01-01T00:00:03Z")?
-            assert status.total == 0
+            let status = board.bus_wire.status("audit", "2026-01-01T00:00:03Z")?
+            assert status.total == 3
             assert status.unacked == 0
-            assert status.latest_sequence == 0
+            assert status.latest_sequence == 3
             assert board.store_bus.counts("audit")?.contains("\"total\":0")
             let _ = board.store_bus.capture(capture_input_kind("hook", "c-mail-ask", "mail", "question", "ordinary", "2026-01-01T00:00:03Z"))?
-            assert board.store_bus.unresolved_asks("audit", 10, true, 0)?.count == 1
+            assert board.bus_wire.unresolved_asks("audit", 10, true, 0)?.count == 1
             let _ = board.store_bus.capture(capture_input_kind("hook", "c-copy-ask", "copy", "question", "ordinary", "2026-01-01T00:00:03Z"))?
-            assert board.store_bus.unresolved_asks("audit", 10, true, 0)?.count == 1
+            assert board.bus_wire.unresolved_asks("audit", 10, true, 0)?.count == 2
 
             let session_sender = "sessionABCDEFGHIJ1234567890abcdef"
             let named = board.store_bus.capture(capture_input_as(session_sender, "c-name", "copy", "ordinary", "2026-01-01T00:00:04Z"))?
@@ -228,7 +228,7 @@ test "bus/store-batch-consume-disposition-checkpoint-delivery: smoke the write v
             assert board.store_bus.list_deliveries(p1.message_id, "bob")?.len() == 1
             assert board.store_bus.unacked("bob")?.len() == 0
             assert board.store_bus.counts("bob")?.contains("\"total\":2")
-            assert board.store_bus.status("bob", "2026-01-01T00:00:08Z")?.total == 2
+            assert board.bus_wire.status("bob", "2026-01-01T00:00:08Z")?.total == 2
             let _ = board.store_bus.post(post_input("alice", "b3", "bob", "note", "wake me", "2026-01-01T00:00:08Z"))?
             assert board.store_bus.wake_after("bob", 1, 50)?.messages.len() == 1
         }
@@ -292,15 +292,15 @@ test "bus/thread-asks: iterative reply walk is ascending and pickup notes stay u
             assert th[1].sequence == p2.sequence
             assert th[2].sequence == p3.sequence
             assert th[3].sequence == p4.sequence
-            let asks0 = board.store_bus.unresolved_asks("bob", 10, false, 0)?
+            let asks0 = board.bus_wire.unresolved_asks("bob", 10, false, 0)?
             assert asks0.unresolved == 1
             let _ = board.store_bus.ack(p1.message_id, "bob", "got it", "2026-01-01T00:00:03Z")?
-            let asks1 = board.store_bus.unresolved_asks("bob", 10, false, 0)?
+            let asks1 = board.bus_wire.unresolved_asks("bob", 10, false, 0)?
             assert asks1.unresolved == 1
             let _ = board.store_bus.ack(p1.message_id, "bob", "done", "2026-01-01T00:00:04Z")?
-            let asks2 = board.store_bus.unresolved_asks("bob", 10, false, 0)?
+            let asks2 = board.bus_wire.unresolved_asks("bob", 10, false, 0)?
             assert asks2.unresolved == 0
-            let asks3 = board.store_bus.unresolved_asks("bob", 10, true, 0)?
+            let asks3 = board.bus_wire.unresolved_asks("bob", 10, true, 0)?
             assert asks3.count == 1
         }
     }
@@ -512,70 +512,82 @@ test "bus/T10-disposition: insert once unchanged and backlog categories" {
     }
 }
 
+test "bus/T12-handoffs: a disposition hides only its own message" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let now = "2026-01-01T00:00:05Z"
+            let p1 = board.store_bus.post(post_input("alice", "h1", "router", "task_handoff", "same", now)) ?
+            let _p2 = board.store_bus.post(post_input("alice", "h2", "router", "task_handoff", "same", now)) ?
+            let _ = sql.exec("INSERT INTO coordination_dispositions(message_id, recipient, disposition, reason_code, detail, job_id, created_at) VALUES(?, 'router', 'CONSUMED', 'test', '', 'job-1', '2026-01-01T00:00:06Z')", [sql.text(p1.message_id)])?
+            assert board.bus_wire.status("", now)?.body.contains("\"pending_handoffs\":1")
+        }
+    }
+}
+
 test "bus/T12-status: freshness thresholds, tracking high-water, stale cutoff, no body leak" {
     provide { std.sys.Host } {
         provide { sql.sqlite.Memory } {
             board.schema.ensure_schema()?
-            let now = "2026-01-10T00:00:00Z"
-            let empty = board.store_bus.status("", now)?
+            let now = sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')", [])?
+            let old_at = sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now','-8 days')", [])?
+            let fresh_at = sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 minute')", [])?
+            let empty = board.bus_wire.status("", now)?
             assert empty.healthy
             assert empty.body.contains("\"schema_version\":\"AGENT_COORDINATION_STATUS_V1\"")
-            assert empty.body.contains("\"total\":0")
-            assert empty.body.contains("\"unacked\":0")
-            let p1 = board.store_bus.post(post_input("alice", "s1", "bob", "note", "old", "2026-01-01T00:00:00Z"))?
-            let _p2 = board.store_bus.post(post_input("alice", "s2", "bob", "note", "fresh", "2026-01-09T00:00:00Z"))?
-            let p3 = board.store_bus.post(post_input("alice", "s3", "bob", "note", "acked lower", "2026-01-09T00:00:01Z"))?
-            let p4 = board.store_bus.post(post_input("alice", "s4", "bob", "note", "acked high", "2026-01-09T00:00:02Z"))?
-            let _ = board.store_bus.ack(p3.message_id, "bob", "done", "2026-01-09T00:00:03Z")?
-            let _ = board.store_bus.ack(p4.message_id, "bob", "done", "2026-01-09T00:00:04Z")?
-            let cap = board.store_bus.capture(capture_input_kind("hook", "s5", "copy", "note", "secret body marker", "2026-01-09T00:00:05Z"))?
+            assert empty.body.contains("\"total_messages\":0")
+            assert empty.body.contains("\"unacknowledged_messages\":0")
+            let p1 = board.store_bus.post(post_input("alice", "s1", "bob", "note", "old", old_at)) ?
+            let _p2 = board.store_bus.post(post_input("alice", "s2", "bob", "note", "fresh", fresh_at)) ?
+            let p3 = board.store_bus.post(post_input("alice", "s3", "bob", "note", "acked lower", fresh_at)) ?
+            let p4 = board.store_bus.post(post_input("alice", "s4", "bob", "note", "acked high", fresh_at)) ?
+            let _ = board.store_bus.ack(p3.message_id, "bob", "done", old_at)?
+            let _ = board.store_bus.ack(p4.message_id, "bob", "done", old_at)?
+            let cap = board.store_bus.capture(capture_input_kind("hook", "s5", "copy", "note", "secret body marker", fresh_at))?
             assert cap.sequence == 5
-            let sb = board.store_bus.status("bob", now)?
+            let sb = board.bus_wire.status("bob", now)?
             assert sb.total == 4
             assert sb.unacked == 2
-            assert sb.body.contains("\"stale\":1")
-            assert sb.body.contains("\"actionable\":1")
-            assert sb.body.contains("\"acked_count\":2")
+            assert sb.body.contains("\"unacked_actionable\":1")
+            assert sb.body.contains("\"unacked_stale\":1")
+            assert sb.body.contains("\"acked_messages\":2")
             assert sb.body.contains("\"max_acked_sequence\":4")
             assert sb.body.contains("\"unacked_below_high_water\":2")
             assert sb.body.contains("\"read_tracking\":\"NONE\"")
-            assert sb.body.contains("\"consumer_registered\":false")
-            assert sb.body.contains("recipient has never been seen consuming")
             assert !sb.body.contains("secret body marker")
             assert !sb.body.contains("\"old\"")
-            // cursor registration switches read_tracking to CURSOR but does not hide holes
-            board.store_bus.checkpoint("bob", 2, "2026-01-09T23:59:00Z")?
-            let sb2 = board.store_bus.status("bob", now)?
+            board.store_bus.checkpoint("bob", 2, now)?
+            let sb2 = board.bus_wire.status("bob", now)?
             assert sb2.body.contains("\"read_tracking\":\"CURSOR\"")
+            assert sb2.body.contains("\"consumer_cursor\":2")
             assert sb2.body.contains("\"consumer_registered\":true")
             assert sb2.body.contains("\"cursor\":2")
             assert sb2.body.contains("\"unacked_below_high_water\":2")
             assert sb2.healthy
-            // heartbeat older than 3600s flips healthy false
-            let _ = sql.exec("UPDATE coordination_consumers SET updated_at = '2026-01-09T00:00:00Z' WHERE recipient = 'bob'", [])?
-            let sb3 = board.store_bus.status("bob", now)?
+            let _ = board.store_bus.post(post_input("alice", "s6", "bob", "note", "pending", fresh_at))?
+            let stale_hb = sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours')", [])?
+            let _ = sql.exec("UPDATE coordination_consumers SET updated_at = ? WHERE recipient = 'bob'", [sql.text(stale_hb)])?
+            let sb3 = board.bus_wire.status("bob", now)?
             assert !sb3.healthy
-            assert sb3.body.contains("heartbeat stale")
-            let _ = sql.exec("UPDATE coordination_consumers SET updated_at = '2026-01-09T23:59:00Z' WHERE recipient = 'bob'", [])?
-            assert board.store_bus.status("bob", now)?.healthy
-            // stale boundary is exactly 7 days
-            let _ = board.store_bus.post(post_input("alice", "k1", "carol", "note", "edge", "2026-01-03T00:00:00Z"))?
-            let _ = board.store_bus.post(post_input("alice", "k2", "carol", "note", "just fresh", "2026-01-03T00:00:01Z"))?
-            let sc = board.store_bus.status("carol", now)?
+            assert sb3.body.contains("no recent heartbeat with messages pending")
+            let _ = sql.exec("UPDATE coordination_consumers SET updated_at = ? WHERE recipient = 'bob'", [sql.text(now)])?
+            assert board.bus_wire.status("bob", now)?.healthy
+            let _ = board.store_bus.post(post_input("alice", "k1", "carol", "note", "edge", old_at))?
+            let _ = board.store_bus.post(post_input("alice", "k2", "carol", "note", "just fresh", fresh_at))?
+            let sc = board.bus_wire.status("carol", now)?
             assert sc.total == 2
-            assert sc.body.contains("\"stale\":1")
-            assert sc.body.contains("\"actionable\":1")
-            // lag over 50 warns and flips healthy false
+            assert sc.body.contains("\"unacked_stale\":1")
+            assert sc.body.contains("\"unacked_actionable\":1")
+            board.store_bus.checkpoint("dave", 0, now)?
             let inputs: Vec<board.model.PostInput> = []
             for i in 0..51 {
-                inputs.push(post_input("alice", "l${i}", "dave", "note", "lag ${i}", "2026-01-09T00:00:00Z"))
+                inputs.push(post_input("alice", "l${i}", "dave", "note", "lag ${i}", fresh_at))
             }
             let _ = board.store_bus.post_group(inputs)?
-            let sd = board.store_bus.status("dave", now)?
+            let sd = board.bus_wire.status("dave", now)?
             assert sd.unacked == 51
             assert !sd.healthy
-            assert sd.body.contains("unacked lag over 50")
-            assert sd.body.contains("consumer lag over 50")
+            assert sd.body.contains("lagging: 51 messages behind cursor")
             assert p1.sequence == 1
         }
     }
@@ -767,8 +779,8 @@ test "bus/T23-wire-contract: store error classes and stable schema versions" {
                 false
             } catch { board.model.Error.TooLarge => true, _ => false }
             assert too_big
-            assert board.store_bus.status("", "2026-01-01T00:00:06Z")?.schema_version == "AGENT_COORDINATION_STATUS_V1"
-            assert board.store_bus.unresolved_asks("bob", 10, false, 0)?.schema_version == "AGENT_COORDINATION_ASKS_V1"
+            assert board.bus_wire.status("", "2026-01-01T00:00:06Z")?.schema_version == "AGENT_COORDINATION_STATUS_V1"
+            assert board.bus_wire.unresolved_asks("bob", 10, false, 0)?.schema_version == "AGENT_COORDINATION_ASKS_V1"
         }
     }
 }

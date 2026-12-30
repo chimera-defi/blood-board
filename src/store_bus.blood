@@ -268,9 +268,9 @@ priv fn page_from_rows(mut rows: Vec<BusMessageRow>, limit: i64, cursor: i64, de
         items.push(item_for(move m)?)
     }
     if items.len() == 0 {
-        board.model.ReadPage { messages: items, next_sequence: cursor, next_after_sequence: cursor, has_more: false }
+        board.model.ReadPage { messages: items, order: if desc { "desc" } else { "asc" }, next_sequence: cursor, next_after_sequence: cursor, has_more: false }
     } else {
-        board.model.ReadPage { messages: items, next_sequence: highest, next_after_sequence: if desc { lowest } else { highest }, has_more: has_more }
+        board.model.ReadPage { messages: items, order: if desc { "desc" } else { "asc" }, next_sequence: highest, next_after_sequence: if desc { lowest } else { highest }, has_more: has_more }
     }
 }
 
@@ -931,7 +931,7 @@ pub fn read(query: board.model.ReadQuery) -> board.model.ReadPage needs { sql.Db
                 let seq = r.sequence
                 let m = message_from_row(r)?
                 let item = item_for(move m)?
-                board.model.ReadPage { messages: [item], next_sequence: seq, next_after_sequence: seq, has_more: false }
+                board.model.ReadPage { messages: [item], order: "lookup", next_sequence: seq, next_after_sequence: seq, has_more: false }
             },
             Option.None => fail board.model.Error.NotFound,
         }
@@ -1142,227 +1142,6 @@ pub fn record_disposition(message_id: str, recipient: str, disposition: str, rea
             },
         }
     })?
-}
-
-pub fn unresolved_asks(recipient: str, limit: i64, include_resolved: bool, before_sequence: i64) -> board.model.AsksReport needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    let lim = board.rules.clamp_bus_limit(limit)
-    let rows = sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE recipient = ? AND class = 'mail' AND (? = 0 OR sequence < ?) ORDER BY sequence DESC LIMIT ?", [sql.text(recipient), sql.int(before_sequence), sql.int(before_sequence), sql.int(1000)])?
-    let asks_json = "["
-    let count: i64 = 0
-    let unresolved: i64 = 0
-    let next_before: i64 = 0
-    let kept: u64 = 0
-    let truncated = rows.len() >= 1000
-    for r in rows {
-        if board.rules.kind_class(r.kind) != "ASK" { continue }
-        let ack = sql.query_opt<AckRow>("SELECT message_id, recipient, status, note, acknowledged_at, job_id FROM coordination_acks WHERE message_id = ? AND recipient = ? LIMIT 1", [sql.text(r.message_id), sql.text(r.recipient)])?
-        let resolved = match ack {
-            Option.Some(a) => board.rules.ack_note_resolves(a.note),
-            Option.None => false,
-        }
-        if !include_resolved && resolved { continue }
-        count += 1
-        if !resolved { unresolved += 1 }
-        if kept < lim.to_u64() {
-            if kept > 0 { asks_json.push(",") }
-            asks_json.push("{\"sequence\":")
-            asks_json.push(std.text.show(r.sequence))
-            asks_json.push(",\"message_id\":")
-            asks_json.push(std.json.encode(r.message_id))
-            asks_json.push(",\"resolved\":")
-            asks_json.push(if resolved { "true" } else { "false" })
-            asks_json.push("}")
-            kept += 1
-        }
-        if next_before == 0 || r.sequence < next_before { next_before = r.sequence }
-    }
-    asks_json.push("]")
-    board.model.AsksReport { schema_version: "AGENT_COORDINATION_ASKS_V1", asks: asks_json, count: count, unresolved: unresolved, has_more: count.to_u64() > kept, next_before_sequence: next_before, history_truncated: truncated }
-}
-
-priv fn age_seconds(now: str, then: str) -> i64 needs { sql.Db } fails { sql.Error } {
-    if now.is_empty() || then.is_empty() { return 0 }
-    let age = sql.scalar_opt<i64>("SELECT CAST((julianday(?) - julianday(?)) * 86400 AS INTEGER)", [sql.text(now), sql.text(then)])?
-    match age {
-        Option.Some(v) => if v < 0 { 0 } else { v },
-        Option.None => 0,
-    }
-}
-
-priv fn status_cutoff(now: str, seconds: i64) -> str needs { sql.Db } fails { sql.Error } {
-    sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-' || ? || ' seconds')", [sql.text(now), sql.int(seconds)])?
-}
-
-priv fn freshness_json(recipient: str, now: str, stale_cutoff: str, heartbeat_cutoff: str) -> (str, bool) needs { sql.Db } fails { sql.Error } {
-    let consumer = sql.query_opt<NameCountRow>("SELECT recipient AS name, cursor AS n FROM coordination_consumers WHERE recipient = ?", [sql.text(recipient)])?
-    let registered = consumer is Option.Some(_)
-    let cursor: i64 = match consumer {
-        Option.Some(c) => c.n,
-        Option.None => 0,
-    }
-    let last_seen = match consumer {
-        Option.Some(_) => sql.scalar_opt<str>("SELECT updated_at FROM coordination_consumers WHERE recipient = ?", [sql.text(recipient)])? ?? "",
-        Option.None => "",
-    }
-    let pending = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE recipient = ? AND class = 'mail' AND sequence > ?", [sql.text(recipient), sql.int(cursor)])?
-    let unacked = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = ?", [sql.text(recipient)])?
-    let stale = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = ? AND m.created_at <= ?", [sql.text(recipient), sql.text(stale_cutoff)])?
-    let actionable = unacked - stale
-    let oldest = sql.scalar_opt<str>("SELECT MIN(m.created_at) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = ?", [sql.text(recipient)])? ?? ""
-    let age = age_seconds(now, oldest)?
-    let last_age = age_seconds(now, last_seen)?
-    let heartbeat_stale = registered && !last_seen.is_empty() && last_seen <= heartbeat_cutoff
-    let warnings: Vec<str> = []
-    let overdue = pending > board.model.LAG_WARN_ROWS
-    if overdue { warnings.push("consumer lag over 50") }
-    if heartbeat_stale { warnings.push("heartbeat stale") }
-    if !registered { warnings.push("recipient has never been seen consuming") }
-    let warn_json = "["
-    for i in 0..warnings.len() {
-        if i > 0 { warn_json.push(",") }
-        warn_json.push(std.json.encode(warnings[i]))
-    }
-    warn_json.push("]")
-    let stale_bool = if heartbeat_stale { "true" } else { "false" }
-    let reg_bool = if registered { "true" } else { "false" }
-    let text = "{\"recipient\":${std.json.encode(recipient)},\"consumer_registered\":${reg_bool},\"cursor\":${cursor},\"lag\":${pending},\"pending_after_cursor\":${pending},\"unacked\":${unacked},\"unacked_stale\":${stale},\"unacked_actionable\":${actionable},\"oldest_unacked_at\":${std.json.encode(oldest)},\"backlog_age_seconds\":${age},\"last_seen\":${std.json.encode(last_seen)},\"last_seen_age_seconds\":${last_age},\"stale\":${stale_bool},\"warnings\":${warn_json}}"
-    (text, heartbeat_stale || overdue)
-}
-
-pub fn status(recipient: str, now: str) -> board.model.BusStatus needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    let scoped = !recipient.is_empty()
-    let total = if scoped {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE recipient = ? AND class = 'mail'", [sql.text(recipient)])?
-    } else {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE class = 'mail'", [])?
-    }
-    let unacked_count = if scoped {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = ?", [sql.text(recipient)])?
-    } else {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked", [])?
-    }
-    let stale_cutoff = status_cutoff(now, board.model.STALE_AFTER_SECONDS)?
-    let heartbeat_cutoff = status_cutoff(now, board.model.HEARTBEAT_STALE_SECONDS)?
-    let stale_count = if scoped {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = ? AND m.created_at <= ?", [sql.text(recipient), sql.text(stale_cutoff)])?
-    } else {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE m.created_at <= ?", [sql.text(stale_cutoff)])?
-    }
-    let actionable = unacked_count - stale_count
-    let latest = if scoped {
-        sql.scalar_opt<i64>("SELECT MAX(sequence) FROM coordination_messages WHERE recipient = ? AND class = 'mail'", [sql.text(recipient)])? ?? 0
-    } else {
-        sql.scalar_opt<i64>("SELECT MAX(sequence) FROM coordination_messages WHERE class = 'mail'", [])? ?? 0
-    }
-    let warnings: Vec<str> = []
-    if unacked_count > board.model.LAG_WARN_ROWS { warnings.push("unacked lag over 50") }
-
-    // by recipient unacked counts
-    let by_rec_rows = if scoped {
-        sql.query_as<NameCountRow>("SELECT recipient AS name, COUNT(*) AS n FROM coordination_unacked WHERE recipient = ? GROUP BY recipient ORDER BY recipient", [sql.text(recipient)])?
-    } else {
-        sql.query_as<NameCountRow>("SELECT recipient AS name, COUNT(*) AS n FROM coordination_unacked GROUP BY recipient ORDER BY recipient", [])?
-    }
-    let by_rec = "{"
-    for i in 0..by_rec_rows.len() {
-        if i > 0 { by_rec.push(",") }
-        by_rec.push(std.json.encode(by_rec_rows[i].name))
-        by_rec.push(":")
-        by_rec.push(std.text.show(by_rec_rows[i].n))
-    }
-    by_rec.push("}")
-
-    // dispositions counts
-    let disp_rows = if scoped {
-        sql.query_as<NameCountRow>("SELECT disposition AS name, COUNT(*) AS n FROM coordination_dispositions WHERE recipient = ? GROUP BY disposition ORDER BY disposition", [sql.text(recipient)])?
-    } else {
-        sql.query_as<NameCountRow>("SELECT disposition AS name, COUNT(*) AS n FROM coordination_dispositions GROUP BY disposition ORDER BY disposition", [])?
-    }
-    let disp_json = "{"
-    for i in 0..disp_rows.len() {
-        if i > 0 { disp_json.push(",") }
-        disp_json.push(std.json.encode(disp_rows[i].name))
-        disp_json.push(":")
-        disp_json.push(std.text.show(disp_rows[i].n))
-    }
-    disp_json.push("}")
-    let routed_to_owner = sql.scalar_opt<i64>("SELECT COUNT(*) FROM coordination_dispositions WHERE disposition = 'ROUTED'", [])? ?? 0
-    let consumed_by_router = sql.scalar_opt<i64>("SELECT COUNT(*) FROM coordination_dispositions WHERE disposition = 'CONSUMED'", [])? ?? 0
-    let pending_handoffs = if scoped {
-        sql.scalar_opt<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = ? AND m.kind = 'JOB_REQUEST'", [sql.text(recipient)])? ?? 0
-    } else {
-        sql.scalar_opt<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE m.kind = 'JOB_REQUEST'", [])? ?? 0
-    }
-
-    // backlog classification counts
-    let acked_backlog = if scoped {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.recipient = ? AND m.class = 'mail'", [sql.text(recipient)])?
-    } else {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.class = 'mail'", [])?
-    }
-    let admitted = if scoped {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.recipient = ? AND m.class = 'mail' AND m.kind = 'JOB_REQUEST' AND d.disposition = 'CONSUMED' AND d.job_id != ''", [sql.text(recipient)])?
-    } else {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.class = 'mail' AND m.kind = 'JOB_REQUEST' AND d.disposition = 'CONSUMED' AND d.job_id != ''", [])?
-    }
-    let declined = if scoped {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.recipient = ? AND m.class = 'mail' AND d.disposition IN ('IGNORED','REJECTED')", [sql.text(recipient)])?
-    } else {
-        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.class = 'mail' AND d.disposition IN ('IGNORED','REJECTED')", [])?
-    }
-    let unreviewed = total - acked_backlog - admitted - declined
-    if unreviewed < 0 { unreviewed = 0 }
-
-    // consumer freshness list (registered consumers, plus requested recipient if unregistered)
-    let consumers: Vec<str> = []
-    let seen: Vec<str> = []
-    let consumer_rows = if scoped {
-        sql.query_as<NameCountRow>("SELECT recipient AS name, cursor AS n FROM coordination_consumers WHERE recipient = ? ORDER BY recipient", [sql.text(recipient)])?
-    } else {
-        sql.query_as<NameCountRow>("SELECT recipient AS name, cursor AS n FROM coordination_consumers ORDER BY recipient", [])?
-    }
-    for c in consumer_rows {
-        let (fj, unhealthy) = freshness_json(c.name, now, stale_cutoff, heartbeat_cutoff)?
-        consumers.push(fj)
-        seen.push(c.name.clone())
-        if unhealthy { warnings.push("consumer ${c.name} freshness warning") }
-    }
-    if scoped && !vec_has_str(seen, recipient) {
-        let (fj, _u) = freshness_json(recipient, now, stale_cutoff, heartbeat_cutoff)?
-        consumers.push(fj)
-    }
-    let consumers_json = "["
-    for i in 0..consumers.len() {
-        if i > 0 { consumers_json.push(",") }
-        consumers_json.push(consumers[i])
-    }
-    consumers_json.push("]")
-
-    // per-recipient tracking (high-water math ignores reads/cursors)
-    let tracking_json = if scoped {
-        let acked_count = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks a JOIN coordination_messages m ON m.message_id = a.message_id AND m.recipient = a.recipient WHERE a.recipient = ?", [sql.text(recipient)])?
-        let max_acked = sql.scalar_opt<i64>("SELECT MAX(m.sequence) FROM coordination_acks a JOIN coordination_messages m ON m.message_id = a.message_id AND m.recipient = a.recipient WHERE a.recipient = ?", [sql.text(recipient)])? ?? 0
-        let below = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked u WHERE u.recipient = ? AND u.sequence < ?", [sql.text(recipient), sql.int(max_acked)])?
-        let last_ack = sql.scalar_opt<str>("SELECT MAX(acknowledged_at) FROM coordination_acks WHERE recipient = ?", [sql.text(recipient)])? ?? ""
-        let last_sent = sql.scalar_opt<i64>("SELECT MAX(sequence) FROM coordination_messages WHERE recipient = ? AND class = 'mail'", [sql.text(recipient)])? ?? 0
-        let has_cursor = sql.scalar_opt<i64>("SELECT 1 FROM coordination_consumers WHERE recipient = ?", [sql.text(recipient)])?
-        let read_tracking = if has_cursor is Option.Some(_) { "CURSOR" } else { "NONE" }
-        "{\"recipient\":${std.json.encode(recipient)},\"acked_count\":${acked_count},\"max_acked_sequence\":${max_acked},\"unacked_below_high_water\":${below},\"last_ack_at\":${std.json.encode(last_ack)},\"last_sent_sequence\":${last_sent},\"read_tracking\":${std.json.encode(read_tracking)},\"watcher_poll_at\":\"\",\"watcher_wake_at\":\"\"}"
-    } else {
-        "null"
-    }
-
-    let healthy = warnings.len() == 0
-    let warn_json = "["
-    for i in 0..warnings.len() {
-        if i > 0 { warn_json.push(",") }
-        warn_json.push(std.json.encode(warnings[i]))
-    }
-    warn_json.push("]")
-    let encoded_now = std.json.encode(now)
-    let healthy_text = if healthy { "true" } else { "false" }
-    let body = "{\"schema_version\":\"AGENT_COORDINATION_STATUS_V1\",\"total\":${total},\"unacked\":${unacked_count},\"stale\":${stale_count},\"actionable\":${actionable},\"by_recipient\":${by_rec},\"backlog\":{\"classification\":\"consumer_disposition_v2\",\"counts\":{\"acknowledged\":${acked_backlog},\"admitted_requests\":${admitted},\"consumer_declined\":${declined},\"unreviewed\":${unreviewed}}},\"routing\":{\"routed_to_owner\":${routed_to_owner},\"consumed_by_router\":${consumed_by_router},\"pending_handoffs\":${pending_handoffs}},\"dispositions\":${disp_json},\"consumers\":${consumers_json},\"consumer_freshness\":${consumers_json},\"recipient_tracking\":${tracking_json},\"latest_sequence\":${latest},\"now\":${encoded_now},\"healthy\":${healthy_text},\"warnings\":${warn_json}}"
-    board.model.BusStatus { schema_version: "AGENT_COORDINATION_STATUS_V1", latest_sequence: latest, total: total, unacked: unacked_count, healthy: healthy, warnings: warnings, body: body }
 }
 
 priv fn nonempty_object_json(text: str) -> bool {

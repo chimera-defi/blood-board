@@ -1,0 +1,823 @@
+namespace board.bus_wire;
+
+// Exact JSON wire shape of the legacy coordination bus read/status/asks surface.
+// These functions only shape bus data; the board channel API and its serializers are elsewhere.
+
+priv fn js(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn bool_text(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn evidence_json_or_null(raw: str) -> str {
+    let trimmed = raw.trim()
+    try {
+        let _ = std.json.Doc.parse(trimmed)?
+        trimmed.clone()
+    } catch {
+        _ => "null",
+    }
+}
+
+priv fn opt_i64_json(v: Option<i64>) -> str {
+    match v {
+        Option.Some(n) => std.text.show(n),
+        Option.None => "null",
+    }
+}
+
+priv fn opt_str_json(v: Option<str>) -> str {
+    match v {
+        Option.Some(s) => js(s),
+        Option.None => "null",
+    }
+}
+
+pub fn read_item_json(it: board.model.Item<board.model.BusMessage>) -> str {
+    let m = it.value
+    let out = "{\"message_id\":${js(m.message_id)},\"sequence\":${m.sequence},\"sender\":${js(m.sender)},\"recipient\":${js(m.recipient)},\"task_id\":${js(m.task_id)},\"kind\":${js(m.kind)},\"summary\":${js(m.summary)},\"created_at\":${js(m.created_at)},\"evidence\":${evidence_json_or_null(m.evidence_json)},\"acknowledged\":${bool_text(it.acked)},\"backlog_category\":${js(it.backlog_category)}"
+    if it.acked {
+        out.push(",\"ack\":{\"status\":\"ACKNOWLEDGED\",\"note\":${js(it.ack_note)},\"acknowledged_at\":${js(it.acked_at)}}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn read_page_json(p: board.model.ReadPage) -> str {
+    let items = "["
+    for i in 0..p.messages.len() {
+        if i > 0 { items.push(",") }
+        items.push(read_item_json(p.messages[i]))
+    }
+    items.push("]")
+    "{\"messages\":${items},\"order\":${js(p.order)},\"has_more\":${bool_text(p.has_more)},\"next_sequence\":${p.next_sequence},\"next_after_sequence\":${p.next_after_sequence}}"
+}
+
+pub fn asks_report_json(r: board.model.AsksReport) -> str {
+    let next = if r.has_more { std.text.show(r.next_before_sequence) } else { "null" }
+    "{\"schema_version\":${js(r.schema_version)},\"asks\":${r.asks},\"count\":${r.count},\"unresolved\":${r.unresolved},\"has_more\":${bool_text(r.has_more)},\"next_before_sequence\":${next},\"history_truncated\":${bool_text(r.history_truncated)},\"view\":\"unresolved_asks\"}"
+}
+
+@derive(sql.Row)
+priv struct WireMsgRow {
+    pub sequence: i64,
+    pub message_id: str,
+    pub sender: str,
+    pub recipient: str,
+    pub task_id: str,
+    pub kind: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct WireAskRow {
+    pub sequence: i64,
+    pub message_id: str,
+    pub sender: str,
+    pub recipient: str,
+    pub task_id: str,
+    pub kind: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub created_at: str,
+    pub ack_present: i64,
+    pub ack_status: str,
+    pub ack_note: str,
+    pub acknowledged_at: str,
+}
+
+@derive(sql.Row)
+priv struct WireTaskRow {
+    pub task_id: str,
+    pub run_id: str,
+    pub unit: str,
+    pub agent: str,
+    pub status: str,
+    pub exit_present: i64,
+    pub exit_code: i64,
+    pub finished_at: str,
+    pub result_path: str,
+}
+
+priv fn old_fyi_kind(kind: str) -> bool {
+    let k = std.text.lower(kind)
+    k == "report" || k == "receipt" || k == "checkpoint" || k == "task_completed"
+        || k == "task_failed" || k == "completed" || k == "accepted" || k == "ack"
+        || k == "status" || k == "info" || k == "note" || k == "review_response"
+        || k == "review_result" || k == "review_pass" || k == "review_amend"
+        || k == "research_update" || k == "research_reply" || k == "research_response"
+        || k == "research_lesson" || k == "research_reconciliation" || k == "research_review"
+        || k == "research_qualification" || k == "repair_diagnosis" || k == "verification"
+        || k == "execution_status" || k == "execution_update" || k == "execution_reconcile"
+        || k == "execution_reconciliation" || k == "execution_reconciliation_update"
+        || k == "execution_incident_reconciliation" || k == "broker_fill_reconciliation"
+        || k == "issue_update" || k == "scope_claim" || k == "coordination" || k == "code_review"
+}
+
+priv fn wire_setting(key: str, fallback: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM settings WHERE key = ?", [sql.text(key)])? ?? fallback
+}
+
+// Built-in system senders; a host adds its own in the bus_automated_senders_json setting.
+priv fn automated_sender(sender: str, automated_json: str) -> bool {
+    sender == "workflow-checkpoint" || sender == "alert-relay" || sender == "mailbox-watch"
+        || board.rules.is_automated_sender_in(sender, automated_json)
+}
+
+priv fn raw_node_text(n: std.json.DocNode) -> str {
+    try {
+        std.text.from_utf8_slice(n.raw_bytes())?
+    } catch {
+        _ => "null",
+    }
+}
+
+priv fn number_is_integer_json(n: std.json.DocNode) -> bool {
+    if n.kind() != std.json.Kind.Number { return false }
+    let raw = raw_node_text(n)
+    if raw.is_empty() { return false }
+    let start: u64 = if raw.byte(0) == 45u8 { 1 } else { 0 }
+    if start >= raw.len() { return false }
+    for i in start..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn object_number_is(node: std.json.DocNode, key: str, want: i64) -> bool {
+    if node.kind() != std.json.Kind.Object { return false }
+    match node.get(key) {
+        Option.Some(v) => {
+            if !number_is_integer_json(v) { return false }
+            (v.as_i64() ?? (want + 1)) == want
+        },
+        Option.None => false,
+    }
+}
+
+priv fn object_str_is(node: std.json.DocNode, key: str, want: str) -> bool {
+    if node.kind() != std.json.Kind.Object { return false }
+    match node.get(key) {
+        Option.Some(v) => v.kind() == std.json.Kind.Str && (v.as_str() ?? "") == want,
+        Option.None => false,
+    }
+}
+
+priv fn cite_node(node: std.json.DocNode, sequence: i64, message_id: str) -> bool {
+    if node.kind() != std.json.Kind.Object { return false }
+    if object_number_is(node, "reply_to", sequence) || object_number_is(node, "reply_to_sequence", sequence) { return true }
+    if object_str_is(node, "ref", "bus:${sequence}") || object_str_is(node, "message_id", message_id) { return true }
+    false
+}
+
+priv fn evidence_explicit_cite(raw: str, sequence: i64, message_id: str) -> bool {
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return false }
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array { return false }
+    for i in 0..root.len() {
+        let item = root.at(i) ?? root
+        if item.kind() != std.json.Kind.Object { continue }
+        if cite_node(item, sequence, message_id) { return true }
+        match item.get("value") {
+            Option.Some(value) => if cite_node(value, sequence, message_id) { return true },
+            Option.None => {},
+        }
+    }
+    false
+}
+
+priv fn evidence_authorized_result(raw: str, msg_task_id: str, ask_task_id: str) -> bool {
+    if ask_task_id.is_empty() { return false }
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return false }
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array { return false }
+    for i in 0..root.len() {
+        let item = root.at(i) ?? root
+        if item.kind() != std.json.Kind.Object || !object_str_is(item, "type", "task_result") { continue }
+        match item.get("value") {
+            Option.Some(value) => {
+                if value.kind() != std.json.Kind.Object { continue }
+                let tid = match value.get("task_id") {
+                    Option.Some(v) => if v.kind() == std.json.Kind.Str && !(v.as_str() ?? "").is_empty() { v.as_str() ?? "" } else { msg_task_id.clone() },
+                    Option.None => msg_task_id.clone(),
+                }
+                if tid == ask_task_id { return true }
+            },
+            Option.None => {},
+        }
+    }
+    false
+}
+
+priv fn push_unique(mut xs: Vec<str>, value: str) -> () {
+    if value.trim().is_empty() || xs.contains(value) { return }
+    xs.push(value.clone())
+}
+
+priv fn evidence_task_id_list(raw: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return found }
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array { return found }
+    for i in 0..root.len() {
+        let item = root.at(i) ?? root
+        if item.kind() != std.json.Kind.Object { continue }
+        match item.get("value") {
+            Option.Some(value) => {
+                if value.kind() == std.json.Kind.Object {
+                    match value.get("task_id") {
+                        Option.Some(v) => if v.kind() == std.json.Kind.Str { push_unique(mut found, v.as_str() ?? "") },
+                        Option.None => {},
+                    }
+                }
+            },
+            Option.None => {},
+        }
+    }
+    found
+}
+
+priv struct TaskResultValue {
+    pub found: bool,
+    pub nonempty: bool,
+    pub status: str,
+    pub exit_present: bool,
+    pub exit_code: i64,
+    pub result_path: str,
+}
+
+priv fn empty_task_result() -> TaskResultValue {
+    TaskResultValue { found: false, nonempty: false, status: "", exit_present: false, exit_code: 0, result_path: "" }
+}
+
+priv fn evidence_task_result(raw: str) -> TaskResultValue {
+    let empty = empty_task_result()
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return empty }
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array { return empty }
+    for i in 0..root.len() {
+        let item = root.at(i) ?? root
+        if item.kind() != std.json.Kind.Object || !object_str_is(item, "type", "task_result") { continue }
+        match item.get("value") {
+            Option.Some(value) => {
+                if value.kind() != std.json.Kind.Object { continue }
+                let out = empty_task_result()
+                out.found = true
+                out.nonempty = value.len() > 0
+                match value.get("status") {
+                    Option.Some(v) => if v.kind() == std.json.Kind.Str { out.status = (v.as_str() ?? "").clone() },
+                    Option.None => {},
+                }
+                match value.get("exit_code") {
+                    Option.Some(v) => {
+                        if number_is_integer_json(v) {
+                            out.exit_present = true
+                            out.exit_code = v.as_i64() ?? 0
+                        }
+                    },
+                    Option.None => {},
+                }
+                match value.get("result_path") {
+                    Option.Some(v) => if v.kind() == std.json.Kind.Str { out.result_path = (v.as_str() ?? "").clone() },
+                    Option.None => {},
+                }
+                return out
+            },
+            Option.None => {},
+        }
+    }
+    empty
+}
+
+priv fn truncate_chars(text: str, max: u64) -> str {
+    if std.text.char_count(text) <= max { return text.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n >= max { break }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    out
+}
+
+priv fn compact_msg_json(present: bool, sequence: i64, message_id: str, sender: str, recipient: str, task_id: str, kind: str, created_at: str, summary: str) -> str {
+    if !present {
+        return "{\"present\":false,\"sequence\":\"unknown\",\"message_id\":\"unknown\",\"sender\":\"unknown\",\"kind\":\"unknown\",\"summary\":\"unknown\"}"
+    }
+    let tid = if task_id.is_empty() { "unknown" } else { task_id }
+    "{\"present\":true,\"sequence\":${sequence},\"message_id\":${js(message_id)},\"sender\":${js(sender)},\"recipient\":${js(recipient)},\"task_id\":${js(tid)},\"kind\":${js(kind)},\"created_at\":${js(created_at)},\"summary\":${js(truncate_chars(summary, 200))}}"
+}
+
+priv fn sql_quote(text: str) -> str {
+    let out = "'"
+    out.push(text.replace("'", "''"))
+    out.push("'")
+    out
+}
+
+priv fn old_tasks_available() -> bool needs { sql.Db } fails { sql.Error } {
+    let text = sql.scalar_opt<str>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks' LIMIT 1", [])? ?? ""
+    text.contains("run_id") && text.contains("result_path") && text.contains("finished_at") && text.contains("agent")
+}
+
+priv fn task_row(task_id: str) -> Option<WireTaskRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<WireTaskRow>("SELECT task_id, COALESCE(run_id, '') AS run_id, COALESCE(unit, '') AS unit, COALESCE(agent, '') AS agent, COALESCE(status, '') AS status, CASE WHEN exit_code IS NULL THEN 0 ELSE 1 END AS exit_present, COALESCE(exit_code, 0) AS exit_code, COALESCE(finished_at, '') AS finished_at, COALESCE(result_path, '') AS result_path FROM tasks WHERE task_id = ? LIMIT 1", [sql.text(task_id)])?
+}
+
+priv fn lookup_task(ids: Vec<str>, has_tasks: bool) -> Option<WireTaskRow> needs { sql.Db } fails { sql.Error } {
+    if !has_tasks { return Option.None }
+    for tid in ids {
+        match task_row(tid)? {
+            Option.Some(row) => return Option.Some(row),
+            Option.None => {},
+        }
+    }
+    Option.None
+}
+
+priv fn task_job_json(task_present: bool, task: WireTaskRow, first_id: str) -> str {
+    if !task_present {
+        let tid = if first_id.is_empty() { "unknown" } else { first_id }
+        return "{\"present\":false,\"task_id\":${js(tid)},\"run_id\":\"unknown\",\"status\":\"unknown\"}"
+    }
+    let run_id = if task.run_id.is_empty() { "unknown" } else { task.run_id }
+    let unit = if task.unit.is_empty() { "unknown" } else { task.unit }
+    let agent = if task.agent.is_empty() { "unknown" } else { task.agent }
+    let status = if task.status.is_empty() { "unknown" } else { task.status }
+    let exit = if task.exit_present != 0 { std.text.show(task.exit_code) } else { "\"unknown\"" }
+    let finished = if task.finished_at.is_empty() { "unknown" } else { task.finished_at }
+    let path = if task.result_path.is_empty() { "unknown" } else { task.result_path }
+    "{\"present\":true,\"task_id\":${js(task.task_id)},\"run_id\":${js(run_id)},\"unit\":${js(unit)},\"agent\":${js(agent)},\"status\":${js(status)},\"exit_code\":${exit},\"finished_at\":${js(finished)},\"result_path\":${js(path)}}"
+}
+
+priv fn task_ids_for_message(task_id: str, evidence_json: str, mut out: Vec<str>) -> () {
+    push_unique(mut out, task_id)
+    for id in evidence_task_id_list(evidence_json) { push_unique(mut out, id) }
+}
+
+priv fn ask_row_msg(r: WireAskRow) -> WireMsgRow {
+    WireMsgRow { sequence: r.sequence, message_id: r.message_id.clone(), sender: r.sender.clone(), recipient: r.recipient.clone(), task_id: r.task_id.clone(), kind: r.kind.clone(), summary: r.summary.clone(), evidence_json: r.evidence_json.clone(), created_at: r.created_at.clone() }
+}
+
+priv fn receipt_for(ids: Vec<str>, sender: str, recipient: str) -> Option<WireMsgRow> needs { sql.Db } fails { sql.Error } {
+    if ids.len() == 0 { return Option.None }
+    let marks = ""
+    for i in 0..ids.len() {
+        if i > 0 { marks.push(",") }
+        marks.push(sql_quote(ids[i]))
+    }
+    let q = "SELECT sequence, message_id, sender, recipient, task_id, kind, summary, evidence_json, created_at FROM coordination_messages WHERE task_id IN (${marks}) AND kind IN ('TASK_COMPLETED','TASK_FAILED','TASK_CANCELLED') AND sender = ? AND recipient = ? ORDER BY sequence DESC LIMIT 20"
+    sql.query_opt<WireMsgRow>(q, [sql.text(sender), sql.text(recipient)])?
+}
+
+pub fn unresolved_asks(recipient: str, limit: i64, include_resolved: bool, before_sequence: i64) -> board.model.AsksReport needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let lim = board.rules.clamp_bus_limit(limit)
+    let rows = sql.query_as<WireAskRow>("SELECT m.sequence, m.message_id, m.sender, m.recipient, m.task_id, m.kind, m.summary, m.evidence_json, m.created_at, CASE WHEN a.status IS NULL THEN 0 ELSE 1 END AS ack_present, COALESCE(a.status, '') AS ack_status, COALESCE(a.note, '') AS ack_note, COALESCE(a.acknowledged_at, '') AS acknowledged_at FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE (? = '' OR m.recipient = ?) AND (? = 0 OR m.sequence < ?) ORDER BY m.sequence DESC", [sql.text(recipient), sql.text(recipient), sql.int(before_sequence), sql.int(before_sequence)])?
+    let selected: Vec<WireAskRow> = []
+    let automated_json = wire_setting("bus_automated_senders_json", "[]")?
+    for r in rows {
+        if old_fyi_kind(r.kind) || automated_sender(r.sender, automated_json) { continue }
+        let resolved = r.ack_present != 0 && board.rules.ack_note_resolves(r.ack_note)
+        if !include_resolved && resolved { continue }
+        selected.push(r.clone())
+        if selected.len() > lim.to_u64() { break }
+    }
+    let has_more = selected.len() > lim.to_u64()
+    if has_more { selected.truncate(lim.to_u64()) }
+    if selected.len() == 0 {
+        return board.model.AsksReport { schema_version: "AGENT_COORDINATION_ASKS_V1", asks: "[]", count: 0, unresolved: 0, has_more: false, next_before_sequence: 0, history_truncated: false }
+    }
+
+    let lowest = selected[selected.len() - 1].sequence
+    let scan_rows = sql.query_as<WireMsgRow>("SELECT sequence, message_id, sender, recipient, task_id, kind, summary, evidence_json, created_at FROM coordination_messages WHERE sequence > ? ORDER BY sequence ASC LIMIT 1001", [sql.int(lowest)])?
+    let answer_seqs: Vec<i64> = []
+    let answer_rows: Vec<WireMsgRow> = []
+    let scanned: i64 = 0
+    let history_truncated = false
+    for msg in scan_rows {
+        if scanned >= 1000 {
+            history_truncated = answer_rows.len() < selected.len()
+            break
+        }
+        scanned += 1
+        let mk = std.text.lower(msg.kind)
+        if mk == "ack" || mk == "acknowledged" { continue }
+        for ai in 0..selected.len() {
+            let ask = selected[ai]
+            if ask.sequence >= msg.sequence { continue }
+            let already = answer_seqs.contains(ask.sequence)
+            if already { continue }
+            if msg.sender != ask.recipient || msg.recipient != ask.sender { continue }
+            let explicit = evidence_explicit_cite(msg.evidence_json, ask.sequence, ask.message_id)
+            let authorized = (msg.kind == "TASK_COMPLETED" || msg.kind == "TASK_FAILED" || msg.kind == "TASK_CANCELLED") && evidence_authorized_result(msg.evidence_json, msg.task_id, ask.task_id)
+            if explicit || authorized {
+                answer_seqs.push(ask.sequence)
+                answer_rows.push(msg.clone())
+                break
+            }
+        }
+        if answer_rows.len() >= selected.len() { break }
+    }
+    let has_tasks = old_tasks_available()?
+    let out_items = "["
+    let unresolved: i64 = 0
+    for ai in 0..selected.len() {
+        let ask = selected[ai]
+        let answer_index: i64 = -1
+        for si in 0..answer_seqs.len() {
+            if answer_seqs[si] == ask.sequence { answer_index = si.to_i64() }
+        }
+        let has_answer = answer_index >= 0
+        let answer_json = if has_answer {
+            let ans = answer_rows[answer_index.to_u64()]
+            compact_msg_json(true, ans.sequence, ans.message_id, ans.sender, ans.recipient, ans.task_id, ans.kind, ans.created_at, ans.summary)
+        } else {
+            compact_msg_json(false, 0, "", "", "", "", "", "", "")
+        }
+        let ids: Vec<str> = []
+        if has_answer {
+            let ans0 = answer_rows[answer_index.to_u64()]
+            task_ids_for_message(ans0.task_id, ans0.evidence_json, mut ids)
+        }
+        task_ids_for_message(ask.task_id, ask.evidence_json, mut ids)
+        let task_opt = lookup_task(ids, has_tasks)?
+        let task_present = task_opt is Option.Some(_)
+        let empty_task = WireTaskRow { task_id: "", run_id: "", unit: "", agent: "", status: "", exit_present: 0, exit_code: 0, finished_at: "", result_path: "" }
+        let task = match task_opt {
+            Option.Some(t) => t,
+            Option.None => empty_task,
+        }
+        let first_id = if ids.len() > 0 { ids[0].clone() } else { "" }
+        let job_json = task_job_json(task_present, task, first_id)
+        let receipt_opt = receipt_for(ids, ask.recipient, ask.sender)?
+        let receipt_present = receipt_opt is Option.Some(_)
+        let empty_receipt = WireMsgRow { sequence: 0, message_id: "", sender: "", recipient: "", task_id: "", kind: "", summary: "", evidence_json: "", created_at: "" }
+        let receipt = match receipt_opt {
+            Option.Some(r) => r,
+            Option.None => empty_receipt,
+        }
+        let value = if receipt_present { evidence_task_result(receipt.evidence_json) } else { empty_task_result() }
+        let status = if !value.status.trim().is_empty() { value.status.clone() } else if task_present && !task.status.trim().is_empty() { task.status.clone() } else { "unknown" }
+        let exit_present = value.exit_present || (!receipt_present && task_present && task.exit_present != 0)
+        let exit_code = if value.exit_present { value.exit_code } else if !receipt_present && task_present { task.exit_code } else { 0 }
+        let exit_json = if exit_present { std.text.show(exit_code) } else { "\"unknown\"" }
+        let result_path = if !value.result_path.trim().is_empty() { value.result_path.clone() } else if task_present && !task.result_path.trim().is_empty() { task.result_path.clone() } else { "unknown" }
+        let verified_json = if receipt_present || task_present {
+            if status == "COMPLETED" && exit_present && exit_code == 0 && receipt_present && receipt.kind == "TASK_COMPLETED" {
+                "true"
+            } else if (receipt_present && receipt.kind != "TASK_COMPLETED") || status == "FAILED" || status == "CANCELLED" || (value.nonempty && status == "COMPLETED") {
+                "false"
+            } else {
+                "\"unknown\""
+            }
+        } else {
+            "\"unknown\""
+        }
+        let result_json = if receipt_present || task_present {
+            let receipt_seq = if receipt_present { std.text.show(receipt.sequence) } else { "\"unknown\"" }
+            let receipt_kind = if receipt_present { js(receipt.kind) } else { "\"unknown\"" }
+            "{\"present\":true,\"status\":${js(status)},\"exit_code\":${exit_json},\"verified\":${verified_json},\"receipt_sequence\":${receipt_seq},\"receipt_kind\":${receipt_kind},\"result_path\":${js(result_path)}}"
+        } else {
+            "{\"present\":false,\"status\":\"unknown\",\"exit_code\":\"unknown\",\"verified\":\"unknown\"}"
+        }
+        let acked = ask.ack_present != 0
+        let ack_status = if acked { js(ask.ack_status) } else { "\"unknown\"" }
+        let ack_note = if acked { js(ask.ack_note) } else { "\"unknown\"" }
+        let ack_at = if acked { js(ask.acknowledged_at) } else { "\"unknown\"" }
+        let ack_json = "{\"present\":${bool_text(acked)},\"status\":${ack_status},\"note\":${ack_note},\"acknowledged_at\":${ack_at}}"
+        let note_present = acked && board.rules.ack_note_resolves(ask.ack_note)
+        let resolution = if acked && note_present { "ACKED" } else if has_answer { if acked { "ANSWERED" } else { "ANSWERED_UNACKED" } } else { "OPEN" }
+        if resolution != "ACKED" { unresolved += 1 }
+        if ai > 0 { out_items.push(",") }
+        let ask_json = compact_msg_json(true, ask.sequence, ask.message_id, ask.sender, ask.recipient, ask.task_id, ask.kind, ask.created_at, ask.summary)
+        out_items.push("{\"ask\":${ask_json},\"answer\":${answer_json},\"job\":${job_json},\"result\":${result_json},\"acknowledged\":${bool_text(acked)},\"ack\":${ack_json},\"resolution\":${js(resolution)}}")
+    }
+    out_items.push("]")
+    board.model.AsksReport { schema_version: "AGENT_COORDINATION_ASKS_V1", asks: out_items, count: selected.len().to_i64(), unresolved: unresolved, has_more: has_more, next_before_sequence: selected[selected.len() - 1].sequence, history_truncated: history_truncated }
+}
+
+@derive(sql.Row)
+priv struct StatusGroupRow {
+    pub name: str,
+    pub total: i64,
+    pub stale: i64,
+    pub actionable: i64,
+    pub admitted: i64,
+    pub declined: i64,
+}
+
+@derive(sql.Row)
+priv struct ConsumerRow {
+    pub recipient: str,
+    pub cursor: i64,
+    pub updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct CountStaleRow {
+    pub n: i64,
+    pub stale: i64,
+}
+
+@derive(sql.Row)
+priv struct KindEvidenceRow {
+    pub kind: str,
+    pub evidence_json: str,
+}
+
+priv fn age_seconds_opt(now: str, then: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if then.is_empty() { return Option.None }
+    let age = sql.scalar_opt<i64>("SELECT CAST((julianday(?) - julianday(?)) * 86400 AS INTEGER)", [sql.text(now), sql.text(then)])?
+    match age {
+        Option.Some(v) => Option.Some(if v < 0 { 0 } else { v }),
+        Option.None => Option.None,
+    }
+}
+
+priv fn opt_age_json(now: str, then: str) -> str needs { sql.Db } fails { sql.Error } {
+    match age_seconds_opt(now, then)? {
+        Option.Some(v) => std.text.show(v),
+        Option.None => "null",
+    }
+}
+
+priv fn freshness_json(recipient: str, latest_sequence: i64, cutoff: str, now: str) -> (str, Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let consumer = sql.query_opt<ConsumerRow>("SELECT recipient, cursor, updated_at FROM coordination_consumers WHERE recipient = ? LIMIT 1", [sql.text(recipient)])?
+    let registered = consumer is Option.Some(_)
+    let cursor = match consumer {
+        Option.Some(c) => c.cursor,
+        Option.None => 0,
+    }
+    let updated_at = match consumer {
+        Option.Some(c) => c.updated_at.clone(),
+        Option.None => "",
+    }
+    let last_ack = sql.scalar_opt<str>("SELECT MAX(a.acknowledged_at) FROM coordination_acks a JOIN coordination_messages m ON m.message_id = a.message_id WHERE a.recipient = ? AND m.sender != 'workflow-checkpoint'", [sql.text(recipient)])? ?? ""
+    let last_seen = if updated_at.is_empty() { last_ack.clone() } else if last_ack.is_empty() { updated_at.clone() } else if updated_at > last_ack { updated_at.clone() } else { last_ack.clone() }
+    let pending = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.recipient = ? AND m.sequence > ? AND m.sender != 'workflow-checkpoint' AND a.message_id IS NULL", [sql.text(recipient), sql.int(cursor)])?
+    let agg = sql.query_opt<CountStaleRow>("SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN m.created_at < ? THEN 1 ELSE 0 END), 0) AS stale FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.recipient = ? AND a.message_id IS NULL", [sql.text(cutoff), sql.text(recipient)])?
+    let unacked = match agg { Option.Some(a) => a.n, Option.None => 0 }
+    let unacked_stale = match agg { Option.Some(a) => a.stale, Option.None => 0 }
+    let unacked_actionable = unacked - unacked_stale
+    let oldest = sql.scalar_opt<str>("SELECT MIN(m.created_at) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.recipient = ? AND a.message_id IS NULL", [sql.text(recipient)])? ?? ""
+    let backlog_age = age_seconds_opt(now, oldest)?
+    let seen_age = age_seconds_opt(now, last_seen)?
+    let warnings: Vec<str> = []
+    if registered {
+        if pending > board.model.LAG_WARN_ROWS { warnings.push("lagging: ${pending} messages behind cursor") }
+        let stale_heartbeat = match seen_age {
+            Option.Some(v) => v > board.model.HEARTBEAT_STALE_SECONDS,
+            Option.None => true,
+        }
+        if pending > 0 && stale_heartbeat { warnings.push("no recent heartbeat with messages pending") }
+    } else {
+        let backlog_old = match backlog_age {
+            Option.Some(v) => v > board.model.HEARTBEAT_STALE_SECONDS,
+            Option.None => false,
+        }
+        let seen_old = match seen_age {
+            Option.Some(v) => v > board.model.HEARTBEAT_STALE_SECONDS,
+            Option.None => true,
+        }
+        if unacked > 0 && backlog_old && seen_old { warnings.push("no ACK in the last hour while messages wait over an hour (no consumer cursor, so ACKs are the only read evidence)") }
+    }
+    let warn_json = "["
+    for i in 0..warnings.len() {
+        if i > 0 { warn_json.push(",") }
+        warn_json.push(js(warnings[i]))
+    }
+    warn_json.push("]")
+    let lag = if registered { std.text.show(latest_sequence - cursor) } else { "null" }
+    let cursor_json = if registered { std.text.show(cursor) } else { "null" }
+    let oldest_json = if oldest.is_empty() { "null" } else { js(oldest) }
+    let backlog_age_json = match backlog_age { Option.Some(v) => std.text.show(v), Option.None => "null" }
+    let last_seen_json = if last_seen.is_empty() { "null" } else { js(last_seen) }
+    let seen_age_json = match seen_age { Option.Some(v) => std.text.show(v), Option.None => "null" }
+    let stale_bool = warnings.len() > 0
+    let text = "{\"recipient\":${js(recipient)},\"consumer_registered\":${bool_text(registered)},\"cursor\":${cursor_json},\"lag\":${lag},\"pending_after_cursor\":${pending},\"unacked\":${unacked},\"unacked_stale\":${unacked_stale},\"unacked_actionable\":${unacked_actionable},\"oldest_unacked_at\":${oldest_json},\"backlog_age_seconds\":${backlog_age_json},\"last_seen\":${last_seen_json},\"last_seen_age_seconds\":${seen_age_json},\"stale\":${bool_text(stale_bool)},\"warnings\":${warn_json}}"
+    (text, warnings)
+}
+
+priv fn handoff_kind(kind: str) -> bool {
+    let lower = std.text.lower(kind)
+    let needle = "handoff"
+    let at: u64 = 0
+    while at < lower.len() {
+        let found: Option<u64> = try { Option.Some(lower.find_from(needle, at)?) } catch { _ => Option.None }
+        match found {
+            Option.Some(pos) => {
+                let before = pos == 0 || lower.byte(pos - 1) == 95u8 || lower.byte(pos - 1) == 45u8
+                let end = pos + needle.len()
+                let after = end == lower.len() || lower.byte(end) == 95u8 || lower.byte(end) == 45u8
+                if before && after { return true }
+                at = pos + 1
+            },
+            Option.None => break,
+        }
+    }
+    false
+}
+
+priv fn has_routed_handoff_evidence(raw: str) -> bool {
+    let doc = try { std.json.Doc.parse(raw)? } catch { _ => return false }
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array { return false }
+    for i in 0..root.len() {
+        let item = root.at(i) ?? root
+        if object_str_is(item, "type", "routed_handoff") { return true }
+    }
+    false
+}
+
+priv fn watcher_raw_number(node: Option<std.json.DocNode>) -> str {
+    match node {
+        Option.Some(n) => if n.kind() == std.json.Kind.Number { raw_node_text(n) } else { "\"unknown\"" },
+        Option.None => "\"unknown\"",
+    }
+}
+
+priv fn watcher_raw_text(node: Option<std.json.DocNode>) -> str {
+    match node {
+        Option.Some(n) => if n.kind() == std.json.Kind.Str { js(n.as_str() ?? "") } else { "\"unknown\"" },
+        Option.None => "\"unknown\"",
+    }
+}
+
+priv fn watcher_raw_int(node: Option<std.json.DocNode>) -> str {
+    match node {
+        Option.Some(n) => {
+            if number_is_integer_json(n) { std.text.show(n.as_i64() ?? 0) } else { "\"unknown\"" }
+        },
+        Option.None => "\"unknown\"",
+    }
+}
+
+priv fn watcher_fields(recipient: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let dir = match std.sys.Env.var("BOARD_WATCH_STATE") {
+        Option.Some(v) => v,
+        Option.None => {
+            let home = match std.sys.Env.var("HOME") { Option.Some(h) => h, Option.None => "" }
+            if home.is_empty() { "" } else { "${home}/.local/state/blood-board-watch" }
+        },
+    }
+    if dir.is_empty() { return "\"last_poll_at\":\"unknown\",\"watcher_cursor\":\"unknown\",\"cursor_filter\":\"unknown\",\"waiting_since\":\"unknown\",\"backlog_since\":\"unknown\",\"last_wake_at\":\"unknown\"" }
+    let text = try { std.sys.Fs.read_text("${dir}/read_state.json")? } catch { _ => "" }
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return "\"last_poll_at\":\"unknown\",\"watcher_cursor\":\"unknown\",\"cursor_filter\":\"unknown\",\"waiting_since\":\"unknown\",\"backlog_since\":\"unknown\",\"last_wake_at\":\"unknown\"" }
+    let root = doc.root()
+    let empty = "\"last_poll_at\":\"unknown\",\"watcher_cursor\":\"unknown\",\"cursor_filter\":\"unknown\",\"waiting_since\":\"unknown\",\"backlog_since\":\"unknown\",\"last_wake_at\":\"unknown\""
+    let boxes = match root.get("mailboxes") {
+        Option.Some(b) => b,
+        Option.None => return empty,
+    }
+    let entry = match boxes.get(recipient) {
+        Option.Some(e) => e,
+        Option.None => return empty,
+    }
+    let last_poll = watcher_raw_number(entry.get("last_poll"))
+    let cursor = watcher_raw_int(entry.get("cursor"))
+    let filter = watcher_raw_text(entry.get("cursor_filter"))
+    let waiting = watcher_raw_number(entry.get("waiting_since"))
+    let backlog = watcher_raw_number(entry.get("backlog_since"))
+    let wake = watcher_raw_number(entry.get("last_wake"))
+    "\"last_poll_at\":${last_poll},\"watcher_cursor\":${cursor},\"cursor_filter\":${filter},\"waiting_since\":${waiting},\"backlog_since\":${backlog},\"last_wake_at\":${wake}"
+}
+
+pub fn status_with_watch(recipient: str, now: str, watch_override: str) -> board.model.BusStatus needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let scoped = !recipient.is_empty()
+    let total = if scoped {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m WHERE m.recipient = ?", [sql.text(recipient)])?
+    } else {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m", [])?
+    }
+    let cutoff = sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?, '-7 days')", [sql.text(now)])?
+    let group_query = "SELECT m.recipient AS name, COUNT(*) AS total, COALESCE(SUM(CASE WHEN m.created_at < ? THEN 1 ELSE 0 END), 0) AS stale, COALESCE(SUM(CASE WHEN m.created_at < ? THEN 0 ELSE 1 END), 0) AS actionable, COALESCE(SUM(CASE WHEN m.kind = 'JOB_REQUEST' AND COALESCE(d.disposition, '') = 'CONSUMED' AND COALESCE(d.job_id, '') != '' THEN 1 ELSE 0 END), 0) AS admitted, COALESCE(SUM(CASE WHEN COALESCE(d.disposition, '') IN ('IGNORED','REJECTED') THEN 1 ELSE 0 END), 0) AS declined FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL"
+    let group_rows = if scoped {
+        sql.query_as<StatusGroupRow>("${group_query} AND m.recipient = ? GROUP BY m.recipient ORDER BY m.recipient", [sql.text(cutoff), sql.text(cutoff), sql.text(recipient)])?
+    } else {
+        sql.query_as<StatusGroupRow>("${group_query} GROUP BY m.recipient ORDER BY m.recipient", [sql.text(cutoff), sql.text(cutoff)])?
+    }
+    let kind_rows = if scoped {
+        sql.query_as<StatusGroupRow>("SELECT m.kind AS name, COUNT(*) AS total, COALESCE(SUM(CASE WHEN m.created_at < ? THEN 1 ELSE 0 END), 0) AS stale, COALESCE(SUM(CASE WHEN m.created_at < ? THEN 0 ELSE 1 END), 0) AS actionable, COALESCE(SUM(CASE WHEN m.kind = 'JOB_REQUEST' AND COALESCE(d.disposition, '') = 'CONSUMED' AND COALESCE(d.job_id, '') != '' THEN 1 ELSE 0 END), 0) AS admitted, COALESCE(SUM(CASE WHEN COALESCE(d.disposition, '') IN ('IGNORED','REJECTED') THEN 1 ELSE 0 END), 0) AS declined FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.recipient = ? GROUP BY m.kind ORDER BY m.kind", [sql.text(cutoff), sql.text(cutoff), sql.text(recipient)])?
+    } else {
+        sql.query_as<StatusGroupRow>("SELECT m.kind AS name, COUNT(*) AS total, COALESCE(SUM(CASE WHEN m.created_at < ? THEN 1 ELSE 0 END), 0) AS stale, COALESCE(SUM(CASE WHEN m.created_at < ? THEN 0 ELSE 1 END), 0) AS actionable, COALESCE(SUM(CASE WHEN m.kind = 'JOB_REQUEST' AND COALESCE(d.disposition, '') = 'CONSUMED' AND COALESCE(d.job_id, '') != '' THEN 1 ELSE 0 END), 0) AS admitted, COALESCE(SUM(CASE WHEN COALESCE(d.disposition, '') IN ('IGNORED','REJECTED') THEN 1 ELSE 0 END), 0) AS declined FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL GROUP BY m.kind ORDER BY m.kind", [sql.text(cutoff), sql.text(cutoff)])?
+    }
+    let unacked: i64 = 0
+    let actionable_total: i64 = 0
+    let stale_total: i64 = 0
+    let admitted_total: i64 = 0
+    let declined_total: i64 = 0
+    let unacked_by_rec = "{"
+    let backlog_by_rec = "{"
+    for i in 0..group_rows.len() {
+        let g = group_rows[i]
+        unacked += g.total
+        actionable_total += g.actionable
+        stale_total += g.stale
+        admitted_total += g.admitted
+        declined_total += g.declined
+        let unreviewed = g.total - g.admitted - g.declined
+        if i > 0 { unacked_by_rec.push(","); backlog_by_rec.push(",") }
+        unacked_by_rec.push("${js(g.name)}:{\"unacked_actionable\":${g.actionable},\"unacked_stale\":${g.stale}}")
+        backlog_by_rec.push("${js(g.name)}:{\"unreviewed\":${unreviewed},\"consumer_declined\":${g.declined},\"admitted_requests\":${g.admitted}}")
+    }
+    unacked_by_rec.push("}")
+    backlog_by_rec.push("}")
+    let backlog_by_kind = "{"
+    for i in 0..kind_rows.len() {
+        let g = kind_rows[i]
+        let unreviewed = g.total - g.admitted - g.declined
+        if i > 0 { backlog_by_kind.push(",") }
+        backlog_by_kind.push("${js(g.name)}:{\"unreviewed\":${unreviewed},\"consumer_declined\":${g.declined},\"admitted_requests\":${g.admitted}}")
+    }
+    backlog_by_kind.push("}")
+    let unreviewed_total = unacked - admitted_total - declined_total
+
+    let latest = sql.scalar_opt<i64>("SELECT sequence FROM coordination_messages ORDER BY sequence DESC LIMIT 1", [])? ?? 0
+    let disp_rows = if scoped {
+        sql.query_as<NameCountRowWire>("SELECT disposition AS name, COUNT(*) AS n FROM coordination_dispositions WHERE recipient = ? GROUP BY disposition ORDER BY disposition", [sql.text(recipient)])?
+    } else {
+        sql.query_as<NameCountRowWire>("SELECT disposition AS name, COUNT(*) AS n FROM coordination_dispositions GROUP BY disposition ORDER BY disposition", [])?
+    }
+    let dispositions = "{"
+    let routed_count: i64 = 0
+    let consumed_count: i64 = 0
+    for i in 0..disp_rows.len() {
+        if i > 0 { dispositions.push(",") }
+        dispositions.push("${js(disp_rows[i].name)}:${disp_rows[i].n}")
+        if disp_rows[i].name == "ROUTED" { routed_count = disp_rows[i].n }
+        if disp_rows[i].name == "CONSUMED" || disp_rows[i].name == "IGNORED" || disp_rows[i].name == "REJECTED" { consumed_count += disp_rows[i].n }
+    }
+    dispositions.push("}")
+    let cursor_rows = if scoped {
+        sql.query_as<ConsumerRow>("SELECT recipient, cursor, updated_at FROM coordination_consumers WHERE recipient = ? ORDER BY recipient", [sql.text(recipient)])?
+    } else {
+        sql.query_as<ConsumerRow>("SELECT recipient, cursor, updated_at FROM coordination_consumers ORDER BY recipient", [])?
+    }
+    let cursors_json = "["
+    for i in 0..cursor_rows.len() {
+        if i > 0 { cursors_json.push(",") }
+        cursors_json.push("{\"recipient\":${js(cursor_rows[i].recipient)},\"cursor\":${cursor_rows[i].cursor},\"updated_at\":${js(cursor_rows[i].updated_at)}}")
+    }
+    cursors_json.push("]")
+    let consumers_json = "["
+    let warnings: Vec<str> = []
+    for i in 0..cursor_rows.len() {
+        let (one, ws) = freshness_json(cursor_rows[i].recipient, latest, cutoff, now)?
+        if i > 0 { consumers_json.push(",") }
+        consumers_json.push(one)
+        for w in ws { warnings.push("${cursor_rows[i].recipient}: ${w}") }
+    }
+    consumers_json.push("]")
+    let pending_handoffs: i64 = 0
+    let router = wire_setting("bus_router_name", "router")?
+    if !scoped || recipient == router {
+        // One count per waiting message: unacked, no disposition of its own.
+        let handoff_rows = sql.query_as<KindEvidenceRow>("SELECT m.kind, m.evidence_json FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND d.message_id IS NULL AND m.recipient = ?", [sql.text(router)])?
+        for row in handoff_rows {
+            if handoff_kind(row.kind) && !has_routed_handoff_evidence(row.evidence_json) { pending_handoffs += 1 }
+        }
+    }
+    let warn_json = "["
+    for i in 0..warnings.len() {
+        if i > 0 { warn_json.push(",") }
+        warn_json.push(js(warnings[i]))
+    }
+    warn_json.push("]")
+    let healthy = warnings.len() == 0
+    let semantics = "Unacknowledged audit rows, not task state. Only an ACK resolves a message. unreviewed: no consumer decision recorded. consumer_declined: the consumer ignored or rejected it, so any ask in it is unanswered. admitted_requests: JOB_REQUESTs with a job, not necessarily complete. Categories never authorize ACKs."
+    let body = "{\"schema_version\":\"AGENT_COORDINATION_STATUS_V1\",\"total_messages\":${total},\"unacknowledged_messages\":${unacked},\"unacked_actionable\":${actionable_total},\"unacked_stale\":${stale_total},\"unacked_by_recipient\":${unacked_by_rec},\"backlog\":{\"counts\":{\"unreviewed\":${unreviewed_total},\"consumer_declined\":${declined_total},\"admitted_requests\":${admitted_total}},\"by_recipient\":${backlog_by_rec},\"by_kind\":${backlog_by_kind},\"classification\":\"consumer_disposition_v2\",\"semantics\":${js(semantics)}},\"routing\":{\"routed_to_owner\":${routed_count},\"consumed_by_router\":${consumed_count},\"pending_handoffs\":${pending_handoffs}},\"dispositions\":${dispositions},\"consumer_cursors\":${cursors_json},\"consumers\":${consumers_json},\"warnings\":${warn_json},\"lag_threshold_messages\":${board.model.LAG_WARN_ROWS},\"heartbeat_stale_seconds\":${board.model.HEARTBEAT_STALE_SECONDS},\"latest_sequence\":${latest},\"healthy\":${bool_text(healthy)}"
+    if scoped {
+        let acked_messages = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks WHERE recipient = ?", [sql.text(recipient)])?
+        let max_acked_opt = sql.scalar_opt<i64>("SELECT MAX(m.sequence) FROM coordination_messages m JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.recipient = ?", [sql.text(recipient)])?
+        let max_acked = max_acked_opt ?? 0
+        let below = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.recipient = ? AND m.sequence < ? AND a.message_id IS NULL", [sql.text(recipient), sql.int(max_acked)])?
+        let last_ack_opt = sql.scalar_opt<str>("SELECT MAX(acknowledged_at) FROM coordination_acks WHERE recipient = ?", [sql.text(recipient)])?
+        let last_sent_opt = sql.scalar_opt<i64>("SELECT MAX(sequence) FROM coordination_messages WHERE sender = ?", [sql.text(recipient)])?
+        let has_cursor = cursor_rows.len() > 0
+        let consumer_cursor = if has_cursor { std.text.show(cursor_rows[0].cursor) } else { "null" }
+        let read_tracking = if has_cursor { "CURSOR" } else { "NONE" }
+        let watch = if watch_override.is_empty() { "\"last_poll_at\":\"unknown\",\"watcher_cursor\":\"unknown\",\"cursor_filter\":\"unknown\",\"waiting_since\":\"unknown\",\"backlog_since\":\"unknown\",\"last_wake_at\":\"unknown\"" } else { watch_override.clone() }
+        body.push(",\"recipient_tracking\":{\"recipient\":${js(recipient)},\"consumer_cursor\":${consumer_cursor},\"read_tracking\":${js(read_tracking)},\"acked_messages\":${acked_messages},\"max_acked_sequence\":${opt_i64_json(max_acked_opt)},\"unacked_below_high_water\":${below},\"last_ack_at\":${opt_str_json(last_ack_opt)},\"last_sent_sequence\":${opt_i64_json(last_sent_opt)},${watch}")
+        if !has_cursor {
+            body.push(",\"note\":${js("No consumer cursor is registered for this recipient, so the bus does not track reads or delivery. This is not proof of polling-only delivery: an external mailbox watcher may wake the owner; its poll, cursor filter, continuous waiting_since, backlog_since and wake evidence are separate fields from explicit ACKs. 'unreviewed' means no ACK is recorded, not unread. last_sent_sequence shows the recipient is active; it does not prove it read anything.")}")
+        }
+        body.push("}")
+    }
+    body.push("}")
+    board.model.BusStatus { schema_version: "AGENT_COORDINATION_STATUS_V1", latest_sequence: latest, total: total, unacked: unacked, healthy: healthy, warnings: warnings, body: body }
+}
+
+
+pub fn status(recipient: str, now: str) -> board.model.BusStatus needs { std.sys.Fs, std.sys.Env, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let watch = if recipient.is_empty() { "" } else { watcher_fields(recipient) }
+    status_with_watch(recipient, now, watch)?
+}
+
+@derive(sql.Row)
+priv struct NameCountRowWire { pub name: str, pub n: i64 }

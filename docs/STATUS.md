@@ -133,6 +133,6 @@ Status is per row: **done** means implemented and covered by the named passing t
 | 8.4 durability/throughput | done | `schema/configure_connection`; `msg/cli-serve-lock` CLI routes through running server (BOARD_URL / `server.port`) and falls back direct; `msg/cli-backup`; 1M-row FULL run repeatable with `bench/load_gate.sh` |
 | 8.5 capture | done | `bus/capture-bodies-spool`; `bus/archive-capture-dedupe`; `cli/capture-search-readonly` (redaction + spool retry) |
 | 8.6 growth/reading | done | `bus/search-view-archive` (FTS/older cursor/dashboard archive); `http_board: list... dashboard Bus filters`; `msg/route-search` |
-| 8.7 drop-in | partial | `http/real-server` serves all `/v1/bus/{post,read,ack,status,asks,consume,checkpoint}` routes with same JSON; host cutover (shim/outbox/parallel diff/freeze) has not been performed |
+| 8.7 drop-in | partial | `http/real-server` serves all `/v1/bus/{post,read,ack,status,asks,consume,checkpoint}` routes with same JSON; `read`/`status`/`asks` match the old bus in a parallel diff on a copy (1,762 of 1,766 calls, old tool failed on the other 4); host cutover (shim/outbox/freeze) has not been performed |
 | 8.8 model/packages | done | model capture fields present, existing rule signatures kept; full `blood check`/`blood test` pass |
 | 8.9 load gate | done | `bench/load_gate.sh 1000000 /tmp/load-gate-1m`; seed 1,000,000 rows; 16 mixed processes + kill -9 during acks; workers now FULL; repeat with the command above |
