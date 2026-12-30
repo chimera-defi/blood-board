@@ -352,3 +352,34 @@ test "msg/upload-limits: 4 concurrent uploads 429, 50MiB body 413, avatar and st
         }
     }
 }
+
+test "http/bus-json-control: posted summary with U+0001 reads back as valid JSON" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let body = "{\"sender\":\"alice\",\"key\":\"ctrl1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"bad\\u0001byte\",\"evidence\":[]}"
+            let r = board.http.route_bus_post(body, "", "2026-01-01T00:00:00Z")?
+            assert r.status == 201
+            let _ = std.json.Doc.parse(r.body)?
+            let page = board.http.route_bus_read("recipient=bob", "", "2026-01-01T00:00:01Z")?
+            assert page.status == 200
+            let _ = std.json.Doc.parse(page.body)?
+            assert page.body.contains("\\u0001")
+        }
+    }
+}
+
+test "http/query-decode: percent and plus decode recipient and allow equals in a value" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let p = board.store_bus.post(board.model.PostInput { sender: "alice", key: "qd1", recipient: "bob smith", task_id: "", kind: "note", summary: "hello", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let r1 = board.http.route_bus_read("recipient=bob%20smith", "", "2026-01-01T00:00:01Z")?
+            assert r1.status == 200 && r1.body.contains("\"recipient\":\"bob smith\"")
+            let r2 = board.http.route_bus_read("recipient=bob+smith", "", "2026-01-01T00:00:02Z")?
+            assert r2.status == 200 && r2.body.contains("\"recipient\":\"bob smith\"")
+            let a = board.http.route_bus_ack("", "message_id=${p.message_id}&recipient=bob+smith&note=done=yes", "2026-01-01T00:00:03Z")?
+            assert a.status == 200 && a.body.contains("\"stored_note\":\"done=yes\"")
+        }
+    }
+}

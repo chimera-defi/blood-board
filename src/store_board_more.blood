@@ -113,29 +113,6 @@ priv fn sha256_hex(s: str) -> str {
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s).view_of()))
 }
 
-priv fn json_escape(s: str) -> str {
-    let out = "\""
-    for c in s.chars() {
-        if c == 34u32 {
-            out.push("\\\"")
-        } else if c == 92u32 {
-            out.push("\\\\")
-        } else if c == 10u32 {
-            out.push("\\n")
-        } else if c == 13u32 {
-            out.push("\\r")
-        } else if c == 9u32 {
-            out.push("\\t")
-        } else if c < 32u32 {
-            out.push(" ")
-        } else {
-            out.push(std.text.from_scalar(c))
-        }
-    }
-    out.push("\"")
-    out
-}
-
 priv fn parse_json(raw: str) -> std.json.Doc fails { board.model.Error } {
     try {
         std.json.Doc.parse(raw)?
@@ -595,7 +572,7 @@ pub fn task_action(actor: board.model.Principal, item_id: str, action: str, body
     } else {
         "open"
     }
-    let result_json = "{\"task_id\":${json_escape(item_id.clone())},\"action\":${json_escape(act.clone())},\"body_hash\":${json_escape(body_hash)},\"message_id\":${json_escape(answer_message_id)}}"
+    let result_json = "{\"task_id\":${board.model.json_escape(item_id.clone())},\"action\":${board.model.json_escape(act.clone())},\"body_hash\":${board.model.json_escape(body_hash)},\"message_id\":${board.model.json_escape(answer_message_id)}}"
     let new_rev = row.edit_rev + 1
     let mid = item_id.clone()
     sql.tx_write(|mut tx: sql.Tx| -> () {

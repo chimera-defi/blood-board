@@ -511,3 +511,55 @@ pub struct Response {
     pub headers_json: str,
     pub body_bytes: Option<Vec<u8>> = Option<Vec<u8>>.None,
 }
+
+priv fn hex_digit(v: u32) -> str {
+    if v < 10u32 { std.text.from_scalar(48u32 + v) } else { std.text.from_scalar(87u32 + v) }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 8u32 {
+            out.push("\\b")
+        } else if c == 12u32 {
+            out.push("\\f")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            out.push("\\u00")
+            out.push(hex_digit((c >> 4u32) & 0xFu32))
+            out.push(hex_digit(c & 0xFu32))
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn query_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+pub fn query_get(query: str, key: str) -> str {
+    for part in std.text.split(query, "&") {
+        let kv: Option<std.text.Pair> = try { Option.Some(std.text.split_once(part, "=")?) } catch { _ => Option.None }
+        match kv {
+            Option.Some(pair) => {
+                if query_decode(pair.before) == key { return query_decode(pair.after) }
+            },
+            Option.None => {},
+        }
+    }
+    ""
+}

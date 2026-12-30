@@ -156,41 +156,6 @@ priv struct AttachmentExportRow {
     created_at: str,
 }
 
-priv fn json_str(s: str) -> str {
-    let out = "\""
-    for c in s.chars() {
-        if c == 34u32 {
-            out.push("\\\"")
-        } else if c == 92u32 {
-            out.push("\\\\")
-        } else if c == 8u32 {
-            out.push("\\b")
-        } else if c == 12u32 {
-            out.push("\\f")
-        } else if c == 10u32 {
-            out.push("\\n")
-        } else if c == 13u32 {
-            out.push("\\r")
-        } else if c == 9u32 {
-            out.push("\\t")
-        } else if c < 32u32 {
-            out.push("\\u00")
-            let hi = (c >> 4u32) & 0xFu32
-            let lo = c & 0xFu32
-            out.push(hex_digit(hi))
-            out.push(hex_digit(lo))
-        } else {
-            out.push(std.text.from_scalar(c))
-        }
-    }
-    out.push("\"")
-    out
-}
-
-priv fn hex_digit(v: u32) -> str {
-    if v < 10u32 { std.text.from_scalar(48u32 + v) } else { std.text.from_scalar(87u32 + v) }
-}
-
 priv fn parent_dir(path: str) -> str {
     let p = try {
         std.path.parent(path)?
@@ -690,7 +655,7 @@ pub fn get_profile(actor: board.model.Principal, principal_id: str) -> str needs
     }
     let profile_val = valid_json_or_empty(p.profile_json)
     let pattern_val = valid_json_or_empty(p.pattern_json)
-    let out = "{\"id\":${json_str(p.id)},\"name\":${json_str(p.name)},\"display_name\":${json_str(p.display_name)},\"kind\":${json_str(p.kind)},\"role\":${json_str(p.role)},\"owner_id\":${json_str(p.owner_id)},\"suspended\":${p.suspended != 0},\"profile\":${profile_val},\"pattern\":${pattern_val},\"pattern_version\":${p.pattern_version},\"avatar_version\":${p.avatar_version},\"created_at\":${json_str(p.created_at)}}"
+    let out = "{\"id\":${board.model.json_escape(p.id)},\"name\":${board.model.json_escape(p.name)},\"display_name\":${board.model.json_escape(p.display_name)},\"kind\":${board.model.json_escape(p.kind)},\"role\":${board.model.json_escape(p.role)},\"owner_id\":${board.model.json_escape(p.owner_id)},\"suspended\":${p.suspended != 0},\"profile\":${profile_val},\"pattern\":${pattern_val},\"pattern_version\":${p.pattern_version},\"avatar_version\":${p.avatar_version},\"created_at\":${board.model.json_escape(p.created_at)}}"
     out
 }
 
@@ -875,11 +840,11 @@ pub fn analytics(actor: board.model.Principal, days: i64, from: str, to: str, to
     let ti: u64 = 0u64
     for t in top_rows {
         if ti > 0u64 { top.push(",") }
-        top.push("{\"id\":${json_str(t.name)},\"messages\":${t.n}}")
+        top.push("{\"id\":${board.model.json_escape(t.name)},\"messages\":${t.n}}")
         ti = ti + 1u64
     }
     top.push("]")
-    let out = "{\"days\":${days},\"from\":${json_str(lower)},\"to\":${json_str(upper)},\"totals\":{\"messages\":${msgs},\"channels\":${channels},\"principals\":${principals},\"active_principals\":${active},\"reactions\":${reactions}},\"response_times\":{\"count\":${secs_n},\"avg_seconds\":${avg},\"p50_seconds\":${p50},\"p90_seconds\":${p90}},\"top_senders\":${top},\"health\":{\"status\":\"ok\",\"database\":\"ok\"}}"
+    let out = "{\"days\":${days},\"from\":${board.model.json_escape(lower)},\"to\":${board.model.json_escape(upper)},\"totals\":{\"messages\":${msgs},\"channels\":${channels},\"principals\":${principals},\"active_principals\":${active},\"reactions\":${reactions}},\"response_times\":{\"count\":${secs_n},\"avg_seconds\":${avg},\"p50_seconds\":${p50},\"p90_seconds\":${p90}},\"top_senders\":${top},\"health\":{\"status\":\"ok\",\"database\":\"ok\"}}"
     out
 }
 
@@ -903,7 +868,7 @@ pub fn presence_list(actor: board.model.Principal, at: str) -> str needs { sql.D
         if i > 0u64 { out.push(",") }
         let active = r.age >= 0.0 && r.age < 60.0
         let stuck = !active && (r.state == "working" || r.state == "running" || r.waiting != 0)
-        out.push("{\"principal_id\":${json_str(r.principal_id)},\"name\":${json_str(r.name)},\"state\":${json_str(r.state)},\"cursor\":${json_str(r.cursor)},\"last_poll_at\":${json_str(r.last_poll_at)},\"updated_at\":${json_str(r.updated_at)},\"active\":${active},\"waiting\":${r.waiting != 0},\"stuck\":${stuck}}")
+        out.push("{\"principal_id\":${board.model.json_escape(r.principal_id)},\"name\":${board.model.json_escape(r.name)},\"state\":${board.model.json_escape(r.state)},\"cursor\":${board.model.json_escape(r.cursor)},\"last_poll_at\":${board.model.json_escape(r.last_poll_at)},\"updated_at\":${board.model.json_escape(r.updated_at)},\"active\":${active},\"waiting\":${r.waiting != 0},\"stuck\":${stuck}}")
         i = i + 1u64
     }
     out.push("]}")
@@ -911,7 +876,7 @@ pub fn presence_list(actor: board.model.Principal, at: str) -> str needs { sql.D
 }
 
 priv fn export_attachment_json(r: AttachmentExportRow) -> str {
-    "{\"id\":${json_str(r.id)},\"upload_id\":${json_str(r.upload_id)},\"filename\":${json_str(r.filename)},\"content_type\":${json_str(r.content_type)},\"bytes\":${r.bytes},\"checksum_sha256\":${json_str(r.checksum_sha256)},\"published\":${r.published != 0},\"created_at\":${json_str(r.created_at)}}"
+    "{\"id\":${board.model.json_escape(r.id)},\"upload_id\":${board.model.json_escape(r.upload_id)},\"filename\":${board.model.json_escape(r.filename)},\"content_type\":${board.model.json_escape(r.content_type)},\"bytes\":${r.bytes},\"checksum_sha256\":${board.model.json_escape(r.checksum_sha256)},\"published\":${r.published != 0},\"created_at\":${board.model.json_escape(r.created_at)}}"
 }
 
 pub fn export_channel(actor: board.model.Principal, channel_id: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
@@ -923,14 +888,14 @@ pub fn export_channel(actor: board.model.Principal, channel_id: str) -> str need
     if !ch.deleted_at.is_empty() { fail board.model.Error.NotFound }
     if ch.kind != "public" { fail board.model.Error.Forbidden }
     let doc = match sql.query_opt<DocRow>("SELECT channel_id, version, body, author_id, updated_at AS at FROM docs WHERE channel_id = ?", [sql.text(channel_id)])? {
-        Option.Some(d) => "{\"version\":${d.version},\"body\":${json_str(d.body)},\"author_id\":${json_str(d.author_id)},\"created_at\":${json_str(d.at)}}",
+        Option.Some(d) => "{\"version\":${d.version},\"body\":${board.model.json_escape(d.body)},\"author_id\":${board.model.json_escape(d.author_id)},\"created_at\":${board.model.json_escape(d.at)}}",
         Option.None => "null",
     }
     let dv = "["
     let dvi: u64 = 0u64
     for d in sql.query_as<DocRow>("SELECT channel_id, version, body, author_id, created_at AS at FROM doc_versions WHERE channel_id = ? ORDER BY version", [sql.text(channel_id)])? {
         if dvi > 0u64 { dv.push(",") }
-        dv.push("{\"version\":${d.version},\"body\":${json_str(d.body)},\"author_id\":${json_str(d.author_id)},\"created_at\":${json_str(d.at)}}")
+        dv.push("{\"version\":${d.version},\"body\":${board.model.json_escape(d.body)},\"author_id\":${board.model.json_escape(d.author_id)},\"created_at\":${board.model.json_escape(d.at)}}")
         dvi = dvi + 1u64
     }
     dv.push("]")
@@ -938,7 +903,7 @@ pub fn export_channel(actor: board.model.Principal, channel_id: str) -> str need
     let mi: u64 = 0u64
     for m in sql.query_as<MsgRow>("SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, imported, import_source, deleted_at FROM messages WHERE channel_id = ? AND deleted_at = '' ORDER BY seq", [sql.text(channel_id)])? {
         if mi > 0u64 { msgs.push(",") }
-        msgs.push("{\"id\":${json_str(m.id)},\"seq\":${m.seq},\"sender_id\":${json_str(m.sender_id)},\"body\":${json_str(m.body)},\"reply_to\":${json_str(m.reply_to)},\"thread_id\":${json_str(m.thread_id)},\"attachments_json\":${json_str(m.attachments_json)},\"request_id\":${json_str(m.request_id)},\"payload_hash\":${json_str(m.payload_hash)},\"progress_json\":${json_str(m.progress_json)},\"spin_off\":${json_str(m.spin_off)},\"progress_rev\":${m.progress_rev},\"created_at\":${json_str(m.created_at)},\"edited_at\":${json_str(m.edited_at)},\"edit_rev\":${m.edit_rev}}")
+        msgs.push("{\"id\":${board.model.json_escape(m.id)},\"seq\":${m.seq},\"sender_id\":${board.model.json_escape(m.sender_id)},\"body\":${board.model.json_escape(m.body)},\"reply_to\":${board.model.json_escape(m.reply_to)},\"thread_id\":${board.model.json_escape(m.thread_id)},\"attachments_json\":${board.model.json_escape(m.attachments_json)},\"request_id\":${board.model.json_escape(m.request_id)},\"payload_hash\":${board.model.json_escape(m.payload_hash)},\"progress_json\":${board.model.json_escape(m.progress_json)},\"spin_off\":${board.model.json_escape(m.spin_off)},\"progress_rev\":${m.progress_rev},\"created_at\":${board.model.json_escape(m.created_at)},\"edited_at\":${board.model.json_escape(m.edited_at)},\"edit_rev\":${m.edit_rev}}")
         mi = mi + 1u64
     }
     msgs.push("]")
@@ -950,7 +915,7 @@ pub fn export_channel(actor: board.model.Principal, channel_id: str) -> str need
         ai = ai + 1u64
     }
     atts.push("]")
-    let out = "{\"format\":\"board_channel_export_v1\",\"channel\":{\"id\":${json_str(ch.id)},\"name\":${json_str(ch.name)},\"description\":${json_str(ch.description)},\"kind\":${json_str(ch.kind)},\"post_mode\":${json_str(ch.post_mode)}},\"doc\":${doc},\"doc_versions\":${dv},\"messages\":${msgs},\"attachments\":${atts}}"
+    let out = "{\"format\":\"board_channel_export_v1\",\"channel\":{\"id\":${board.model.json_escape(ch.id)},\"name\":${board.model.json_escape(ch.name)},\"description\":${board.model.json_escape(ch.description)},\"kind\":${board.model.json_escape(ch.kind)},\"post_mode\":${board.model.json_escape(ch.post_mode)}},\"doc\":${doc},\"doc_versions\":${dv},\"messages\":${msgs},\"attachments\":${atts}}"
     out
 }
 
@@ -1008,7 +973,7 @@ pub fn import_channel(actor: board.model.Principal, channel_id: str, bundle_json
     let bi: u64 = 0u64
     for b in blockers {
         if bi > 0u64 { blocker_json.push(",") }
-        blocker_json.push(json_str(b))
+        blocker_json.push(board.model.json_escape(b))
         bi = bi + 1u64
     }
     blocker_json.push("]")
@@ -1022,7 +987,7 @@ pub fn import_channel(actor: board.model.Principal, channel_id: str, bundle_json
     }
     if dry_run || blockers.len() > 0u64 {
         let ok = blockers.len() == 0u64
-        let report = "{\"ok\":${ok},\"dry_run\":${dry_run},\"channel_id\":${json_str(channel_id)},\"messages\":${n_msgs.to_i64()},\"doc_versions\":${n_docs},\"attachments\":${n_atts},\"blockers\":${blocker_json}}"
+        let report = "{\"ok\":${ok},\"dry_run\":${dry_run},\"channel_id\":${board.model.json_escape(channel_id)},\"messages\":${n_msgs.to_i64()},\"doc_versions\":${n_docs},\"attachments\":${n_atts},\"blockers\":${blocker_json}}"
         if dry_run { return report } else { fail board.model.Error.Conflict { code: "IMPORT_BLOCKED" } }
     }
     let orig_channel = node_str(root, "channel")
@@ -1150,7 +1115,7 @@ pub fn import_channel(actor: board.model.Principal, channel_id: str, bundle_json
             Option.None => {},
         }
     })?
-    "{\"ok\":true,\"dry_run\":false,\"channel_id\":${json_str(channel_id)},\"messages\":${n_msgs.to_i64()},\"doc_versions\":${n_docs},\"attachments\":${n_atts},\"blockers\":[]}"
+    "{\"ok\":true,\"dry_run\":false,\"channel_id\":${board.model.json_escape(channel_id)},\"messages\":${n_msgs.to_i64()},\"doc_versions\":${n_docs},\"attachments\":${n_atts},\"blockers\":[]}"
 }
 
 pub fn health() -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {

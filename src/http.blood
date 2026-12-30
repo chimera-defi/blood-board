@@ -4,20 +4,12 @@ namespace board.http;
 // connection (bsqlite WAL, synchronous=FULL via ensure_schema/configure_connection). Bus routes
 // mirror the coordination bus JSON; long-poll re-checks the unread index on a short interval.
 
-priv fn json_escape(s: str) -> str {
-    let a = std.text.replace(s, "\\", "\\\\")
-    let b = std.text.replace(a, "\"", "\\\"")
-    let c = std.text.replace(b, "\n", "\\n")
-    let d = std.text.replace(c, "\r", "\\r")
-    "\"${std.text.replace(d, "\t", "\\t")}\""
-}
-
 priv fn json_resp(status: u16, body: str) -> board.model.Response {
     board.model.Response { status: status, content_type: "application/json", body: body.clone(), headers_json: "{}" }
 }
 
 priv fn err_json(status: u16, code: str, message: str) -> board.model.Response {
-    json_resp(status, "{\"error_code\":${json_escape(code)},\"message\":${json_escape(message)}}")
+    json_resp(status, "{\"error_code\":${board.model.json_escape(code)},\"message\":${board.model.json_escape(message)}}")
 }
 
 priv fn err_from_model(e: board.model.Error) -> board.model.Response {
@@ -129,14 +121,6 @@ priv fn shutdown_json() -> board.model.Response {
     overload_json(503, "shutting_down", "shutting down", "1")
 }
 
-priv fn query_get(query: str, key: str) -> str {
-    for part in std.text.split(query, "&") {
-        let kv = std.text.split(part, "=")
-        if kv.len() == 2 && kv[0] == key { return kv[1].clone() }
-    }
-    ""
-}
-
 priv fn header_get(headers_json: str, name: str) -> str {
     let needle = "\"${name}\":\""
     let after = std.text.split(headers_json, needle)
@@ -217,10 +201,10 @@ priv fn jbool(raw: str, key: str) -> Option<bool> fails { board.model.Error } {
 }
 
 priv fn pick_str(query: str, body: str, key: str, alias: str) -> str fails { board.model.Error } {
-    let q = query_get(query, key)
+    let q = board.model.query_get(query, key)
     if !q.is_empty() { return q }
     if !alias.is_empty() {
-        let qa = query_get(query, alias)
+        let qa = board.model.query_get(query, alias)
         if !qa.is_empty() { return qa }
     }
     match jstr(body, key)? {
@@ -254,10 +238,10 @@ priv fn pick_bool(query: str, body: str, key: str, alias: str, fallback: bool) -
 }
 
 priv fn pick_raw(query: str, body: str, key: str, alias: str, fallback: str) -> str fails { board.model.Error } {
-    let q = query_get(query, key)
+    let q = board.model.query_get(query, key)
     if !q.is_empty() { return q }
     if !alias.is_empty() {
-        let qa = query_get(query, alias)
+        let qa = board.model.query_get(query, alias)
         if !qa.is_empty() { return qa }
     }
     match jraw(body, key)? {
@@ -278,15 +262,15 @@ priv fn now_iso() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn bus_message_fields(m: board.model.BusMessage) -> str {
-    "{\"sequence\":${m.sequence},\"message_id\":${json_escape(m.message_id)},\"idempotency_key\":${json_escape(m.idempotency_key)},\"sender\":${json_escape(m.sender)},\"recipient\":${json_escape(m.recipient)},\"task_id\":${json_escape(m.task_id)},\"kind\":${json_escape(m.kind)},\"summary\":${json_escape(m.summary)},\"evidence\":${m.evidence_json},\"message_sha256\":${json_escape(m.message_sha256)},\"created_at\":${json_escape(m.created_at)},\"class\":${json_escape(m.msg_class)},\"from\":${json_escape(m.from_addr)},\"to\":${json_escape(m.to_addr)},\"via\":${json_escape(m.via)},\"outcome\":${json_escape(m.outcome)},\"session\":${json_escape(m.session)}}"
+    "{\"sequence\":${m.sequence},\"message_id\":${board.model.json_escape(m.message_id)},\"idempotency_key\":${board.model.json_escape(m.idempotency_key)},\"sender\":${board.model.json_escape(m.sender)},\"recipient\":${board.model.json_escape(m.recipient)},\"task_id\":${board.model.json_escape(m.task_id)},\"kind\":${board.model.json_escape(m.kind)},\"summary\":${board.model.json_escape(m.summary)},\"evidence\":${m.evidence_json},\"message_sha256\":${board.model.json_escape(m.message_sha256)},\"created_at\":${board.model.json_escape(m.created_at)},\"class\":${board.model.json_escape(m.msg_class)},\"from\":${board.model.json_escape(m.from_addr)},\"to\":${board.model.json_escape(m.to_addr)},\"via\":${board.model.json_escape(m.via)},\"outcome\":${board.model.json_escape(m.outcome)},\"session\":${board.model.json_escape(m.session)}}"
 }
 
 priv fn bus_item_json(it: board.model.Item<board.model.BusMessage>) -> str {
     let m = it.value
     let ack = if it.acked {
-        ",\"ack\":{\"status\":\"ACKNOWLEDGED\",\"note\":${json_escape(it.ack_note)},\"acknowledged_at\":${json_escape(it.acked_at)}}"
+        ",\"ack\":{\"status\":\"ACKNOWLEDGED\",\"note\":${board.model.json_escape(it.ack_note)},\"acknowledged_at\":${board.model.json_escape(it.acked_at)}}"
     } else { "" }
-    "{\"sequence\":${m.sequence},\"message_id\":${json_escape(m.message_id)},\"idempotency_key\":${json_escape(m.idempotency_key)},\"sender\":${json_escape(m.sender)},\"recipient\":${json_escape(m.recipient)},\"task_id\":${json_escape(m.task_id)},\"kind\":${json_escape(m.kind)},\"summary\":${json_escape(m.summary)},\"evidence\":${m.evidence_json},\"message_sha256\":${json_escape(m.message_sha256)},\"created_at\":${json_escape(m.created_at)},\"class\":${json_escape(m.msg_class)},\"from\":${json_escape(m.from_addr)},\"to\":${json_escape(m.to_addr)},\"via\":${json_escape(m.via)},\"outcome\":${json_escape(m.outcome)},\"session\":${json_escape(m.session)},\"acknowledged\":${it.acked},\"backlog_category\":${json_escape(it.backlog_category)},\"ack_note\":${json_escape(it.ack_note)},\"acked_at\":${json_escape(it.acked_at)}${ack}}"
+    "{\"sequence\":${m.sequence},\"message_id\":${board.model.json_escape(m.message_id)},\"idempotency_key\":${board.model.json_escape(m.idempotency_key)},\"sender\":${board.model.json_escape(m.sender)},\"recipient\":${board.model.json_escape(m.recipient)},\"task_id\":${board.model.json_escape(m.task_id)},\"kind\":${board.model.json_escape(m.kind)},\"summary\":${board.model.json_escape(m.summary)},\"evidence\":${m.evidence_json},\"message_sha256\":${board.model.json_escape(m.message_sha256)},\"created_at\":${board.model.json_escape(m.created_at)},\"class\":${board.model.json_escape(m.msg_class)},\"from\":${board.model.json_escape(m.from_addr)},\"to\":${board.model.json_escape(m.to_addr)},\"via\":${board.model.json_escape(m.via)},\"outcome\":${board.model.json_escape(m.outcome)},\"session\":${board.model.json_escape(m.session)},\"acknowledged\":${it.acked},\"backlog_category\":${board.model.json_escape(it.backlog_category)},\"ack_note\":${board.model.json_escape(it.ack_note)},\"acked_at\":${board.model.json_escape(it.acked_at)}${ack}}"
 }
 
 priv fn read_page_json(page: board.model.ReadPage) -> str {
@@ -317,8 +301,8 @@ priv fn parse_post_input_at(body: str, query: str, at: str) -> board.model.PostI
 
 priv fn post_outcome_json(out: board.model.BusPostOutcome) -> str {
     let warnings: Vec<str> = []
-    for w in out.warnings { warnings.push(json_escape(w)) }
-    "{\"message_id\":${json_escape(out.message_id)},\"sequence\":${out.sequence},\"recipient\":${json_escape(out.recipient)},\"created_at\":${json_escape(out.created_at)},\"duplicate\":${out.duplicate},\"warnings\":[${std.text.join(warnings, ",")}]}"
+    for w in out.warnings { warnings.push(board.model.json_escape(w)) }
+    "{\"message_id\":${board.model.json_escape(out.message_id)},\"sequence\":${out.sequence},\"recipient\":${board.model.json_escape(out.recipient)},\"created_at\":${board.model.json_escape(out.created_at)},\"duplicate\":${out.duplicate},\"warnings\":[${std.text.join(warnings, ",")}]}"
 }
 
 pub fn route_bus_post(body: str, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
@@ -415,14 +399,14 @@ pub fn route_bus_ack(body: str, query: str, at: str) -> board.model.Response nee
         let out = board.store_bus.ack_batch(ids, recipient, note, at)?
         let acks = Vec.new<str>()
         for a in out.acks {
-            acks.push("{\"acknowledged\":${a.acknowledged},\"duplicate\":${a.duplicate},\"acknowledged_at\":${json_escape(a.acknowledged_at)},\"stored_note\":${json_escape(a.stored_note)},\"requested_note_ignored\":${a.requested_note_ignored}}")
+            acks.push("{\"acknowledged\":${a.acknowledged},\"duplicate\":${a.duplicate},\"acknowledged_at\":${board.model.json_escape(a.acknowledged_at)},\"stored_note\":${board.model.json_escape(a.stored_note)},\"requested_note_ignored\":${a.requested_note_ignored}}")
         }
         let resp = json_resp(200, "{\"acks\":[${std.text.join(acks, ",")}],\"acknowledged\":${out.acknowledged},\"duplicates\":${out.duplicates}}")
         return resp
     }
     let mid = pick_str(query, body, "message_id", "id")?
     let out = board.store_bus.ack(mid, recipient, note, at)?
-    json_resp(200, "{\"acknowledged\":${out.acknowledged},\"duplicate\":${out.duplicate},\"acknowledged_at\":${json_escape(out.acknowledged_at)},\"stored_note\":${json_escape(out.stored_note)},\"requested_note_ignored\":${out.requested_note_ignored}}")
+    json_resp(200, "{\"acknowledged\":${out.acknowledged},\"duplicate\":${out.duplicate},\"acknowledged_at\":${board.model.json_escape(out.acknowledged_at)},\"stored_note\":${board.model.json_escape(out.stored_note)},\"requested_note_ignored\":${out.requested_note_ignored}}")
 }
 
 pub fn route_bus_status(query: str, body: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
@@ -436,7 +420,7 @@ pub fn route_bus_asks(query: str, body: str, at: str) -> board.model.Response ne
     let recipient = pick_str(query, body, "recipient", "")?
     if recipient.trim().is_empty() { return err_json(400, "INVALID_INPUT", "recipient is required") }
     let rep = board.store_bus.unresolved_asks(recipient, pick_i64(query, body, "limit", "", 100)?, pick_bool(query, body, "include_resolved", "", false)?, pick_i64(query, body, "before_sequence", "before", 0)?)?
-    json_resp(200, "{\"schema_version\":${json_escape(rep.schema_version)},\"asks\":${rep.asks},\"count\":${rep.count},\"unresolved\":${rep.unresolved},\"has_more\":${rep.has_more},\"next_before_sequence\":${rep.next_before_sequence},\"history_truncated\":${rep.history_truncated}}")
+    json_resp(200, "{\"schema_version\":${board.model.json_escape(rep.schema_version)},\"asks\":${rep.asks},\"count\":${rep.count},\"unresolved\":${rep.unresolved},\"has_more\":${rep.has_more},\"next_before_sequence\":${rep.next_before_sequence},\"history_truncated\":${rep.history_truncated}}")
 }
 
 pub fn route_bus_consume(query: str, body: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
@@ -462,12 +446,12 @@ pub fn route_bus_checkpoint(body: str, query: str, at: str) -> board.model.Respo
             promote: pick_bool(query, body, "promote", "", false)?,
         }
         let cp = board.store_bus.workflow_checkpoint_put(req, at)?
-        return json_resp(200, "{\"campaign\":${json_escape(cp.campaign)},\"actor\":${json_escape(cp.actor)},\"revision\":${cp.revision},\"body\":${json_escape(cp.body)},\"prev_digest\":${json_escape(cp.prev_digest)},\"digest\":${json_escape(cp.digest)},\"message_sequence\":${cp.message_sequence},\"created_at\":${json_escape(cp.created_at)}}")
+        return json_resp(200, "{\"campaign\":${board.model.json_escape(cp.campaign)},\"actor\":${board.model.json_escape(cp.actor)},\"revision\":${cp.revision},\"body\":${board.model.json_escape(cp.body)},\"prev_digest\":${board.model.json_escape(cp.prev_digest)},\"digest\":${board.model.json_escape(cp.digest)},\"message_sequence\":${cp.message_sequence},\"created_at\":${board.model.json_escape(cp.created_at)}}")
     }
     let recipient = pick_str(query, body, "recipient", "")?
     let sequence = pick_i64(query, body, "sequence", "cursor", 0)?
     board.store_bus.checkpoint(recipient, sequence, at)?
-    json_resp(200, "{\"checkpointed\":true,\"recipient\":${json_escape(recipient)},\"sequence\":${sequence},\"updated_at\":${json_escape(at)}}")
+    json_resp(200, "{\"checkpointed\":true,\"recipient\":${board.model.json_escape(recipient)},\"sequence\":${sequence},\"updated_at\":${board.model.json_escape(at)}}")
 }
 
 pub fn bus_route(method: str, path: str, query: str, body: str, at: str) -> Option<board.model.Response> needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
@@ -547,7 +531,7 @@ pub fn handle_with_state(request: board.model.Request, actor_id: str, at: str, s
     }
     defer { if write { state_leave_write(state) } }
     let q = request.query.clone()
-    let wait_raw = query_get(q.clone(), "wait")
+    let wait_raw = board.model.query_get(q.clone(), "wait")
     let is_read_poll = path == "/v1/bus/read" && !wait_raw.is_empty() && wait_raw != "0"
     let is_act_poll = path == "/v1/activity" && (wait_raw == "1" || wait_raw == "true")
     let is_poll = is_read_poll || is_act_poll
@@ -637,7 +621,7 @@ priv fn handle_inner(request: board.model.Request, actor_id: str, at: str, state
         let who_act: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(token, at)?) } catch { _ => Option.None }
         match who_act {
             Option.Some(actor) => {
-                let wait_raw = query_get(request.query.clone(), "wait")
+                let wait_raw = board.model.query_get(request.query.clone(), "wait")
                 let wait_s = std.text.parse_i64(wait_raw.clone()) ?? (if wait_raw == "true" { 1 } else { 0 })
                 let wait = if wait_s < 0 { 0 } else if wait_s > 30 { 30 } else { wait_s }
                 if wait > 0 { return long_poll_activity_state(token.clone(), request.query.clone(), wait.to_u64(), at, state)? }
@@ -667,14 +651,14 @@ pub fn route_get_metrics(actor: board.model.Principal) -> board.model.Response n
 }
 
 pub fn route_messages(actor: board.model.Principal, channel_id: str, query: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    let after = std.text.parse_i64(query_get(query, "after")) ?? 0
-    let before = std.text.parse_i64(query_get(query, "before")) ?? 0
-    let limit = std.text.parse_i64(query_get(query, "limit")) ?? 50
+    let after = std.text.parse_i64(board.model.query_get(query, "after")) ?? 0
+    let before = std.text.parse_i64(board.model.query_get(query, "before")) ?? 0
+    let limit = std.text.parse_i64(board.model.query_get(query, "limit")) ?? 50
     if limit < 1 || limit > 500 { return err_json(422, "validation_error", "limit must be between 1 and 500") }
-    let page = board.store_board.read_messages(actor, channel_id, after, before, limit, false, query_get(query, "thread"), query_get(query, "edits_after"))?
+    let page = board.store_board.read_messages(actor, channel_id, after, before, limit, false, board.model.query_get(query, "thread"), board.model.query_get(query, "edits_after"))?
     let parts = Vec.new<str>()
     for m in page.items {
-        parts.push("{\"id\":${json_escape(m.id)},\"channel_id\":${json_escape(m.channel_id)},\"seq\":${m.seq},\"sender\":${json_escape(m.sender)},\"body\":${json_escape(m.body)},\"reply_to\":${json_escape(m.reply_to)},\"thread_id\":${json_escape(m.thread_id)},\"created_at\":${json_escape(m.created_at)},\"edit_rev\":${m.edit_rev}}")
+        parts.push("{\"id\":${board.model.json_escape(m.id)},\"channel_id\":${board.model.json_escape(m.channel_id)},\"seq\":${m.seq},\"sender\":${board.model.json_escape(m.sender)},\"body\":${board.model.json_escape(m.body)},\"reply_to\":${board.model.json_escape(m.reply_to)},\"thread_id\":${board.model.json_escape(m.thread_id)},\"created_at\":${board.model.json_escape(m.created_at)},\"edit_rev\":${m.edit_rev}}")
     }
     json_resp(200, "{\"items\":[${std.text.join(parts, ",")}],\"next_cursor\":${page.next_cursor},\"has_more\":${page.has_more}}")
 }
@@ -695,7 +679,7 @@ pub fn route_post_message(actor: board.model.Principal, channel_id: str, idempot
     }
     let m = board.store_board.post_message(actor, input)?
     let status: u16 = if prior is Option.Some(_) { 200 } else { 201 }
-    let r = json_resp(status, "{\"id\":${json_escape(m.id)},\"channel_id\":${json_escape(m.channel_id)},\"seq\":${m.seq},\"body\":${json_escape(m.body)}}")
+    let r = json_resp(status, "{\"id\":${board.model.json_escape(m.id)},\"channel_id\":${board.model.json_escape(m.channel_id)},\"seq\":${m.seq},\"body\":${board.model.json_escape(m.body)}}")
     if prior is Option.Some(_) {
         board.model.Response { status: r.status, content_type: r.content_type, body: r.body, headers_json: "{\"Idempotent-Replayed\":\"true\"}" }
     } else { r }
@@ -704,29 +688,29 @@ pub fn route_post_message(actor: board.model.Principal, channel_id: str, idempot
 pub fn route_activity(actor: board.model.Principal, query: str, wait: bool, at: str) -> board.model.Response needs { std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let _ = wait
     let _ = at
-    let cleanup = query_get(query, "after")
-    let limit = std.text.parse_i64(query_get(query, "limit")) ?? 50
+    let cleanup = board.model.query_get(query, "after")
+    let limit = std.text.parse_i64(board.model.query_get(query, "limit")) ?? 50
     let channels = board.store_board.list_channels(actor, false)?
     let parts = Vec.new<str>()
     for c in channels {
         let page = board.store_board.read_messages(actor, c.id.clone(), 0, 0, limit, false, "", "")?
         for m in page.items {
-            parts.push("{\"reason\":\"unread\",\"message\":{\"id\":${json_escape(m.id)},\"channel_id\":${json_escape(c.id)},\"seq\":${m.seq},\"sender\":${json_escape(m.sender)},\"body\":${json_escape(m.body)},\"created_at\":${json_escape(m.created_at)}}}")
+            parts.push("{\"reason\":\"unread\",\"message\":{\"id\":${board.model.json_escape(m.id)},\"channel_id\":${board.model.json_escape(c.id)},\"seq\":${m.seq},\"sender\":${board.model.json_escape(m.sender)},\"body\":${board.model.json_escape(m.body)},\"created_at\":${board.model.json_escape(m.created_at)}}}")
             if parts.len().to_i64() >= limit { break }
         }
         if parts.len().to_i64() >= limit { break }
     }
-    json_resp(200, "{\"items\":[${std.text.join(parts, ",")}],\"next_cursor\":${json_escape(cleanup)}}")
+    json_resp(200, "{\"items\":[${std.text.join(parts, ",")}],\"next_cursor\":${board.model.json_escape(cleanup)}}")
 }
 
 pub fn route_storage(actor: board.model.Principal, method: str, path: str, data: [u8], at: str) -> board.model.Response needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let parts = std.text.split(path, "/")
     let handle = if parts.len() > 0 { parts[0].clone() } else { "" }
     if method == "GET" && (parts.len() == 1 || (parts.len() == 2 && parts[1].is_empty())) {
-        let files = board.store_assets.storage_list(actor, handle, query_get("", "prefix"), 100)?
+        let files = board.store_assets.storage_list(actor, handle, board.model.query_get("", "prefix"), 100)?
         let arr = Vec.new<str>()
         for f in files {
-            arr.push("{\"handle\":${json_escape(f.handle)},\"path\":${json_escape(f.path)},\"bytes\":${f.bytes},\"content_type\":${json_escape(f.content_type)},\"updated_at\":${json_escape(f.updated_at)}}")
+            arr.push("{\"handle\":${board.model.json_escape(f.handle)},\"path\":${board.model.json_escape(f.path)},\"bytes\":${f.bytes},\"content_type\":${board.model.json_escape(f.content_type)},\"updated_at\":${board.model.json_escape(f.updated_at)}}")
         }
         return json_resp(200, "[${std.text.join(arr, ",")}]")
     }
@@ -737,7 +721,7 @@ pub fn route_storage(actor: board.model.Principal, method: str, path: str, data:
     } else { "" }
     if method == "PUT" {
         let f = board.store_assets.storage_put(actor, handle, inner, "application/octet-stream", data, at)?
-        return json_resp(201, "{\"handle\":${json_escape(f.handle)},\"path\":${json_escape(f.path)},\"bytes\":${f.bytes},\"content_type\":${json_escape(f.content_type)},\"updated_at\":${json_escape(f.updated_at)}}")
+        return json_resp(201, "{\"handle\":${board.model.json_escape(f.handle)},\"path\":${board.model.json_escape(f.path)},\"bytes\":${f.bytes},\"content_type\":${board.model.json_escape(f.content_type)},\"updated_at\":${board.model.json_escape(f.updated_at)}}")
     }
     if method == "DELETE" {
         board.store_assets.storage_delete(actor, handle, inner, at)?
@@ -959,7 +943,7 @@ pub layer BoardHttpAppWith(move state: ServerState): http.App needs { std.sys.Fs
         let path = std.bytes.to_str(req.path()) ?? ""
         let query = std.bytes.to_str(req.query()) ?? ""
         let body = std.bytes.to_str(req.body_bytes()) ?? ""
-        let hdrs = "{\"Idempotency-Key\":${json_escape(req.header("Idempotency-Key") ?? "")},\"Authorization\":${json_escape(req.header("Authorization") ?? "")},\"X-Msgboard-Token\":${json_escape(req.header("X-Msgboard-Token") ?? "")},\"Range\":${json_escape(req.header("Range") ?? "")},\"X-Filename\":${json_escape(req.header("X-Filename") ?? "")},\"X-Checksum-Sha256\":${json_escape(req.header("X-Checksum-Sha256") ?? "")}}"
+        let hdrs = "{\"Idempotency-Key\":${board.model.json_escape(req.header("Idempotency-Key") ?? "")},\"Authorization\":${board.model.json_escape(req.header("Authorization") ?? "")},\"X-Msgboard-Token\":${board.model.json_escape(req.header("X-Msgboard-Token") ?? "")},\"Range\":${board.model.json_escape(req.header("Range") ?? "")},\"X-Filename\":${board.model.json_escape(req.header("X-Filename") ?? "")},\"X-Checksum-Sha256\":${board.model.json_escape(req.header("X-Checksum-Sha256") ?? "")}}"
         let at = try { now_iso()? } catch { _ => "1970-01-01T00:00:00Z" }
         let breq = board.model.Request { method: method, path: path, query: query, headers_json: hdrs, body: body, token: "" }
         let res: board.model.Response = try {
@@ -1022,7 +1006,7 @@ pub layer BoardHttpApp: http.App needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.
         let path = std.bytes.to_str(req.path()) ?? ""
         let query = std.bytes.to_str(req.query()) ?? ""
         let body = std.bytes.to_str(req.body_bytes()) ?? ""
-        let hdrs = "{\"Idempotency-Key\":${json_escape(req.header("Idempotency-Key") ?? "")},\"Authorization\":${json_escape(req.header("Authorization") ?? "")},\"X-Msgboard-Token\":${json_escape(req.header("X-Msgboard-Token") ?? "")},\"Range\":${json_escape(req.header("Range") ?? "")},\"X-Filename\":${json_escape(req.header("X-Filename") ?? "")},\"X-Checksum-Sha256\":${json_escape(req.header("X-Checksum-Sha256") ?? "")}}"
+        let hdrs = "{\"Idempotency-Key\":${board.model.json_escape(req.header("Idempotency-Key") ?? "")},\"Authorization\":${board.model.json_escape(req.header("Authorization") ?? "")},\"X-Msgboard-Token\":${board.model.json_escape(req.header("X-Msgboard-Token") ?? "")},\"Range\":${board.model.json_escape(req.header("Range") ?? "")},\"X-Filename\":${board.model.json_escape(req.header("X-Filename") ?? "")},\"X-Checksum-Sha256\":${board.model.json_escape(req.header("X-Checksum-Sha256") ?? "")}}"
         let at = try { now_iso()? } catch { _ => "1970-01-01T00:00:00Z" }
         let breq = board.model.Request { method: method, path: path, query: query, headers_json: hdrs, body: body, token: "" }
         let res: board.model.Response = try {

@@ -126,29 +126,6 @@ priv fn sha256_hex(s: str) -> str {
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s).view_of()))
 }
 
-priv fn json_escape(s: str) -> str {
-    let out = "\""
-    for c in s.chars() {
-        if c == 34u32 {
-            out.push("\\\"")
-        } else if c == 92u32 {
-            out.push("\\\\")
-        } else if c == 10u32 {
-            out.push("\\n")
-        } else if c == 13u32 {
-            out.push("\\r")
-        } else if c == 9u32 {
-            out.push("\\t")
-        } else if c < 32u32 {
-            out.push(" ")
-        } else {
-            out.push(std.text.from_scalar(c))
-        }
-    }
-    out.push("\"")
-    out
-}
-
 priv fn bool_json(v: bool) -> str {
     if v { "true" } else { "false" }
 }
@@ -905,7 +882,7 @@ pub fn list_thread_subscriptions(actor_id: str, channel_id: str, roots_json: str
     let i: u64 = 0
     for k in keys {
         if i > 0 { out.push(",") }
-        out.push(json_escape(k))
+        out.push(board.model.json_escape(k))
         out.push(":")
         out.push(bool_json(vals[i]))
         i = i + 1
@@ -938,14 +915,14 @@ pub fn list_me_threads(actor_id: str, limit: i64, before: str, summary: bool) ->
     for r in rows {
         if i > 0 { out.push(",") }
         out.push("{\"channel_id\":")
-        out.push(json_escape(r.channel_id))
+        out.push(board.model.json_escape(r.channel_id))
         out.push(",\"thread_id\":")
-        out.push(json_escape(r.thread_id))
+        out.push(board.model.json_escape(r.thread_id))
         if summary {
             let last = sql"SELECT body FROM messages WHERE channel_id = ${r.channel_id} AND (id = ${r.thread_id} OR thread_id = ${r.thread_id}) AND deleted_at = '' ORDER BY seq DESC LIMIT 1".scalar_opt<str>()?
             out.push(",\"summary\":")
             match last {
-                Option.Some(s) => out.push(json_escape(s)),
+                Option.Some(s) => out.push(board.model.json_escape(s)),
                 Option.None => out.push("null"),
             }
         }
@@ -968,7 +945,7 @@ pub fn list_pin_delegates(actor_id: str) -> str needs { sql.Db, sql.sqlite.Sqlit
     let i: u64 = 0
     for r in rows {
         if i > 0 { out.push(",") }
-        out.push(json_escape(r.delegate_id))
+        out.push(board.model.json_escape(r.delegate_id))
         i = i + 1
     }
     out.push("]")
@@ -986,15 +963,15 @@ pub fn delete_pin_delegate(actor_id: str, delegate_id: str, at: str) -> () needs
 
 pub fn get_me(actor: board.model.Principal) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let out = "{\"id\":"
-    out.push(json_escape(actor.id))
+    out.push(board.model.json_escape(actor.id))
     out.push(",\"name\":")
-    out.push(json_escape(actor.name))
+    out.push(board.model.json_escape(actor.name))
     out.push(",\"kind\":")
-    out.push(json_escape(actor.kind))
+    out.push(board.model.json_escape(actor.kind))
     out.push(",\"role\":")
-    out.push(json_escape(actor.role))
+    out.push(board.model.json_escape(actor.role))
     out.push(",\"owner_id\":")
-    out.push(json_escape(actor.owner_id))
+    out.push(board.model.json_escape(actor.owner_id))
     out.push(",\"suspended\":")
     out.push(bool_json(actor.suspended))
     out.push("}")
@@ -1026,7 +1003,7 @@ pub fn ping_trust(actor_id: str, trusted_json: str, at: str) -> str needs { sql.
     for r in rows {
         if i > 0 { out.push(",") }
         out.push("{\"id\":")
-        out.push(json_escape(r.delegate_id))
+        out.push(board.model.json_escape(r.delegate_id))
         out.push("}")
         i = i + 1
     }
@@ -1049,9 +1026,9 @@ pub fn list_channel_groups(actor_id: str) -> str needs { sql.Db, sql.sqlite.Sqli
     for r in rows {
         if i > 0 { out.push(",") }
         out.push("{\"id\":")
-        out.push(json_escape(r.id))
+        out.push(board.model.json_escape(r.id))
         out.push(",\"name\":")
-        out.push(json_escape(r.name))
+        out.push(board.model.json_escape(r.name))
         out.push(",\"position\":")
         out.push(std.text.show(r.position))
         out.push("}")

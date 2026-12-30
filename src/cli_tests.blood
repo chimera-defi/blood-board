@@ -577,3 +577,16 @@ test "bus/T07-ack-batch: ack-many reports acknowledged and remaining unacked" {
         }
     }
 }
+
+test "cli/json-control: posted summary with U+0001 reads back as valid JSON" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let posted = board.cli.cmd_post(["--idempotency-key", "ctrl-cli", "--sender", "alice", "--recipient", "bob", "--kind", "note", "--summary", "bad\x01byte"])?
+            let _ = std.json.Doc.parse(posted)?
+            let unread = board.cli.cmd_read(["--recipient", "bob"])?
+            let _ = std.json.Doc.parse(unread)?
+            assert unread.contains("\\u0001")
+        }
+    }
+}

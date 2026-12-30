@@ -28,6 +28,14 @@ priv fn query_source(mut db: bsqlite.Database, q: str) -> bsqlite.RowSet needs {
     }
 }
 
+priv fn query_source_params(mut db: bsqlite.Database, q: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { board.model.Error } {
+    try {
+        db.query_params(q, params)?
+    } catch {
+        _ => fail import_error("source query failed"),
+    }
+}
+
 priv fn int_at(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
     if row >= rs.rows.len() { return 0 }
     if col >= rs.rows[row].vals.len() { return 0 }
@@ -271,10 +279,9 @@ priv fn checkpoint_fields(evidence_json: str) -> (i64, str, str) {
 
 priv fn copy_checkpoints(mut db: bsqlite.Database, checkpoint_sender: str) -> () needs { std.sys.Fs, sql.Db } fails { sql.Error, board.model.Error } {
     let offset: u64 = 0
-    let cp_escaped = std.text.replace(checkpoint_sender, "'", "''")
     while true {
-        let q = "SELECT sequence, task_id, recipient, summary, evidence_json, created_at FROM coordination_messages WHERE sender = '${cp_escaped}' AND kind = 'CHECKPOINT' ORDER BY sequence LIMIT 10000 OFFSET ${offset}"
-        let rows = query_source(mut db, q)?
+        let q = "SELECT sequence, task_id, recipient, summary, evidence_json, created_at FROM coordination_messages WHERE sender = ? AND kind = 'CHECKPOINT' ORDER BY sequence LIMIT 10000 OFFSET ?"
+        let rows = query_source_params(mut db, q, [bsqlite.OwnedVal.text(checkpoint_sender.clone()), bsqlite.OwnedVal.Int(offset.to_i64())])?
         if rows.len() == 0 { break }
         sql.tx_write(|mut tx: sql.Tx| -> () {
             for i in 0..rows.len() {

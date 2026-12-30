@@ -79,20 +79,12 @@ priv struct DashThreadRow {
     pub last_seq: i64,
 }
 
-priv fn json_escape(s: str) -> str {
-    let a = std.text.replace(s, "\\", "\\\\")
-    let b = std.text.replace(a, "\"", "\\\"")
-    let c = std.text.replace(b, "\n", "\\n")
-    let d = std.text.replace(c, "\r", "\\r")
-    "\"${std.text.replace(d, "\t", "\\t")}\""
-}
-
 priv fn json_resp(status: u16, body: str) -> board.model.Response {
     board.model.Response { status: status, content_type: "application/json", body: body.clone(), headers_json: "{}" }
 }
 
 priv fn err_json(status: u16, code: str, message: str) -> board.model.Response {
-    json_resp(status, "{\"error\":{\"code\":${json_escape(code)},\"message\":${json_escape(message)}}}")
+    json_resp(status, "{\"error\":{\"code\":${board.model.json_escape(code)},\"message\":${board.model.json_escape(message)}}}")
 }
 
 priv fn unauthorized() -> board.model.Response {
@@ -111,14 +103,6 @@ priv fn err_resp(e: board.model.Error) -> board.model.Response {
         board.model.Error.RevisionConflict { expected, actual } => err_json(409, "revision_conflict", "expected ${expected} got ${actual}"),
         _ => err_json(500, "internal", "internal error"),
     }
-}
-
-priv fn query_get(query: str, key: str) -> str {
-    for part in std.text.split(query, "&") {
-        let kv = std.text.split(part, "=")
-        if kv.len() == 2 && kv[0] == key { return kv[1].clone() }
-    }
-    ""
 }
 
 priv fn header_get(headers_json: str, name: str) -> str {
@@ -199,15 +183,15 @@ priv fn html_escape(s: str) -> str {
 }
 
 priv fn principal_json(p: board.model.Principal) -> str {
-    "{\"id\":${json_escape(p.id)},\"name\":${json_escape(p.name)},\"kind\":${json_escape(p.kind)},\"role\":${json_escape(p.role)},\"owner_id\":${json_escape(p.owner_id)},\"suspended\":${p.suspended},\"created_at\":${json_escape(p.created_at)}}"
+    "{\"id\":${board.model.json_escape(p.id)},\"name\":${board.model.json_escape(p.name)},\"kind\":${board.model.json_escape(p.kind)},\"role\":${board.model.json_escape(p.role)},\"owner_id\":${board.model.json_escape(p.owner_id)},\"suspended\":${p.suspended},\"created_at\":${board.model.json_escape(p.created_at)}}"
 }
 
 priv fn channel_json(c: board.model.Channel) -> str {
-    "{\"id\":${json_escape(c.id)},\"name\":${json_escape(c.name)},\"description\":${json_escape(c.description)},\"kind\":${json_escape(c.kind)},\"post_mode\":${json_escape(c.post_mode)},\"created_by\":${json_escape(c.created_by)},\"archived\":${c.archived},\"next_seq\":${c.next_seq},\"edit_rev\":${c.edit_rev}}"
+    "{\"id\":${board.model.json_escape(c.id)},\"name\":${board.model.json_escape(c.name)},\"description\":${board.model.json_escape(c.description)},\"kind\":${board.model.json_escape(c.kind)},\"post_mode\":${board.model.json_escape(c.post_mode)},\"created_by\":${board.model.json_escape(c.created_by)},\"archived\":${c.archived},\"next_seq\":${c.next_seq},\"edit_rev\":${c.edit_rev}}"
 }
 
 priv fn message_json(m: board.model.BoardMessage) -> str {
-    "{\"id\":${json_escape(m.id)},\"channel_id\":${json_escape(m.channel_id)},\"seq\":${m.seq},\"sender\":${json_escape(m.sender)},\"body\":${json_escape(m.body)},\"reply_to\":${json_escape(m.reply_to)},\"thread_id\":${json_escape(m.thread_id)},\"created_at\":${json_escape(m.created_at)},\"edited_at\":${json_escape(m.edited_at)},\"edit_rev\":${m.edit_rev},\"attachments_json\":${json_escape(m.attachments_json)},\"progress_json\":${json_escape(m.progress_json)},\"spin_off\":${json_escape(m.spin_off)}}"
+    "{\"id\":${board.model.json_escape(m.id)},\"channel_id\":${board.model.json_escape(m.channel_id)},\"seq\":${m.seq},\"sender\":${board.model.json_escape(m.sender)},\"body\":${board.model.json_escape(m.body)},\"reply_to\":${board.model.json_escape(m.reply_to)},\"thread_id\":${board.model.json_escape(m.thread_id)},\"created_at\":${board.model.json_escape(m.created_at)},\"edited_at\":${board.model.json_escape(m.edited_at)},\"edit_rev\":${m.edit_rev},\"attachments_json\":${board.model.json_escape(m.attachments_json)},\"progress_json\":${board.model.json_escape(m.progress_json)},\"spin_off\":${board.model.json_escape(m.spin_off)}}"
 }
 
 priv fn message_from_row(r: MsgHttpRow) -> board.model.BoardMessage {
@@ -221,23 +205,23 @@ priv fn message_from_row(r: MsgHttpRow) -> board.model.BoardMessage {
 }
 
 priv fn task_json(t: board.model.TaskItem) -> str {
-    "{\"id\":${json_escape(t.id)},\"channel_id\":${json_escape(t.channel_id)},\"key\":${json_escape(t.key)},\"status\":${json_escape(t.status)},\"title\":${json_escape(t.title)},\"body\":${json_escape(t.body)},\"owner_id\":${json_escape(t.owner_id)},\"message_id\":${json_escape(t.message_id)},\"created_at\":${json_escape(t.created_at)},\"updated_at\":${json_escape(t.updated_at)},\"edit_rev\":${t.edit_rev}}"
+    "{\"id\":${board.model.json_escape(t.id)},\"channel_id\":${board.model.json_escape(t.channel_id)},\"key\":${board.model.json_escape(t.key)},\"status\":${board.model.json_escape(t.status)},\"title\":${board.model.json_escape(t.title)},\"body\":${board.model.json_escape(t.body)},\"owner_id\":${board.model.json_escape(t.owner_id)},\"message_id\":${board.model.json_escape(t.message_id)},\"created_at\":${board.model.json_escape(t.created_at)},\"updated_at\":${board.model.json_escape(t.updated_at)},\"edit_rev\":${t.edit_rev}}"
 }
 
 priv fn attachment_json(a: board.model.Attachment) -> str {
-    "{\"id\":${json_escape(a.id)},\"upload_id\":${json_escape(a.upload_id)},\"channel_id\":${json_escape(a.channel_id)},\"filename\":${json_escape(a.filename)},\"content_type\":${json_escape(a.content_type)},\"bytes\":${a.bytes},\"checksum_sha256\":${json_escape(a.checksum_sha256)},\"published\":${a.published},\"created_at\":${json_escape(a.created_at)}}"
+    "{\"id\":${board.model.json_escape(a.id)},\"upload_id\":${board.model.json_escape(a.upload_id)},\"channel_id\":${board.model.json_escape(a.channel_id)},\"filename\":${board.model.json_escape(a.filename)},\"content_type\":${board.model.json_escape(a.content_type)},\"bytes\":${a.bytes},\"checksum_sha256\":${board.model.json_escape(a.checksum_sha256)},\"published\":${a.published},\"created_at\":${board.model.json_escape(a.created_at)}}"
 }
 
 priv fn doc_json(d: board.model.DocVersion) -> str {
-    "{\"channel_id\":${json_escape(d.channel_id)},\"version\":${d.version},\"body\":${json_escape(d.body)},\"author_id\":${json_escape(d.author_id)},\"created_at\":${json_escape(d.created_at)}}"
+    "{\"channel_id\":${board.model.json_escape(d.channel_id)},\"version\":${d.version},\"body\":${board.model.json_escape(d.body)},\"author_id\":${board.model.json_escape(d.author_id)},\"created_at\":${board.model.json_escape(d.created_at)}}"
 }
 
 priv fn summary_json(s: board.model.Summary) -> str {
-    "{\"id\":${json_escape(s.id)},\"request_id\":${json_escape(s.request_id)},\"channel_id\":${json_escape(s.channel_id)},\"thread_id\":${json_escape(s.thread_id)},\"body\":${json_escape(s.body)},\"agent_id\":${json_escape(s.agent_id)},\"created_at\":${json_escape(s.created_at)}}"
+    "{\"id\":${board.model.json_escape(s.id)},\"request_id\":${board.model.json_escape(s.request_id)},\"channel_id\":${board.model.json_escape(s.channel_id)},\"thread_id\":${board.model.json_escape(s.thread_id)},\"body\":${board.model.json_escape(s.body)},\"agent_id\":${board.model.json_escape(s.agent_id)},\"created_at\":${board.model.json_escape(s.created_at)}}"
 }
 
 priv fn summary_req_json(r: board.model.SummaryRequest) -> str {
-    "{\"id\":${json_escape(r.id)},\"channel_id\":${json_escape(r.channel_id)},\"thread_id\":${json_escape(r.thread_id)},\"requester_id\":${json_escape(r.requester_id)},\"agent_id\":${json_escape(r.agent_id)},\"status\":${json_escape(r.status)},\"created_at\":${json_escape(r.created_at)}}"
+    "{\"id\":${board.model.json_escape(r.id)},\"channel_id\":${board.model.json_escape(r.channel_id)},\"thread_id\":${board.model.json_escape(r.thread_id)},\"requester_id\":${board.model.json_escape(r.requester_id)},\"agent_id\":${board.model.json_escape(r.agent_id)},\"status\":${board.model.json_escape(r.status)},\"created_at\":${board.model.json_escape(r.created_at)}}"
 }
 
 priv fn principals_json(items: Vec<board.model.Principal>) -> str {
@@ -334,7 +318,7 @@ priv fn roots_json(roots_query: str) -> str {
     let i: u64 = 0
     for part in std.text.split(roots_query, ",") {
         if i > 0u64 { out.push(",") }
-        out.push(json_escape(part.trim()))
+        out.push(board.model.json_escape(part.trim()))
         i = i + 1u64
     }
     out.push("]")
@@ -343,7 +327,7 @@ priv fn roots_json(roots_query: str) -> str {
 
 priv fn channels_list(query: str) -> Vec<str> {
     let out = Vec.new<str>()
-    let raw = query_get(query, "channels")
+    let raw = board.model.query_get(query, "channels")
     if raw.trim().is_empty() { return out }
     for part in std.text.split(raw, ",") {
         if !part.trim().is_empty() { out.push(part.trim().clone()) }
@@ -352,12 +336,12 @@ priv fn channels_list(query: str) -> Vec<str> {
 }
 
 priv fn activity_query(actor: board.model.Principal, query: str) -> board.model.ActivityQuery {
-    let limit = std.text.parse_i64(query_get(query, "limit")) ?? 50
-    let unread = query_get(query, "unread") == "true" || query_get(query, "unread") == "1"
-    let reactions = query_get(query, "reactions") == "true" || query_get(query, "reactions") == "1"
+    let limit = std.text.parse_i64(board.model.query_get(query, "limit")) ?? 50
+    let unread = board.model.query_get(query, "unread") == "true" || board.model.query_get(query, "unread") == "1"
+    let reactions = board.model.query_get(query, "reactions") == "true" || board.model.query_get(query, "reactions") == "1"
     board.model.ActivityQuery {
         principal_id: actor.id.clone(),
-        after: query_get(query, "after"),
+        after: board.model.query_get(query, "after"),
         limit: limit,
         channels: channels_list(query.clone()),
         reactions: reactions,
@@ -372,18 +356,18 @@ priv fn activity_response(items: Vec<board.model.ActivityItem>, after: str) -> b
     let last_id = after.clone()
     for it in items {
         if i > 0u64 { out.push(",") }
-        out.push("{\"reason\":${json_escape(it.reason)},\"unread\":${it.unread},\"message\":${message_json(it.message)}}")
+        out.push("{\"reason\":${board.model.json_escape(it.reason)},\"unread\":${it.unread},\"message\":${message_json(it.message)}}")
         last_id = it.message.id.clone()
         i = i + 1u64
     }
     out.push("]")
-    json_resp(200, "{\"items\":${out},\"next_cursor\":${json_escape(last_id)}}")
+    json_resp(200, "{\"items\":${out},\"next_cursor\":${board.model.json_escape(last_id)}}")
 }
 
 pub fn route_activity_http(actor: board.model.Principal, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let q = activity_query(actor, query)
     let items = board.store_board_more.activity(q, at)?
-    activity_response(items, query_get(query, "after"))
+    activity_response(items, board.model.query_get(query, "after"))
 }
 
 priv fn page_head() -> str {
@@ -395,13 +379,13 @@ pub fn dashboard_html() -> str {
 }
 
 pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    let sender = query_get(query.clone(), "sender")
-    let recipient = query_get(query.clone(), "recipient")
-    let kind = query_get(query.clone(), "kind")
-    let msg_class = query_get(query.clone(), "class")
-    let thread_id = query_get(query.clone(), "thread")
-    let before = std.text.parse_i64(query_get(query.clone(), "before")) ?? 0
-    let limit = std.text.parse_i64(query_get(query.clone(), "limit")) ?? 50
+    let sender = board.model.query_get(query.clone(), "sender")
+    let recipient = board.model.query_get(query.clone(), "recipient")
+    let kind = board.model.query_get(query.clone(), "kind")
+    let msg_class = board.model.query_get(query.clone(), "class")
+    let thread_id = board.model.query_get(query.clone(), "thread")
+    let before = std.text.parse_i64(board.model.query_get(query.clone(), "before")) ?? 0
+    let limit = std.text.parse_i64(board.model.query_get(query.clone(), "limit")) ?? 50
     let rows = board.store_bus.bus_view(board.model.BusViewQuery { sender: sender, recipient: recipient, kind: kind, msg_class: msg_class, thread: thread_id, before_sequence: before, limit: limit })?
     let out = "${page_head()}<nav class=\"views\"><a href=\"#bus\">Bus</a><a href=\"#channels\">Channels</a><a href=\"#messages\">Messages</a><a href=\"#threads\">Threads</a></nav><section id=\"bus\"><h2>Bus</h2><form method=\"get\"><input name=\"sender\" placeholder=\"sender\"><input name=\"recipient\" placeholder=\"recipient\"><input name=\"kind\" placeholder=\"kind\"><input name=\"class\" placeholder=\"class\"><input name=\"thread\" placeholder=\"thread\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"bus-table\" class=\"stack\"><thead><tr><th>Sequence</th><th>Created</th><th>Sender</th><th>Recipient</th><th>Kind</th><th>Class</th><th>Summary</th></tr></thead><tbody>"
     for m in rows {
@@ -409,8 +393,8 @@ pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite }
     }
     out.push("</tbody></table></div></section>")
 
-    let ch_name = query_get(query.clone(), "ch_name")
-    let ch_kind = query_get(query.clone(), "ch_kind")
+    let ch_name = board.model.query_get(query.clone(), "ch_name")
+    let ch_kind = board.model.query_get(query.clone(), "ch_kind")
     let ch_rows = sql.query_as<DashChannelRow>("SELECT id, name, description, kind, archived, next_seq, created_at FROM channels WHERE (? = '' OR name LIKE '%' || ? || '%') AND (? = '' OR kind = ?) ORDER BY name LIMIT 200", [sql.text(ch_name), sql.text(ch_name), sql.text(ch_kind), sql.text(ch_kind)])?
     out.push("<section id=\"channels\"><h2>Channels</h2><form method=\"get\"><input name=\"ch_name\" placeholder=\"name\"><input name=\"ch_kind\" placeholder=\"kind\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"channels-table\" class=\"stack\"><thead><tr><th>Name</th><th>Kind</th><th>Description</th><th>Next seq</th><th>Archived</th><th>Created</th></tr></thead><tbody>")
     for c in ch_rows {
@@ -418,10 +402,10 @@ pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite }
     }
     out.push("</tbody></table></div></section>")
 
-    let msg_channel = query_get(query.clone(), "msg_channel")
-    let msg_sender = query_get(query.clone(), "msg_sender")
-    let msg_q = query_get(query.clone(), "msg_q")
-    let msg_limit = std.text.parse_i64(query_get(query.clone(), "msg_limit")) ?? 50
+    let msg_channel = board.model.query_get(query.clone(), "msg_channel")
+    let msg_sender = board.model.query_get(query.clone(), "msg_sender")
+    let msg_q = board.model.query_get(query.clone(), "msg_q")
+    let msg_limit = std.text.parse_i64(board.model.query_get(query.clone(), "msg_limit")) ?? 50
     let mlim = if msg_limit < 1 { 1 } else if msg_limit > 200 { 200 } else { msg_limit }
     let msg_rows = sql.query_as<DashMessageRow>("SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at FROM messages WHERE deleted_at = '' AND (? = '' OR channel_id = ?) AND (? = '' OR sender_id = ?) AND (? = '' OR body LIKE '%' || ? || '%') ORDER BY rowid DESC LIMIT ?", [sql.text(msg_channel), sql.text(msg_channel), sql.text(msg_sender), sql.text(msg_sender), sql.text(msg_q), sql.text(msg_q), sql.int(mlim)])?
     out.push("<section id=\"messages\"><h2>Messages</h2><form method=\"get\"><input name=\"msg_channel\" placeholder=\"channel\"><input name=\"msg_sender\" placeholder=\"sender\"><input name=\"msg_q\" placeholder=\"text\"><input name=\"msg_limit\" placeholder=\"limit\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"messages-table\" class=\"stack\"><thead><tr><th>Channel</th><th>Seq</th><th>Sender</th><th>Body</th><th>Thread</th><th>Created</th></tr></thead><tbody>")
@@ -430,10 +414,10 @@ pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite }
     }
     out.push("</tbody></table></div></section>")
 
-    let th_channel = query_get(query.clone(), "th_channel")
-    let th_sender = query_get(query.clone(), "th_sender")
-    let th_q = query_get(query.clone(), "th_q")
-    let th_limit = std.text.parse_i64(query_get(query.clone(), "th_limit")) ?? 50
+    let th_channel = board.model.query_get(query.clone(), "th_channel")
+    let th_sender = board.model.query_get(query.clone(), "th_sender")
+    let th_q = board.model.query_get(query.clone(), "th_q")
+    let th_limit = std.text.parse_i64(board.model.query_get(query.clone(), "th_limit")) ?? 50
     let tlim = if th_limit < 1 { 1 } else if th_limit > 200 { 200 } else { th_limit }
     let th_rows = sql.query_as<DashThreadRow>("SELECT m.id, m.channel_id, m.seq, m.sender_id, m.body, m.created_at, COUNT(r.seq) AS replies, MAX(r.seq) AS last_seq FROM messages m JOIN messages r ON r.channel_id = m.channel_id AND r.thread_id = m.id AND r.deleted_at = '' WHERE m.deleted_at = '' AND m.thread_id = '' AND (? = '' OR m.channel_id = ?) AND (? = '' OR m.sender_id = ?) AND (? = '' OR m.body LIKE '%' || ? || '%') GROUP BY m.id, m.channel_id, m.seq, m.sender_id, m.body, m.created_at ORDER BY last_seq DESC LIMIT ?", [sql.text(th_channel), sql.text(th_channel), sql.text(th_sender), sql.text(th_sender), sql.text(th_q), sql.text(th_q), sql.int(tlim)])?
     out.push("<section id=\"threads\"><h2>Threads</h2><form method=\"get\"><input name=\"th_channel\" placeholder=\"channel\"><input name=\"th_sender\" placeholder=\"root sender\"><input name=\"th_q\" placeholder=\"text\"><input name=\"th_limit\" placeholder=\"limit\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"threads-table\" class=\"stack\"><thead><tr><th>Thread</th><th>Channel</th><th>Seq</th><th>Root sender</th><th>Root text</th><th>Replies</th><th>Last seq</th></tr></thead><tbody>")
@@ -458,19 +442,19 @@ pub fn route_channels(actor: board.model.Principal) -> board.model.Response need
 }
 
 pub fn route_messages_get(actor: board.model.Principal, channel_id: str, query: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    let after = std.text.parse_i64(query_get(query, "after")) ?? 0
-    let before = std.text.parse_i64(query_get(query, "before")) ?? 0
-    let limit = std.text.parse_i64(query_get(query, "limit")) ?? 50
+    let after = std.text.parse_i64(board.model.query_get(query, "after")) ?? 0
+    let before = std.text.parse_i64(board.model.query_get(query, "before")) ?? 0
+    let limit = std.text.parse_i64(board.model.query_get(query, "limit")) ?? 50
     if limit < 1 || limit > 500 {
         return err_json(422, "validation_error", "limit must be between 1 and 500")
     }
-    if before > 0 && query_get(query, "wait") != "" && query_get(query, "wait") != "0" {
+    if before > 0 && board.model.query_get(query, "wait") != "" && board.model.query_get(query, "wait") != "0" {
         return err_json(400, "invalid_request", "wait cannot be combined with before")
     }
-    let top_level_raw = query_get(query, "top_level")
+    let top_level_raw = board.model.query_get(query, "top_level")
     let top_level = top_level_raw == "true" || top_level_raw == "1"
-    let thread = query_get(query, "thread")
-    let edits_after = query_get(query, "edits_after")
+    let thread = board.model.query_get(query, "thread")
+    let edits_after = board.model.query_get(query, "edits_after")
     let page = board.store_board.read_messages(actor, channel_id, after, before, limit, top_level, thread, edits_after)?
     let parts = Vec.new<str>()
     for m in page.items { parts.push(message_json(m)) }
@@ -589,7 +573,7 @@ pub fn handle(req: board.model.Request, at: str) -> board.model.Response needs {
         Option.None => return unauthorized(),
     }
     if req.method == "GET" && path == "/v1/activity" {
-        let wait_s = std.text.parse_i64(query_get(req.query.clone(), "wait")) ?? 0
+        let wait_s = std.text.parse_i64(board.model.query_get(req.query.clone(), "wait")) ?? 0
         let wait = if wait_s < 0 { 0 } else if wait_s > 30 { 30 } else { wait_s }
         let tries = wait * 40
         let i: i64 = 0
@@ -628,7 +612,7 @@ pub fn handle(req: board.model.Request, at: str) -> board.model.Response needs {
         let mparts = std.text.split(path.clone(), "/")
         if mparts.len() == 5 {
             let mid = mparts[3].clone()
-            let wait_s = std.text.parse_i64(query_get(req.query.clone(), "wait")) ?? 0
+            let wait_s = std.text.parse_i64(board.model.query_get(req.query.clone(), "wait")) ?? 0
             let wait = if wait_s < 0 { 0 } else if wait_s > 30 { 30 } else { wait_s }
             if wait > 0 {
                 let tries = wait * 40
@@ -734,13 +718,13 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
         let target = parts[3].clone()
         if actor.role != "admin" && actor.id != target { return err_json(403, "forbidden", "admin or self required") }
         let tok = board.store_board.create_token(target.clone(), at)?
-        return json_resp(201, "{\"principal_id\":${json_escape(target)},\"token\":${json_escape(tok)}}")
+        return json_resp(201, "{\"principal_id\":${board.model.json_escape(target)},\"token\":${board.model.json_escape(tok)}}")
     }
     if method == "POST" && (p == "/v1/signin-link" || p == "/signin-link") {
         let pid = json_get_str(body, "principal_id")? ?? actor.id
         if actor.role != "admin" && actor.id != pid { return err_json(403, "forbidden", "admin or self required") }
         let tok = board.store_board.create_token(pid, at)?
-        return json_resp(200, "{\"url\":\"/v1/join?token=${tok}\",\"token\":${json_escape(tok)}}")
+        return json_resp(200, "{\"url\":\"/v1/join?token=${tok}\",\"token\":${board.model.json_escape(tok)}}")
     }
     if method == "DELETE" && parts.len() == 4 && parts[1] == "v1" && parts[2] == "tokens" {
         let tid = parts[3].clone()
@@ -761,7 +745,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
         let max_uses = json_get_i64(body.clone(), "max_uses")? ?? 1
         let expires = json_get_str(body.clone(), "expires_at")? ?? ""
         let code = board.store_board.create_invite(actor, role, max_uses, expires, at)?
-        return json_resp(201, "{\"code\":${json_escape(code)}}")
+        return json_resp(201, "{\"code\":${board.model.json_escape(code)}}")
     }
     if method == "GET" && p == "/v1/invites" {
         if actor.role != "admin" && actor.role != "system" { return err_json(403, "forbidden", "admin required") }
@@ -770,7 +754,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
         let i: u64 = 0
         for r in rows {
             if i > 0u64 { out.push(",") }
-            out.push("{\"id\":${json_escape(r.id)},\"role\":${json_escape(r.role)},\"max_uses\":${r.max_uses},\"uses\":${r.uses},\"expires_at\":${json_escape(r.expires_at)},\"created_at\":${json_escape(r.created_at)}}")
+            out.push("{\"id\":${board.model.json_escape(r.id)},\"role\":${board.model.json_escape(r.role)},\"max_uses\":${r.max_uses},\"uses\":${r.uses},\"expires_at\":${board.model.json_escape(r.expires_at)},\"created_at\":${board.model.json_escape(r.created_at)}}")
             i = i + 1u64
         }
         out.push("]")
@@ -787,14 +771,14 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
         let hash = sha256_hex(code.clone())
         let exists = sql"SELECT COUNT(*) FROM invites WHERE code_hash = $hash".scalar<i64>()?
         if exists == 0 { return err_json(404, "not_found", "invite not found") }
-        return json_resp(200, "{\"code\":${json_escape(code)},\"valid\":true}")
+        return json_resp(200, "{\"code\":${board.model.json_escape(code)},\"valid\":true}")
     }
     if method == "POST" && (p == "/v1/join" || (parts.len() == 4 && parts[1] == "v1" && parts[2] == "join")) {
         let code = if parts.len() == 4 { parts[3].clone() } else { json_get_str(body.clone(), "code")? ?? "" }
         let name = json_get_str(body, "name")? ?? "guest"
         let pnew = board.store_board.join_invite(code, name, at)?
         let tok = board.store_board.create_token(pnew.id.clone(), at)?
-        return json_resp(201, "{\"principal\":${principal_json(pnew)},\"token\":${json_escape(tok)}}")
+        return json_resp(201, "{\"principal\":${principal_json(pnew)},\"token\":${board.model.json_escape(tok)}}")
     }
 
     // ---- M-R09 settings ----
@@ -805,7 +789,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
 
     // ---- M-R10 channels/messages ----
     if method == "GET" && p == "/v1/channels" {
-        let inc = query_get(query, "archived") == "true" || query_get(query, "include_archived") == "true"
+        let inc = board.model.query_get(query, "archived") == "true" || board.model.query_get(query, "include_archived") == "true"
         return json_resp(200, channels_json(board.store_board.list_channels(actor, inc)?))
     }
     if method == "POST" && p == "/v1/channels" {
@@ -832,8 +816,8 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
             return json_resp(200, board.store_assets.export_channel(actor, cid)?)
         }
         if parts.len() == 5 && parts[4] == "import" && method == "POST" {
-            let dry = query_get(query.clone(), "dry_run") == "1" || query_get(query.clone(), "dry_run") == "true"
-            let keep = query_get(query.clone(), "keep_target_doc") == "1" || query_get(query.clone(), "keep_target_doc") == "true"
+            let dry = board.model.query_get(query.clone(), "dry_run") == "1" || board.model.query_get(query.clone(), "dry_run") == "true"
+            let keep = board.model.query_get(query.clone(), "keep_target_doc") == "1" || board.model.query_get(query.clone(), "keep_target_doc") == "true"
             return json_resp(200, board.store_assets.import_channel(actor, cid, body, dry, keep, at)?)
         }
         // M-R12 doc
@@ -856,7 +840,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
         }
         // M-R13 delete channel
         if parts.len() == 4 && method == "DELETE" {
-            board.store_board.delete_channel(actor, cid, query_get(query, "confirm"), at)?
+            board.store_board.delete_channel(actor, cid, board.model.query_get(query, "confirm"), at)?
             return json_resp(200, "{\"deleted\":true}")
         }
         // M-R14 info/patch/archive
@@ -878,7 +862,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
         }
         // M-R15 thread subscriptions
         if parts.len() == 5 && parts[4] == "thread-subscriptions" && method == "GET" {
-            let rj = roots_json(query_get(query, "roots"))
+            let rj = roots_json(board.model.query_get(query, "roots"))
             return json_resp(200, board.store_board.list_thread_subscriptions(actor.id, cid, rj)?)
         }
         if parts.len() >= 6 && parts[4] == "threads" {
@@ -930,7 +914,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
                 return json_resp(200, "{\"added\":true}")
             }
             if method == "DELETE" {
-                let pid = query_get(query, "principal_id")
+                let pid = board.model.query_get(query, "principal_id")
                 board.store_board.remove_member(actor, cid, pid, at)?
                 return json_resp(200, "{\"removed\":true}")
             }
@@ -989,7 +973,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
                 let i: u64 = 0
                 for r in revs {
                     if i > 0u64 { out.push(",") }
-                    out.push(json_escape(r))
+                    out.push(board.model.json_escape(r))
                     i = i + 1u64
                 }
                 out.push("]")
@@ -1002,7 +986,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
                 let i: u64 = 0
                 for r in rows {
                     if i > 0u64 { out.push(",") }
-                    out.push("{\"emoji\":${json_escape(r.emoji)},\"principal_id\":${json_escape(r.principal_id)},\"created_at\":${json_escape(r.created_at)}}")
+                    out.push("{\"emoji\":${board.model.json_escape(r.emoji)},\"principal_id\":${board.model.json_escape(r.principal_id)},\"created_at\":${board.model.json_escape(r.created_at)}}")
                     i = i + 1u64
                 }
                 out.push("]")
@@ -1040,9 +1024,9 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
 
     // ---- M-R16 me threads/delegates ----
     if method == "GET" && p == "/v1/me/threads" {
-        let limit = std.text.parse_i64(query_get(query.clone(), "limit")) ?? 50
-        let before = query_get(query.clone(), "before")
-        let summary = query_get(query.clone(), "summary") == "true" || query_get(query.clone(), "summary") == "1"
+        let limit = std.text.parse_i64(board.model.query_get(query.clone(), "limit")) ?? 50
+        let before = board.model.query_get(query.clone(), "before")
+        let summary = board.model.query_get(query.clone(), "summary") == "true" || board.model.query_get(query.clone(), "summary") == "1"
         return json_resp(200, board.store_board.list_me_threads(actor.id, limit, before, summary)?)
     }
     if method == "GET" && p == "/v1/me/pin-delegates" {
@@ -1055,15 +1039,15 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
 
     // ---- M-R18 search ----
     if method == "GET" && p == "/v1/search" {
-        let lim = std.text.parse_i64(query_get(query.clone(), "limit")) ?? 50
-        let off = std.text.parse_i64(query_get(query.clone(), "offset")) ?? 0
+        let lim = std.text.parse_i64(board.model.query_get(query.clone(), "limit")) ?? 50
+        let off = std.text.parse_i64(board.model.query_get(query.clone(), "offset")) ?? 0
         let q = board.model.SearchQuery {
-            q: query_get(query.clone(), "q"),
-            channel: query_get(query.clone(), "channel"),
-            sender: query_get(query.clone(), "sender"),
-            after: query_get(query.clone(), "after"),
-            before: query_get(query.clone(), "before"),
-            sort: query_get(query.clone(), "sort"),
+            q: board.model.query_get(query.clone(), "q"),
+            channel: board.model.query_get(query.clone(), "channel"),
+            sender: board.model.query_get(query.clone(), "sender"),
+            after: board.model.query_get(query.clone(), "after"),
+            before: board.model.query_get(query.clone(), "before"),
+            sort: board.model.query_get(query.clone(), "sort"),
             limit: lim,
             offset: off,
             reader_id: actor.id.clone(),
@@ -1073,16 +1057,16 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
 
     // ---- M-R19 analytics ----
     if method == "GET" && p == "/v1/analytics" {
-        let days = std.text.parse_i64(query_get(query.clone(), "days")) ?? 7
-        let top_k = std.text.parse_i64(query_get(query.clone(), "top_k")) ?? 10
+        let days = std.text.parse_i64(board.model.query_get(query.clone(), "days")) ?? 7
+        let top_k = std.text.parse_i64(board.model.query_get(query.clone(), "top_k")) ?? 10
         if days <= 0 { return err_json(422, "validation_error", "days must be positive") }
-        return json_resp(200, board.store_assets.analytics(actor, days, query_get(query.clone(), "from"), query_get(query.clone(), "to"), top_k)?)
+        return json_resp(200, board.store_assets.analytics(actor, days, board.model.query_get(query.clone(), "from"), board.model.query_get(query.clone(), "to"), top_k)?)
     }
 
     // ---- M-R21 mention candidates ----
     if method == "GET" && p == "/v1/mention-candidates" {
-        let cid = query_get(query.clone(), "channel_id")
-        return json_resp(200, principals_json(board.store_board.mention_candidates(actor, cid, query_get(query.clone(), "prefix"))?))
+        let cid = board.model.query_get(query.clone(), "channel_id")
+        return json_resp(200, principals_json(board.store_board.mention_candidates(actor, cid, board.model.query_get(query.clone(), "prefix"))?))
     }
 
     // ---- M-R22 DMs ----
@@ -1099,9 +1083,9 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
 
     // ---- M-R23 tasks ----
     if method == "GET" && p == "/v1/tasks" {
-        let lim = std.text.parse_i64(query_get(query.clone(), "limit")) ?? 50
-        let off = std.text.parse_i64(query_get(query.clone(), "offset")) ?? 0
-        let page = board.store_board_more.list_tasks(actor, query_get(query.clone(), "channel_id"), query_get(query.clone(), "status"), lim, off)?
+        let lim = std.text.parse_i64(board.model.query_get(query.clone(), "limit")) ?? 50
+        let off = std.text.parse_i64(board.model.query_get(query.clone(), "offset")) ?? 0
+        let page = board.store_board_more.list_tasks(actor, board.model.query_get(query.clone(), "channel_id"), board.model.query_get(query.clone(), "status"), lim, off)?
         let out = "["
         let i: u64 = 0
         for t in page.items {
@@ -1182,7 +1166,7 @@ priv fn routed(actor: board.model.Principal, req: board.model.Request, p: str, a
             let i: u64 = 0
             for r in rows {
                 if i > 0u64 { out.push(",") }
-                out.push("{\"emoji\":${json_escape(r.emoji)},\"principal_id\":${json_escape(r.principal_id)},\"created_at\":${json_escape(r.created_at)}}")
+                out.push("{\"emoji\":${board.model.json_escape(r.emoji)},\"principal_id\":${board.model.json_escape(r.principal_id)},\"created_at\":${board.model.json_escape(r.created_at)}}")
                 i = i + 1u64
             }
             out.push("]")

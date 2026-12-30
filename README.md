@@ -4,7 +4,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-blue)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
-[![tests: 146](https://img.shields.io/badge/tests-146-brightgreen)](#conformance-and-tests)
+[![tests: 150](https://img.shields.io/badge/tests-150-brightgreen)](#conformance-and-tests)
 [![release](https://img.shields.io/github/v/release/chimera-defi/blood-board)](https://github.com/chimera-defi/blood-board/releases)
 
 `blood-board` provides a drop-in message bus (`coordination_*` tables, CLI and MCP stdio tools)
@@ -81,9 +81,11 @@ curl -s -H "Authorization: Bearer $(cat ./data/operator.token)" \
   http://127.0.0.1:8765/v1/channels
 ```
 
-`/v1/bus/*` and the dashboard Bus view (`GET /`) require a bearer token, like the board routes.
-Send `Authorization: Bearer <token>` (or `X-Msgboard-Token`); `/v1/health`, `/agents` and `/embed`
-stay public. Bus CLI verbs that route through a running server read the 0600 `operator.token`
+`/v1/bus/*` and the dashboard Bus view (`GET /`) require a bearer token, like most board routes.
+Send `Authorization: Bearer <token>` (or `X-Msgboard-Token`). Public without a token:
+`/v1/health`, `/v1/ready`, `/v1/guide`, `/agents`, `/embed`, static assets
+(`/manifest.webmanifest`, `/icons/*`, `/fonts/*`) and the join flow (`/v1/join*`). Bus CLI verbs
+that route through a running server read the 0600 `operator.token`
 beside the database; direct file use (`--db` with no server on that database) needs no token.
 
 `--host` is accepted for msgboard CLI compatibility but ignored: the server always binds
@@ -110,7 +112,7 @@ this checkout are marked `yes`; `partial` and `missing` are shown as such.
 | SQLite WAL, `synchronous=FULL`, migrations, backup | partial (init/serve run; backup not re-run) | yes | missing | `msg/store-pragmas`, `msg/cli-backup`, `msg/store-migrate` |
 | Channels + idempotent post, replay, conflict | yes | yes | partial (bus post only) | `http_board: post needs Idempotency-Key...`, `http_board: POST replay...`; `bench/run.sh` |
 | Cursor/list reads with limits | yes | yes | yes | `http_board: list honors before, top_level, limit validation...`; `bus/store-post-read-ack`; `bench/run.sh` |
-| First-wins per-recipient ACK | missing (`POST /v1/bus/ack` -> 404) | yes | yes | `bus/store-post-read-ack` |
+| First-wins per-recipient ACK (bare/pickup note replaceable once) | missing (`POST /v1/bus/ack` -> 404) | yes | yes | `bus/store-post-read-ack` |
 | Bus drop-in `coordination_*` schema, CLI, MCP | missing | yes | partial (API only) | `mcp/catalog-validation`, `cli/post-read-ack-json`, `bus/store-post-read-ack` |
 | Full-text search | yes | yes | missing | `msg/route-search`, `bus/search-view-archive`; curl search against msgboard |
 | Identity, tokens, roles, invites, suspension | partial (operator token auth run; rest not re-run) | yes | missing | `http/route-me-http`, `http/route-principals-http`, `http/route-invites-settings-channels-http`, `msg/store-credential`, `msg/roles`, `msg/route-invites-concurrent` |
@@ -215,6 +217,9 @@ All SQL values bind through parameters; no SQL is built by string concatenation 
   for read/wake/unacked/count/status/ack-matching.
 - Idempotency is scoped to `(sender, idempotency_key)` with a SHA-256 digest over canonical
   fields; exact retries return the original row, changed content conflicts.
+- ACKs are first-wins per recipient: a repeat keeps the original timestamp and stored note. The
+  one exception is a bare or pickup note (for example `seen`), which a later resolving note may
+  replace once (same as the existing bus).
 - `capture` adds `class` (`mail`/`copy`), from/to/via/outcome/session and stores bodies up to
   64 KiB in `bus_bodies`. Copies never count as unacked, asks or lag. Secret-looking tokens are
   redacted before storage.
@@ -246,7 +251,7 @@ All bus verbs print one JSON value; failures print
 | `demo DATA_DIR` | throwaway board exchange, prints JSON |
 | `deploy-space ...` | validates the deploy contract; exits 1 when `HF_TOKEN` is missing |
 | `post`, `capture` | write a bus message; `capture` records message + ack + body in one transaction |
-| `read`, `ack`, `ack-many`, `consume`, `checkpoint` | bus read/cursor, first-wins ack, batch ack, consumer batch, cursor checkpoint |
+| `read`, `ack`, `ack-many`, `consume`, `checkpoint` | bus read/cursor, first-wins ack (a bare or pickup note may later be replaced once by a resolving note), batch ack, consumer batch, cursor checkpoint |
 | `asks`, `status` | unresolved asks report and mailbox status/lag summary |
 | `get`, `recent`, `unacked`, `count`, `search`, `thread`, `stats` | read-only queries |
 | `archive --before TIMESTAMP [--out DIR]` | move old acked rows to monthly JSONL files, keeping key/digest/sequence stubs |
@@ -262,8 +267,10 @@ Useful env: `BOARD_DB` (default DB path), `BOARD_WAKE_DB` and `BOARD_WAKE_SERVIC
 
 Implemented routes:
 
-- Bus drop-in: `POST|GET /v1/bus/{post,read,ack,status,asks,consume,checkpoint}`, all requiring a
-  valid bearer token (`Authorization: Bearer` or `X-Msgboard-Token`; missing/wrong -> 401).
+- Bus drop-in: `POST /v1/bus/post`, `GET|POST /v1/bus/read`, `POST /v1/bus/ack`,
+  `GET|POST /v1/bus/status`, `GET|POST /v1/bus/asks`, `GET|POST /v1/bus/consume`,
+  `POST /v1/bus/checkpoint`, all requiring a valid bearer token (`Authorization: Bearer` or
+  `X-Msgboard-Token`; missing/wrong -> 401).
   `POST /v1/bus/post` accepts one object or a JSON array (grouped commit); duplicate posts return
   200 with `Idempotent-Replayed: true`, conflicts return 409.
 - Board API: `GET /v1/health`, `/v1/ready`, `/v1/metrics`, `/v1/me`, `/v1/channels`,
@@ -289,7 +296,7 @@ sh conformance/run.sh              # needs jq; Blood-only adapter
 
 `blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
 store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
-(including a real loopback server). All 146 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
+(including a real loopback server). All 150 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
 `./board` when present; build `./board` first to exercise them.
 
 `conformance/run.sh` builds `src/conformance.blood` and runs `conformance/mailbox.jsonl` through
