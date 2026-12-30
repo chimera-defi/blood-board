@@ -31,6 +31,12 @@ pub const MAX_WRITE_QUEUE: u64 = 512;
 pub const MAX_LOAD_QUEUE: u64 = 1000;
 pub const MAX_OPEN_POLLS: u64 = board.model.MAX_POLLS;
 pub const MAX_CONCURRENT_UPLOADS: u64 = board.model.MAX_UPLOADS;
+pub const SRV_MAX_CONNS: u64 = 10000;
+pub const SRV_MAX_BODY: u64 = 1048576;
+pub const SRV_MAX_HEAD: u64 = 8192;
+pub const SRV_MAX_HEADERS: u64 = 32;
+pub const SRV_IDLE_MS: u64 = 60000;
+pub const SRV_WRITE_MS: u64 = 30000;
 
 pub struct ServerState {
     pub shutting_down: std.sync.Atomic<bool>,
@@ -496,14 +502,22 @@ pub fn serve(options: board.model.ServeOptions) -> u8 needs { std.sys.Fs, std.sy
     defer { let _ = try { std.sys.Fs.remove(port_path)?; true } catch { _ => false } }
     let state = server_state_new()
     let stop = std.sync.Atomic.new<bool>(false)
-    serve_loop(listener, state, stop)?
+    snapshot_check(options.replica)?
+    serve_loop(listener, state, stop, options.replica.clone(), srv_snapshot_interval_ms(options.snapshot_seconds), 1000u64)?
     0u8
 }
 
 pub fn serve_listener(listener: std.os.Fd, stop: std.sync.Atomic<bool>) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, http.RouteConflict, sql.Error, board.model.Error } {
     board.schema.ensure_schema()?
     let state = server_state_new()
-    serve_loop(listener, state, stop)?
+    serve_loop(listener, state, stop, "", 0u64, 100u64)?
+}
+
+pub fn serve_listener_snapshot(listener: std.os.Fd, stop: std.sync.Atomic<bool>, replica: str, snapshot_seconds: f64) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, http.RouteConflict, sql.Error, board.model.Error } {
+    board.schema.ensure_schema()?
+    let state = server_state_new()
+    snapshot_check(replica)?
+    serve_loop(listener, state, stop, replica, srv_snapshot_interval_ms(snapshot_seconds), 100u64)?
 }
 
 priv struct SrvConn {
@@ -524,6 +538,9 @@ priv struct SrvConn {
     wait_coalesce_ms: u64,
     wait_gen: u64,
     wait_next_auth_ms: u64,
+    wait_keep_alive: bool,
+    read_deadline_ms: u64,
+    write_deadline_ms: u64,
 }
 
 priv fn srv_dummy_conn() -> SrvConn {
@@ -532,14 +549,15 @@ priv fn srv_dummy_conn() -> SrvConn {
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_off: 0u64, closing: false,
         wait_kind: 0u8, wait_method: "", wait_path: "", wait_query: "", wait_headers: "", wait_body: "",
         wait_deadline_ms: 0u64, wait_coalesce_ms: 0u64, wait_gen: 0u64, wait_next_auth_ms: 0u64,
+        wait_keep_alive: false, read_deadline_ms: 0u64, write_deadline_ms: 0u64,
     }
 }
 
-priv fn srv_encode(res: board.model.Response) -> std.bytes.Bytes {
+priv fn srv_encode(res: board.model.Response, close: bool) -> std.bytes.Bytes {
     let tx: std.bytes.Bytes = std.bytes.Bytes.new()
     let hres: http.Response = to_http_response(res)
     let date: [u8] = []
-    http.write_response(mut tx, move hres, date, true, http.BodyMode.Full)
+    http.write_response(mut tx, move hres, date, close, http.BodyMode.Full)
     tx
 }
 
@@ -590,12 +608,24 @@ priv fn srv_hdr(rx: [u8], head: http.RequestHead, name: str) -> str {
     }
 }
 
-priv fn srv_respond(mut c: SrvConn, res: board.model.Response) {
-    c.tx = srv_encode(res)
+priv fn srv_respond(mut c: SrvConn, res: board.model.Response, keep_alive: bool) needs { std.sys.Clock } {
+    c.tx = srv_encode(res, !keep_alive)
     c.tx_off = 0u64
     c.phase = 1u8
-    c.closing = true
+    c.closing = !keep_alive
     c.wait_kind = 0u8
+    c.write_deadline_ms = srv_now_ms() + SRV_WRITE_MS
+}
+
+priv fn srv_refuse(mut c: SrvConn, status: u16) needs { std.sys.Clock } {
+    let body: str = match status {
+        413u16 => "Content Too Large\n",
+        414u16 => "URI Too Long\n",
+        431u16 => "Request Header Fields Too Large\n",
+        501u16 => "Not Implemented\n",
+        _ => "Bad Request\n",
+    }
+    srv_respond(mut c, board.model.Response { status: status, content_type: "text/plain", body: body.clone(), headers_json: "{}" }, false)
 }
 
 priv fn srv_has_data(kind: u8, res: board.model.Response) -> bool {
@@ -627,11 +657,11 @@ priv fn srv_handle(req: board.model.Request, state: ServerState) -> board.model.
 
 priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
     let scan: u64 = 0u64
-    let parsed = http.next_request(c.rx.view_of(), mut scan, 64_000_000u64)
+    let parsed = http.next_request_with_limits(c.rx.view_of(), mut scan, http.ConnLimits { max_head: SRV_MAX_HEAD, max_headers: SRV_MAX_HEADERS, max_body: SRV_MAX_BODY })
     match parsed {
         http.Parsed.More => (),
         http.Parsed.Refused { status, at: _ } => {
-            srv_respond(mut c, board.model.Response { status: status, content_type: "text/plain", body: "bad request", headers_json: "{}" })
+            srv_refuse(mut c, status)
         },
         http.Parsed.Whole { req } => {
             let rx: [u8] = c.rx.view_of()
@@ -641,6 +671,7 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
             let boff = req.body.off.to_u64()
             let blen = req.body.len.to_u64()
             let body = if boff + blen <= rx.len { std.bytes.to_str(rx[boff..boff + blen]) ?? "" } else { "" }
+            let keep_alive = req.head.keep_alive && !req.head.upgrade
             let auth = srv_hdr(rx, req.head, "Authorization")
             let xmt = srv_hdr(rx, req.head, "X-Msgboard-Token")
             let idem = srv_hdr(rx, req.head, "Idempotency-Key")
@@ -648,10 +679,12 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
             let xfn = srv_hdr(rx, req.head, "X-Filename")
             let xcs = srv_hdr(rx, req.head, "X-Checksum-Sha256")
             let hdrs = "{\"Idempotency-Key\":${board.model.json_escape(idem)},\"Authorization\":${board.model.json_escape(auth)},\"X-Msgboard-Token\":${board.model.json_escape(xmt)},\"Range\":${board.model.json_escape(range)},\"X-Filename\":${board.model.json_escape(xfn)},\"X-Checksum-Sha256\":${board.model.json_escape(xcs)}}"
+            let consumed = boff + blen
+            c.rx.consume(consumed)
             let wk = srv_wait_kind(method.clone(), path.clone(), query.clone())
             if wk != 0u8 {
                 if !state_enter_poll(state) {
-                    srv_respond(mut c, overload_json(429, "too_many_polls", "too many open polls", "1"))
+                    srv_respond(mut c, overload_json(429, "too_many_polls", "too many open polls", "1"), keep_alive)
                 } else {
                     let stripped = srv_strip_wait(query.clone())
                     let wreq = board.model.Request { method: method.clone(), path: path.clone(), query: stripped.clone(), headers_json: hdrs.clone(), body: body.clone(), token: "" }
@@ -663,10 +696,10 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
                     let now = srv_now_ms()
                     if res.status != 200u16 {
                         state_leave_poll(state)
-                        srv_respond(mut c, res)
+                        srv_respond(mut c, res, keep_alive)
                     } else if wk != 2u8 && has {
                         state_leave_poll(state)
-                        srv_respond(mut c, res)
+                        srv_respond(mut c, res, keep_alive)
                     } else {
                         c.phase = 2u8
                         c.wait_kind = wk
@@ -679,14 +712,14 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
                         c.wait_coalesce_ms = if wk == 2u8 && has { now + 1500u64 } else { 0u64 }
                         c.wait_gen = gen
                         c.wait_next_auth_ms = now + 100u64
-                        c.rx = std.bytes.Bytes.new()
+                        c.wait_keep_alive = keep_alive
                     }
                 }
             } else {
                 let breq = board.model.Request { method: method.clone(), path: path.clone(), query: query.clone(), headers_json: hdrs, body: body, token: "" }
                 let res = srv_handle(breq, state)
                 if method != "GET" { gen = gen + 1u64 }
-                srv_respond(mut c, res)
+                srv_respond(mut c, res, keep_alive)
             }
         },
     }
@@ -700,7 +733,7 @@ priv fn srv_check_waiters(mut conns: Vec<SrvConn>, state: ServerState, stop: std
         let wk = conns[i].wait_kind
         if shutting {
             state_leave_poll(state)
-            srv_respond(mut conns[i], shutdown_json())
+            srv_respond(mut conns[i], shutdown_json(), false)
             continue
         }
         let due = now >= conns[i].wait_deadline_ms
@@ -720,10 +753,10 @@ priv fn srv_check_waiters(mut conns: Vec<SrvConn>, state: ServerState, stop: std
         let has = srv_has_data(wk, res)
         if res.status != 200u16 || due || coal_due {
             state_leave_poll(state)
-            srv_respond(mut conns[i], res)
+            srv_respond(mut conns[i], res, conns[i].wait_keep_alive)
         } else if wk != 2u8 && has {
             state_leave_poll(state)
-            srv_respond(mut conns[i], res)
+            srv_respond(mut conns[i], res, conns[i].wait_keep_alive)
         } else if wk == 2u8 && has && coal == 0u64 {
             conns[i].wait_coalesce_ms = now + 1500u64
             conns[i].wait_gen = gen
@@ -749,9 +782,12 @@ priv fn srv_close_conn(mut c: SrvConn, mut poll: std.sys.Poller) needs { std.sys
     c.rx = std.bytes.Bytes.new()
     c.tx = std.bytes.Bytes.new()
     c.tx_off = 0u64
+    c.wait_keep_alive = false
+    c.read_deadline_ms = 0u64
+    c.write_deadline_ms = 0u64
 }
 
-priv fn srv_flush_all(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+priv fn srv_flush_all(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for i in 0..conns.len() {
         if !conns[i].active || conns[i].phase != 1u8 { continue }
         if conns[i].tx_off < conns[i].tx.len() {
@@ -763,7 +799,7 @@ priv fn srv_flush_all(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller) needs {
                 } catch { err =>
                     match err.kind {
                         std.sys.IoKind.WouldBlock => Option.None,
-                        _ => { conns[i].tx_off = conns[i].tx.len(); Option.Some(0u64) },
+                        _ => { conns[i].closing = true; conns[i].tx_off = conns[i].tx.len(); Option.Some(0u64) },
                     }
                 }
                 match sent_opt {
@@ -778,13 +814,76 @@ priv fn srv_flush_all(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller) needs {
             let _ = raw_restore
             let _ = std.os.into_raw(move f)
         }
-        if conns[i].active && conns[i].closing && conns[i].tx_off >= conns[i].tx.len() {
+        if conns[i].active && conns[i].phase == 1u8 && conns[i].tx_off >= conns[i].tx.len() {
+            if conns[i].closing {
+                srv_close_conn(mut conns[i], mut poll)
+            } else {
+                conns[i].phase = 0u8
+                conns[i].tx = std.bytes.Bytes.new()
+                conns[i].tx_off = 0u64
+                conns[i].read_deadline_ms = srv_now_ms() + SRV_IDLE_MS
+            }
+        }
+    }
+}
+
+priv fn srv_check_timeouts(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = srv_now_ms()
+    for i in 0..conns.len() {
+        if !conns[i].active { continue }
+        if conns[i].phase == 0u8 && conns[i].read_deadline_ms > 0u64 && now >= conns[i].read_deadline_ms {
+            srv_close_conn(mut conns[i], mut poll)
+        } else if conns[i].phase == 1u8 && conns[i].write_deadline_ms > 0u64 && now >= conns[i].write_deadline_ms {
             srv_close_conn(mut conns[i], mut poll)
         }
     }
 }
 
-priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomic<bool>) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, http.RouteConflict, sql.Error, board.model.Error } {
+priv fn srv_active_count(conns: Vec<SrvConn>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..conns.len() {
+        if conns[i].active { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn srv_snapshot_interval_ms(seconds: f64) -> u64 {
+    if seconds <= 0.0 { return 30000u64 }
+    let ms = (seconds * 1000.0).to_u64()
+    if ms < 1u64 { 1u64 } else { ms }
+}
+
+pub fn snapshot_check(replica: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, board.model.Error } {
+    if replica.is_empty() { return }
+    let dbp = "${replica}/board.db"
+    let exists = std.sys.Fs.exists(dbp.clone())?
+    if !exists { return }
+    let basep = "${replica}/board.base"
+    let marker_exists = std.sys.Fs.exists(basep.clone())?
+    if !marker_exists {
+        fail board.model.Error.Invalid { code: "REPLICA_DIVERGED", message: "replica snapshot has no base marker" }
+    }
+    let expected = try { std.sys.Fs.read_text(basep)? } catch { _ => fail board.model.Error.Invalid { code: "REPLICA_DIVERGED", message: "cannot read replica base marker" } }
+    let bytes = std.sys.Fs.read(dbp)?
+    let got = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+    if got != expected.trim() {
+        fail board.model.Error.Invalid { code: "REPLICA_DIVERGED", message: "replica snapshot diverged from base" }
+    }
+}
+
+pub fn snapshot_tick(replica: str) -> () needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError, board.model.Error } {
+    if replica.is_empty() { return }
+    try { std.sys.Fs.make_dir_all(replica.clone())? } catch { _ => fail board.model.Error.Invalid { code: "SNAPSHOT_ERROR", message: "cannot create replica directory" } }
+    snapshot_check(replica)?
+    let out = "${replica}/board.db"
+    let hash = board.schema.snapshot_to(out)?
+    let basep = "${replica}/board.base"
+    let tmp = "${replica}/board.base.tmp"
+    try { std.sys.Fs.write_durable(tmp.clone(), std.bytes.of_str(hash).view_of(), std.os.SyncMode.Stable)? } catch { _ => fail board.model.Error.Invalid { code: "SNAPSHOT_ERROR", message: "cannot write replica base marker" } }
+    try { std.sys.Fs.rename(tmp, basep)? } catch { _ => fail board.model.Error.Invalid { code: "SNAPSHOT_ERROR", message: "cannot replace replica base marker" } }
+}
+
+priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomic<bool>, replica: str, snapshot_ms: u64, drain_ms: u64) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, http.RouteConflict, sql.Error, board.model.Error } {
     let lraw: i32 = listener.borrow().raw_fd()
     {
         let ltmp: std.os.Fd = std.os.from_raw(lraw)
@@ -803,6 +902,8 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
     let conns: Vec<SrvConn> = []
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
     let gen: u64 = 0u64
+    let snapshot_on = !replica.is_empty() && snapshot_ms > 0u64
+    let next_snapshot_ms: u64 = if snapshot_on { srv_now_ms() + snapshot_ms } else { 0u64 }
     while !std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) {
         let n = std.sys.Poll.wait(mut poll, mut events, Option.Some(10_000_000u64))?
         let _ = n
@@ -823,6 +924,10 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
                     } catch { _ => Option.None }
                     let acc = match acc_opt { Option.Some(f) => f, Option.None => break }
                     let raw = std.os.into_raw(move acc)
+                    if conns.len() >= SRV_MAX_CONNS && srv_active_count(conns) >= SRV_MAX_CONNS {
+                        std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
+                        continue
+                    }
                     let slot = find_free_slot(mut conns)
                     let idx = if slot < conns.len() {
                         conns[slot].active = true
@@ -833,12 +938,16 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
                         conns[slot].rx = std.bytes.Bytes.new()
                         conns[slot].tx = std.bytes.Bytes.new()
                         conns[slot].wait_kind = 0u8
+                        conns[slot].wait_keep_alive = false
+                        conns[slot].read_deadline_ms = srv_now_ms() + SRV_IDLE_MS
+                        conns[slot].write_deadline_ms = 0u64
                         slot
                     } else {
                         let c = srv_dummy_conn()
                         c.active = true
                         c.fd = raw
                         c.phase = 0u8
+                        c.read_deadline_ms = srv_now_ms() + SRV_IDLE_MS
                         conns.push(move c)
                         conns.len() - 1u64
                     }
@@ -847,7 +956,7 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
             } else {
                 let idx = tok - 1u64
                 if idx < conns.len() && conns[idx].active {
-                    if events[ei].readable {
+                    if events[ei].readable && conns[idx].phase == 0u8 {
                         srv_read_conn(mut conns[idx])
                     }
                     if conns[idx].active && conns[idx].phase == 0u8 && conns[idx].rx.len() > 0u64 {
@@ -858,10 +967,28 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
         }
         srv_check_waiters(mut conns, state, stop, gen)?
         srv_flush_all(mut conns, mut poll)
+        for i in 0..conns.len() {
+            if conns[i].active && conns[i].phase == 0u8 && conns[i].rx.len() > 0u64 {
+                srv_process_read(mut conns[i], state, mut gen)?
+            }
+        }
+        srv_check_timeouts(mut conns, mut poll)
+        if snapshot_on && srv_now_ms() >= next_snapshot_ms {
+            snapshot_tick(replica.clone())?
+            next_snapshot_ms = srv_now_ms() + snapshot_ms
+        }
     }
     srv_check_waiters(mut conns, state, stop, gen)?
-    srv_flush_all(mut conns, mut poll)
-    srv_flush_all(mut conns, mut poll)
+    let drain_deadline = srv_now_ms() + drain_ms
+    loop {
+        srv_flush_all(mut conns, mut poll)
+        let pending: bool = false
+        for i in 0..conns.len() {
+            if conns[i].active && conns[i].phase == 1u8 { pending = true }
+        }
+        if !pending || srv_now_ms() >= drain_deadline { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+    }
     for i in 0..conns.len() {
         if conns[i].active {
             srv_close_conn(mut conns[i], mut poll)
@@ -888,7 +1015,7 @@ priv fn srv_read_conn(mut c: SrvConn) needs { std.sys.Net } {
             }
         }
         if got == 0u64 { c.closing = true; c.phase = 1u8; break }
-        if c.rx.len() > 70_000_000u64 { c.closing = true; c.phase = 1u8; break }
+        if c.rx.len() > SRV_MAX_BODY + SRV_MAX_HEAD + 65536u64 { c.closing = true; c.phase = 1u8; break }
     }
 }
 

@@ -4,7 +4,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-blue)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
-[![tests: 152](https://img.shields.io/badge/tests-152-brightgreen)](#conformance-and-tests)
+[![tests: 154](https://img.shields.io/badge/tests-154-brightgreen)](#conformance-and-tests)
 [![release](https://img.shields.io/github/v/release/chimera-defi/blood-board)](https://github.com/chimera-defi/blood-board/releases)
 
 `blood-board` provides a drop-in message bus (`coordination_*` tables, CLI and MCP stdio tools)
@@ -108,7 +108,8 @@ this checkout are marked `yes`; `partial` and `missing` are shown as such.
 
 | Capability | msgboard @ 5180cfe | blood-board | Plain message bus | Evidence (blood-board test / command) |
 |---|---|---|---|---|
-| Init, serve, health, dashboard | yes | yes | missing | `http_board: health needs no token; dashboard needs a valid token`; `http/bus-auth`; `bench/run.sh`; screenshots above |
+| Init, serve, health, dashboard | yes | yes | missing | `http_board: health needs no token; dashboard needs a valid token`; `http/bus-auth`; `http/real-server-protocol`; `bench/run.sh`; screenshots above |
+| Replica snapshot and divergence check | missing | yes (periodic snapshot + base check; no `hf://` transport) | missing | `http/real-server-snapshot` |
 | SQLite WAL, `synchronous=FULL`, migrations, backup | partial (init/serve run; backup not re-run) | yes | missing | `msg/store-pragmas`, `msg/cli-backup`, `msg/store-migrate` |
 | Channels + idempotent post, replay, conflict | yes | yes | partial (bus post only) | `http_board: post needs Idempotency-Key...`, `http_board: POST replay...`; `bench/run.sh` |
 | Cursor/list reads with limits | yes | yes | yes | `http_board: list honors before, top_level, limit validation...`; `bus/store-post-read-ack`; `bench/run.sh` |
@@ -244,7 +245,7 @@ All bus verbs print one JSON value; failures print
 |---|---|
 | `init --data-dir DIR [--no-default-channels]` | create/migrate `DIR/board.db`, `DIR/operator.token` (0600), blob/cache dirs |
 | `join-invite CODE NAME` | join using an invite code, enforcing `max_uses` inside the write transaction |
-| `serve --data-dir DIR [--host H] [--port P]` | serve HTTP API + dashboard on `127.0.0.1` only (`--host` is accepted and ignored); `DIR/server.lock` prevents a second server |
+| `serve --data-dir DIR [--host H] [--port P] [--replica DIR] [--snapshot-seconds N]` | serve HTTP API + dashboard on `127.0.0.1` only (`--host` is accepted and ignored); `DIR/server.lock` prevents a second server; with `--replica DIR` it periodically writes `DIR/board.db` and a base marker, and exits nonzero if an existing replica snapshot diverged from its base |
 | `backup --db DB --out FILE` | checkpoint, copy, verify the backup with `integrity_check` |
 | `restore NEW_DATA_DIR REPLICA_DIR` | restore a snapshot directory |
 | `rotate-operator-token DATA_DIR [--allow-admin]` | rotate and revoke the old operator token |
@@ -296,7 +297,7 @@ sh conformance/run.sh              # needs jq; Blood-only adapter
 
 `blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
 store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
-(including a real loopback server). All 152 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
+(including a real loopback server). All 154 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
 `./board` when present; build `./board` first to exercise them.
 
 `conformance/run.sh` builds `src/conformance.blood` and runs `conformance/mailbox.jsonl` through

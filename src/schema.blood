@@ -540,6 +540,41 @@ pub fn backup_to(out_path: str) -> () needs { sql.Db, std.sys.Fs } fails { sql.E
     }
 }
 
+pub fn snapshot_to(out_path: str) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error, board.model.Error } {
+    let rows = sql.query_as<DbListRow>("PRAGMA database_list", [])?
+    let src = ""
+    for r in rows {
+        if r.name == "main" { src = r.file.clone() }
+    }
+    if src.is_empty() {
+        fail board.model.Error.Invalid { code: "SNAPSHOT_ERROR", message: "database has no file path" }
+    }
+    let _ = sql.query_as<CkRow>("PRAGMA wal_checkpoint(TRUNCATE)", [])?
+    let bytes = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { .. } => { fail board.model.Error.Invalid { code: "SNAPSHOT_ERROR", message: "cannot read database file" } },
+    }
+    let tmp = "${out_path}.tmp"
+    try {
+        std.sys.Fs.write_durable(tmp.clone(), bytes.view_of(), std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+            fail board.model.Error.Invalid { code: "SNAPSHOT_ERROR", message: "cannot write snapshot file" }
+        },
+    }
+    try {
+        std.sys.Fs.rename(tmp.clone(), out_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp)? } catch { _ => () }
+            fail board.model.Error.Invalid { code: "SNAPSHOT_ERROR", message: "cannot replace snapshot file" }
+        },
+    }
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
 pub fn integrity_ok() -> bool needs { sql.Db } fails { sql.Error } {
     let result = sql.scalar<str>("PRAGMA integrity_check", [])?
     result == "ok"
