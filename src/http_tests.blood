@@ -920,3 +920,25 @@ test "http/real-server-error-cleanup: an accepted socket is closed when poll reg
         }
     }
 }
+
+test "http/bus-post-batch: decision_request validation and decision close match single post" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let bad_batch = r#"[{"sender":"alice","key":"dr1","recipient":"bob","kind":"decision_request","summary":"bad","evidence":[]}]"#
+            let bad = board.http.handle(post_req(bad_batch, tok.clone()), "", "2026-01-01T00:00:00Z")?
+            assert bad.status == 400
+            assert bad.body.contains("decision_request_invalid")
+            let req_body = r#"{"sender":"alice","key":"dr2","recipient":"bob","kind":"decision_request","summary":"choose","evidence":"[{\"type\":\"decision_request\",\"options\":[\"yes\",\"no\"],\"recommended\":1}]"}"#
+            let r1 = board.http.handle(post_req(req_body, tok.clone()), "", "2026-01-01T00:00:01Z")?
+            assert r1.status == 201
+            let mid = sql.scalar<str>("SELECT message_id FROM coordination_messages WHERE sequence = 1", [])?
+            let batch = r#"[{"sender":"bob","key":"d1","recipient":"alice","kind":"decision","summary":"choose no","evidence":"[{\"type\":\"decision\",\"reply_to\":1,\"choice\":2}]"}]"#
+            let r2 = board.http.handle(post_req(batch, tok), "", "2026-01-01T00:00:02Z")?
+            assert r2.status == 200
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks WHERE message_id = ? AND recipient = 'bob'", [sql.text(mid)])? == 1
+        }
+    }
+}
