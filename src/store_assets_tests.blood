@@ -1,0 +1,413 @@
+namespace board.store_assets_tests;
+
+priv fn act(id: str, kind: str, role: str, owner: str) -> board.model.Principal {
+    board.model.Principal {
+        id: id.clone(),
+        name: id.clone(),
+        kind: kind.clone(),
+        role: role.clone(),
+        owner_id: owner.clone(),
+        suspended: false,
+        created_at: "2026-01-01T00:00:00Z",
+    }
+}
+
+priv fn seed_people() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT OR IGNORE INTO principals(id, kind, role, owner_id, name, created_at) VALUES('alice', 'user', 'admin', '', 'alice', '2026-01-01T00:00:00Z')", [])?
+    let _ = sql.exec("INSERT OR IGNORE INTO principals(id, kind, role, owner_id, name, created_at) VALUES('bob', 'user', 'member', '', 'bob', '2026-01-01T00:00:00Z')", [])?
+    let _ = sql.exec("INSERT OR IGNORE INTO principals(id, kind, role, owner_id, name, created_at) VALUES('tom', 'agent', 'reader', 'alice', 'tom', '2026-01-01T00:00:00Z')", [])?
+}
+
+priv fn seed_channel(id: str, name: str, kind: str, mode: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("INSERT INTO channels(id, name, description, kind, private, post_mode, created_by, archived, next_seq, edit_rev, group_id, created_at, deleted_at) VALUES(?, ?, '', ?, 0, ?, 'alice', 0, 0, 0, '', '2026-01-01T00:00:00Z', '')", [sql.text(id), sql.text(name), sql.text(kind), sql.text(mode)])?
+}
+
+test "msg/store-doc-versions: doc versions retained, stale base conflicts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-doc")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            seed_channel("c1", "general", "public", "normal")?
+            let alice = act("alice", "user", "admin", "")
+            let v1 = board.store_assets.put_doc(alice, "c1", "first", 0, "2026-01-01T00:00:01Z")?
+            assert v1.version == 1
+            let v2 = board.store_assets.put_doc(alice, "c1", "second", 1, "2026-01-01T00:00:02Z")?
+            assert v2.version == 2
+            let cur = board.store_assets.get_doc(alice, "c1")?
+            assert cur.version == 2
+            assert cur.body == "second"
+            let old = board.store_assets.get_doc_version(alice, "c1", 1)?
+            assert old.body == "first"
+            let vers = board.store_assets.list_doc_versions(alice, "c1")?
+            assert vers.len() == 2u64
+            assert vers[0].version == 2i64
+            assert vers[1].body == "first"
+            let stale = try {
+                let _ = board.store_assets.put_doc(alice, "c1", "x", 1, "2026-01-01T00:00:03Z")?
+                false
+            } catch { board.model.Error.RevisionConflict { .. } => true, _ => false }
+            assert stale
+            let missing = try {
+                let _ = board.store_assets.get_doc(alice, "absent")?
+                false
+            } catch { board.model.Error.NotFound => true, _ => false }
+            assert missing
+        }
+    }
+}
+
+test "msg/store-blobs: upload ready, blob on disk, conflict on different bytes, pending hidden" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-blob")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            seed_channel("c1", "general", "public", "normal")?
+            let alice = act("alice", "user", "admin", "")
+            let data = std.bytes.of_str("hello")
+            let a = board.store_assets.put_attachment(alice, "c1", "u1", "a.txt", "text/plain", "", 5u64, data, "2026-01-01T00:00:01Z")?
+            assert a.published
+            assert a.checksum_sha256.len() == 64u64
+            assert a.id.starts_with("att_")
+            let dir = a.id[4..6]
+            let blob_file = "${t.path()}/blobs/objects/${dir}/${a.id}"
+            assert std.sys.Fs.exists(blob_file)?
+            let same = board.store_assets.put_attachment(alice, "c1", "u1", "a.txt", "text/plain", "", 5u64, data, "2026-01-01T00:00:02Z")?
+            assert same.id == a.id
+            let conflict = try {
+                let other = std.bytes.of_str("world")
+                let _ = board.store_assets.put_attachment(alice, "c1", "u1", "a.txt", "text/plain", "", 5u64, other, "2026-01-01T00:00:03Z")?
+                false
+            } catch { board.model.Error.Conflict { .. } => true, _ => false }
+            assert conflict
+            let info = board.store_assets.get_attachment(alice, a.id)?
+            assert info.filename == "a.txt"
+            let part = board.store_assets.read_attachment(alice, a.id, 1, 4)?
+            assert part == std.bytes.of_str("ell")
+            let full = board.store_assets.read_attachment(alice, a.id, 0, -1)?
+            assert full == data
+            let _ = sql.exec("INSERT INTO attachments(id, upload_id, channel_id, filename, content_type, bytes, checksum_sha256, published, created_at) VALUES('att_pending', 'up', 'c1', 'p.txt', 'text/plain', 1, '', 0, '2026-01-01T00:00:00Z')", [])?
+            let hidden = try {
+                let _ = board.store_assets.get_attachment(alice, "att_pending")?
+                false
+            } catch { board.model.Error.NotFound => true, _ => false }
+            assert hidden
+            let badname = try {
+                let _ = board.store_assets.put_attachment(alice, "c1", "u2", "../x", "text/plain", "", 1u64, std.bytes.of_str("x"), "2026-01-01T00:00:04Z")?
+                false
+            } catch { board.model.Error.Invalid { .. } => true, _ => false }
+            assert badname
+        }
+    }
+}
+
+test "msg/route-storage: put get list delete and quota enforcement" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-storage")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            let alice = act("alice", "user", "admin", "")
+            let data = std.bytes.of_str("stored bytes")
+            let f = board.store_assets.storage_put(alice, "h1", "dir/a.txt", "text/plain", data, "2026-01-01T00:00:01Z")?
+            assert f.bytes == 12i64
+            let got = board.store_assets.storage_get(alice, "h1", "dir/a.txt")?
+            assert got == data
+            let listed = board.store_assets.storage_list(alice, "h1", "dir/", 10)?
+            assert listed.len() == 1u64
+            assert listed[0].path == "dir/a.txt"
+            let empty = board.store_assets.storage_list(alice, "h1", "other/", 10)?
+            assert empty.len() == 0u64
+            let badpath = try {
+                let _ = board.store_assets.storage_put(alice, "h1", "../evil", "text/plain", data, "2026-01-01T00:00:02Z")?
+                false
+            } catch { board.model.Error.Invalid { .. } => true, _ => false }
+            assert badpath
+            let _ = sql.exec("INSERT INTO storage_files(handle, path, owner_id, bytes, content_type, updated_at) VALUES('hq', 'huge.bin', 'alice', 21474836480, 'application/octet-stream', '2026-01-01T00:00:00Z')", [])?
+            let quota = try {
+                let _ = board.store_assets.storage_put(alice, "hq", "small.txt", "text/plain", std.bytes.of_str("x"), "2026-01-01T00:00:03Z")?
+                false
+            } catch { board.model.Error.TooLarge => true, _ => false }
+            assert quota
+            board.store_assets.storage_delete(alice, "h1", "dir/a.txt", "2026-01-01T00:00:04Z")?
+            let gone = try {
+                let _ = board.store_assets.storage_get(alice, "h1", "dir/a.txt")?
+                false
+            } catch { board.model.Error.NotFound => true, _ => false }
+            assert gone
+        }
+    }
+}
+
+test "msg/route-download: link expires, restart invalidates, caps enforced" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-download")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        let key = ""
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            seed_channel("c1", "general", "public", "normal")?
+            let alice = act("alice", "user", "admin", "")
+            let a = board.store_assets.put_attachment(alice, "c1", "u1", "a.txt", "text/plain", "", 5u64, std.bytes.of_str("hello"), "2026-01-01T00:00:01Z")?
+            let link = board.store_assets.create_download(alice, a.id, "2026-01-01T00:00:00Z")?
+            key = link.key.clone()
+            assert link.expires_at == "2026-01-01T00:02:00Z"
+            let ok = board.store_assets.resolve_download(key, "2026-01-01T00:01:59Z")?
+            assert ok.file_id == a.id
+            let expired = try {
+                let _ = board.store_assets.resolve_download(key, "2026-01-01T00:02:01Z")?
+                false
+            } catch { board.model.Error.NotFound => true, _ => false }
+            assert expired
+            let link2 = board.store_assets.create_download(alice, a.id, "2026-01-01T00:00:00Z")?
+            key = link2.key.clone()
+            let i: i64 = 0i64
+            while i < 31i64 {
+                let _ = board.store_assets.create_download(alice, a.id, "2026-01-01T00:00:00Z")?
+                i = i + 1i64
+            }
+            let capped = try {
+                let _ = board.store_assets.create_download(alice, a.id, "2026-01-01T00:00:00Z")?
+                false
+            } catch { board.model.Error.TooMany => true, _ => false }
+            assert capped
+        }
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            let restarted = try {
+                let _ = board.store_assets.resolve_download(key, "2026-01-01T00:00:10Z")?
+                false
+            } catch { board.model.Error.NotFound => true, _ => false }
+            assert restarted
+        }
+    }
+}
+
+test "msg/route-profile: avatar version, png only, pattern, profile json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-profile")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            let alice = act("alice", "user", "admin", "")
+            let bob = act("bob", "user", "member", "")
+            let png = std.bytes.of_str("PNGDATA")
+            let v1 = board.store_assets.put_avatar(alice, "alice", "image/png", png, "2026-01-01T00:00:01Z")?
+            assert v1 == "1"
+            let got = board.store_assets.get_avatar(alice, "alice")?
+            assert got == png
+            let v2 = board.store_assets.put_avatar(alice, "alice", "image/png", std.bytes.of_str("png2"), "2026-01-01T00:00:02Z")?
+            assert v2 == "2"
+            let svg = try {
+                let _ = board.store_assets.put_avatar(alice, "alice", "image/svg+xml", std.bytes.of_str("<svg/>"), "2026-01-01T00:00:03Z")?
+                false
+            } catch { board.model.Error.Invalid { .. } => true, _ => false }
+            assert svg
+            let forbidden = try {
+                let _ = board.store_assets.put_avatar(bob, "alice", "image/png", png, "2026-01-01T00:00:04Z")?
+                false
+            } catch { board.model.Error.Forbidden => true, _ => false }
+            assert forbidden
+            board.store_assets.put_pattern(alice, "alice", r#"{"color":"red"}"#, "2026-01-01T00:00:05Z")?
+            let profile = board.store_assets.get_profile(alice, "alice")?
+            assert profile.contains("\"avatar_version\":2")
+            assert profile.contains("\"pattern\":{\"color\":\"red\"}")
+            board.store_assets.delete_avatar(alice, "alice", "2026-01-01T00:00:06Z")?
+            let gone = try {
+                let _ = board.store_assets.get_avatar(alice, "alice")?
+                false
+            } catch { board.model.Error.NotFound => true, _ => false }
+            assert gone
+        }
+    }
+}
+
+test "msg/route-summaries: request pending with DM, agent result ready, spin-offs" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-summary")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            seed_channel("c1", "general", "public", "normal")?
+            let alice = act("alice", "user", "admin", "")
+            let bob = act("bob", "user", "member", "")
+            let tom = act("tom", "agent", "reader", "alice")
+            let agents = board.store_assets.list_summary_agents(alice)?
+            assert agents.len() == 1u64
+            assert agents[0].id == "tom"
+            let req = board.store_assets.create_summary_request(alice, "c1", "t1", "tom", "2026-01-01T00:00:01Z")?
+            assert req.status == "PENDING"
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE sender_id = 'alice' AND body LIKE 'Summary request%'", [])? == 1i64
+            let pending = board.store_assets.get_summary_request(alice, req.id)?
+            assert pending.status == "PENDING"
+            let sum = board.store_assets.put_summary_result(tom, req.id, "The thread summary", "2026-01-01T00:00:02Z")?
+            assert sum.body == "The thread summary"
+            let ready = board.store_assets.get_summary_request(tom, req.id)?
+            assert ready.status == "READY"
+            let all = board.store_assets.list_summaries(alice, "c1", "t1")?
+            assert all.len() == 1u64
+            assert all[0].body == "The thread summary"
+            let _ = sql.exec("INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, created_at, edited_at, edit_rev, deleted_at, imported, import_source) VALUES('m_spin', 'c1', 10, 'alice', 'root', '', 't1', '[]', 'r-spin', '', '{}', '', 0, '2026-01-01T00:00:00Z', '', 0, '', 0, '')", [])?
+            let patched = board.store_assets.patch_spin_off(alice, "m_spin", "t1-spin", "2026-01-01T00:00:03Z")?
+            assert patched.spin_off == "t1-spin"
+            let spins = board.store_assets.list_spin_offs(alice, "c1", "t1")?
+            assert spins.len() == 1u64
+            assert spins[0].id == "m_spin"
+            let denied = try {
+                let _ = board.store_assets.put_summary_result(bob, req.id, "nope", "2026-01-01T00:00:04Z")?
+                false
+            } catch { board.model.Error.Forbidden => true, _ => false }
+            assert denied
+            board.store_assets.delete_summary_request(alice, req.id, "2026-01-01T00:00:05Z")?
+            let deleted = try {
+                let _ = board.store_assets.get_summary_request(alice, req.id)?
+                false
+            } catch { board.model.Error.NotFound => true, _ => false }
+            assert deleted
+        }
+    }
+}
+
+test "msg/route-analytics: admin only, days=0 invalid, totals response_times health" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-analytics")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            seed_channel("c1", "general", "public", "normal")?
+            let alice = act("alice", "user", "admin", "")
+            let bob = act("bob", "user", "member", "")
+            let _ = sql.exec("INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, created_at, edited_at, edit_rev, deleted_at, imported, import_source) VALUES('m1', 'c1', 1, 'alice', 'root', '', '', '[]', 'a1', '', '{}', '', 0, '2026-01-01T00:00:00Z', '', 0, '', 0, '')", [])?
+            let _ = sql.exec("INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, created_at, edited_at, edit_rev, deleted_at, imported, import_source) VALUES('m2', 'c1', 2, 'bob', 'reply', 'm1', '', '[]', 'a2', '', '{}', '', 0, '2026-01-01T00:00:30Z', '', 0, '', 0, '')", [])?
+            let member_denied = try {
+                let _ = board.store_assets.analytics(bob, 7, "", "", 5)?
+                false
+            } catch { board.model.Error.Forbidden => true, _ => false }
+            assert member_denied
+            let zero = try {
+                let _ = board.store_assets.analytics(alice, 0, "", "", 5)?
+                false
+            } catch { board.model.Error.Invalid { .. } => true, _ => false }
+            assert zero
+            let raw = board.store_assets.analytics(alice, 7, "2020-01-01T00:00:00Z", "2030-01-01T00:00:00Z", 5)?
+            let doc = std.json.Doc.parse(raw)?
+            assert doc.root().is_object()
+            assert doc.root().get("totals").is_some()
+            assert doc.root().get("response_times").is_some()
+            assert doc.root().get("health").is_some()
+            assert raw.contains("\"messages\":2")
+            assert raw.contains("\"count\":1")
+            assert raw.contains("30")
+        }
+    }
+}
+
+test "msg/presence: agents persisted/active/stuck, humans untracked" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-presence")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            let alice = act("alice", "user", "admin", "")
+            let tom = act("tom", "agent", "reader", "alice")
+            board.store_assets.presence_put(alice, "active", 5, "2026-01-01T00:00:00Z")?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM presence", [])? == 0i64
+            board.store_assets.presence_put(tom, "waiting", 42, "2026-01-01T00:00:00Z")?
+            let now = board.store_assets.presence_list(alice, "2026-01-01T00:00:30Z")?
+            assert now.contains("tom")
+            assert now.contains("\"cursor\":\"42\"")
+            assert now.contains("\"active\":true")
+            assert now.contains("\"waiting\":true")
+            assert !now.contains("alice")
+            let later = board.store_assets.presence_list(alice, "2026-01-01T00:02:00Z")?
+            assert later.contains("\"active\":false")
+            assert later.contains("\"stuck\":true")
+        }
+    }
+}
+
+test "msg/route-transfer: export/import roundtrip, dry-run blockers, doc versions" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-transfer")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            seed_channel("csrc", "source", "public", "normal")?
+            seed_channel("cdst", "dest", "public", "normal")?
+            let alice = act("alice", "user", "admin", "")
+            let bob = act("bob", "user", "member", "")
+            let _ = board.store_assets.put_doc(alice, "csrc", "source doc", 0, "2026-01-01T00:00:01Z")?
+            let _ = sql.exec("INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, created_at, edited_at, edit_rev, deleted_at, imported, import_source) VALUES('ms1', 'csrc', 1, 'alice', 'one', '', '', '[]', 'rs1', '', '{}', '', 0, '2026-01-01T00:00:02Z', '', 0, '', 0, '')", [])?
+            let _ = sql.exec("INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, created_at, edited_at, edit_rev, deleted_at, imported, import_source) VALUES('ms2', 'csrc', 2, 'bob', 'two', 'ms1', '', '[]', 'rs2', '', '{}', '', 0, '2026-01-01T00:00:03Z', '', 0, '', 0, '')", [])?
+            let bundle = board.store_assets.export_channel(alice, "csrc")?
+            assert bundle.contains("board_channel_export_v1")
+            let forbidden = try {
+                let _ = board.store_assets.export_channel(bob, "csrc")?
+                false
+            } catch { board.model.Error.Forbidden => true, _ => false }
+            assert forbidden
+            let dry = board.store_assets.import_channel(alice, "cdst", bundle, true, false, "2026-01-01T00:00:04Z")?
+            assert dry.contains("\"ok\":true")
+            assert dry.contains("\"blockers\":[]")
+            let report = board.store_assets.import_channel(alice, "cdst", bundle, false, false, "2026-01-01T00:00:04Z")?
+            assert report.contains("\"messages\":2")
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE channel_id = 'cdst'", [])? == 2i64
+            let bodies = sql.scalar<str>("SELECT group_concat(body, ',') FROM (SELECT body FROM messages WHERE channel_id = 'cdst' ORDER BY seq)", [])?
+            assert bodies == "one,two"
+            let imported_doc = board.store_assets.get_doc(alice, "cdst")?
+            assert imported_doc.body == "source doc"
+            assert board.store_assets.list_doc_versions(alice, "cdst")?.len() == 1u64
+            let blocked = board.store_assets.import_channel(alice, "cdst", bundle, true, false, "2026-01-01T00:00:05Z")?
+            assert blocked.contains("\"ok\":false")
+            assert blocked.contains("target_not_empty")
+            assert blocked.contains("target_doc_exists")
+            let refused = try {
+                let _ = board.store_assets.import_channel(alice, "cdst", bundle, false, false, "2026-01-01T00:00:06Z")?
+                false
+            } catch { board.model.Error.Conflict { .. } => true, _ => false }
+            assert refused
+        }
+    }
+}
+
+test "msg/route-health: health exact status and metrics counts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("assets-health")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            seed_people()?
+            seed_channel("c1", "general", "public", "normal")?
+            assert board.store_assets.health()? == "{\"status\":\"ok\"}"
+            let raw = board.store_assets.metrics()?
+            let doc = std.json.Doc.parse(raw)?
+            assert doc.root().get("posts").is_some()
+            assert doc.root().get("polls").is_some()
+            assert doc.root().get("queues").is_some()
+            assert doc.root().get("db_bytes").is_some()
+            assert raw.contains("\"channels\":1")
+            assert raw.contains("\"principals\":3")
+        }
+    }
+}
+
+

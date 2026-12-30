@@ -1,0 +1,378 @@
+namespace board.store_board_more_tests;
+
+// Named tests for board.store_board_more (activity, search, tasks).
+
+priv fn admin(at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.store_board.create_principal("admin", "user", "admin", "", at)?
+}
+
+priv fn user(name: str, at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.store_board.create_principal(name, "user", "member", "", at)?
+}
+
+priv fn channel(actor: board.model.Principal, name: str, kind: str) -> board.model.Channel needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.store_board.create_channel(actor, name, "", kind, "normal", "2026-01-01T00:00:00Z")?
+}
+
+priv fn mi(actor: board.model.Principal, ch: board.model.Channel, key: str, body: str, at: str) -> board.model.MessageInput {
+    board.model.MessageInput {
+        sender: actor.id.clone(),
+        channel_id: ch.id.clone(),
+        key: key.clone(),
+        body: body.clone(),
+        reply_to: "",
+        attachments_json: "[]",
+        progress_json: "{}",
+        spin_off: "",
+        at: at.clone(),
+    }
+}
+
+test "store_board_more: module split loads and schema has activity/search/task tables" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('messages_fts','tasks','task_reads','task_idempotency','mentions')", [])? == 5
+        }
+    }
+}
+
+test "msg/activity: mentions, replies, DMs, followed channels, unread, cursor and limits" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let b = user("bob", "2026-01-01T00:00:00Z")?
+            let c1 = channel(a, "general", "public")?
+            let c2 = channel(a, "followed", "public")?
+            let pch = channel(a, "secret", "private")?
+            let dm = board.store_board.create_dm(a, b.id, "2026-01-01T00:00:00Z")?
+            let root = board.store_board.post_message(b, mi(b, c1, "k1", "root by bob", "2026-01-01T00:00:01Z"))?
+            let r = mi(a, c1, "k2", "reply to bob", "2026-01-01T00:00:02Z")
+            r.reply_to = root.id.clone()
+            let reply = board.store_board.post_message(a, r)?
+            let mention = board.store_board.post_message(a, mi(a, c1, "k3", "hello @bob", "2026-01-01T00:00:03Z"))?
+            let dm_msg = board.store_board.post_message(a, mi(a, dm, "k4", "direct note", "2026-01-01T00:00:04Z"))?
+            let followed = board.store_board.post_message(a, mi(a, c2, "k5", "followed note", "2026-01-01T00:00:05Z"))?
+            let hidden = board.store_board.post_message(a, mi(a, pch, "k6", "secret note", "2026-01-01T00:00:06Z"))?
+            board.store_board.add_member(a, c2.id, b.id, "2026-01-01T00:00:07Z")?
+            let items = board.store_board_more.activity(board.model.ActivityQuery {
+                principal_id: b.id.clone(),
+                after: "",
+                limit: 50,
+                channels: [c2.id.clone()],
+                reactions: false,
+                unread: false,
+                wait_seconds: 0,
+            }, "2026-01-01T00:00:10Z")?
+            assert items.len() == 4
+            let found_reply = false
+            let found_mention = false
+            let found_dm = false
+            let found_follow = false
+            let found_hidden = false
+            let found_root = false
+            for it in items {
+                if it.message.id == reply.id { found_reply = it.reason == "reply" }
+                if it.message.id == mention.id { found_mention = it.reason == "mention" }
+                if it.message.id == dm_msg.id { found_dm = it.reason == "dm" }
+                if it.message.id == followed.id { found_follow = it.reason == "channel" }
+                if it.message.id == hidden.id { found_hidden = true }
+                if it.message.id == root.id { found_root = true }
+            }
+            assert found_reply && found_mention && found_dm && found_follow && !found_hidden && !found_root
+            board.store_board.mark_channel_read(board.model.ReadMark {
+                principal_id: b.id.clone(),
+                channel_id: c1.id.clone(),
+                seq: 2,
+                thread_id: "",
+                at: "2026-01-01T00:00:11Z",
+            })?
+            let unread_items = board.store_board_more.activity(board.model.ActivityQuery {
+                principal_id: b.id.clone(),
+                after: "",
+                limit: 50,
+                channels: [],
+                reactions: false,
+                unread: true,
+                wait_seconds: 0,
+            }, "2026-01-01T00:00:12Z")?
+            let has_unread_mention = false
+            let has_read_reply = false
+            for it in unread_items {
+                if it.message.id == mention.id { has_unread_mention = it.unread }
+                if it.message.id == reply.id { has_read_reply = true }
+            }
+            assert has_unread_mention && !has_read_reply
+            let after_items = board.store_board_more.activity(board.model.ActivityQuery {
+                principal_id: b.id.clone(),
+                after: reply.id.clone(),
+                limit: 50,
+                channels: [c2.id.clone()],
+                reactions: false,
+                unread: false,
+                wait_seconds: 0,
+            }, "2026-01-01T00:00:13Z")?
+            let saw_after_mention = false
+            let saw_before_cursor = false
+            for it in after_items {
+                if it.message.id == mention.id { saw_after_mention = true }
+                if it.message.id == reply.id { saw_before_cursor = true }
+            }
+            assert saw_after_mention && !saw_before_cursor
+            let bad_combo = try {
+                let _ = board.store_board_more.activity(board.model.ActivityQuery {
+                    principal_id: b.id.clone(),
+                    after: reply.id.clone(),
+                    limit: 5,
+                    channels: [],
+                    reactions: false,
+                    unread: true,
+                    wait_seconds: 0,
+                }, "2026-01-01T00:00:14Z")?
+                false
+            } catch { _ => true }
+            assert bad_combo
+            let many = Vec.new<str>()
+            let i: u64 = 0
+            while i < 101 {
+                many.push("c_${i}")
+                i = i + 1
+            }
+            let too_many = try {
+                let _ = board.store_board_more.activity(board.model.ActivityQuery {
+                    principal_id: b.id.clone(),
+                    after: "",
+                    limit: 5,
+                    channels: many,
+                    reactions: false,
+                    unread: false,
+                    wait_seconds: 0,
+                }, "2026-01-01T00:00:15Z")?
+                false
+            } catch { _ => true }
+            assert too_many
+        }
+    }
+}
+
+test "msg/route-search: FTS, substring fallback, filters, sort, paging, hidden channels" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let b = user("bob", "2026-01-01T00:00:00Z")?
+            let c = channel(a, "general", "public")?
+            let pch = channel(a, "secret", "private")?
+            let m1 = board.store_board.post_message(a, mi(a, c, "k1", "alpha beta", "2026-01-01T00:00:01Z"))?
+            let m2 = board.store_board.post_message(b, mi(b, c, "k2", "alpha gamma", "2026-01-01T00:00:02Z"))?
+            let _m3 = board.store_board.post_message(a, mi(a, pch, "k3", "alpha hidden", "2026-01-01T00:00:03Z"))?
+            let m4 = board.store_board.post_message(a, mi(a, c, "k4", "alphabeta joined", "2026-01-01T00:00:04Z"))?
+            let base = board.model.SearchQuery {
+                q: "alpha".clone(),
+                channel: "".clone(),
+                sender: "".clone(),
+                after: "".clone(),
+                before: "".clone(),
+                sort: "newest".clone(),
+                limit: 20,
+                offset: 0,
+                reader_id: b.id.clone(),
+            }
+            let hits = board.store_board_more.search(base)?
+            let only_visible = true
+            let has_m1 = false
+            let has_m2 = false
+            for m in hits {
+                if m.channel_id == pch.id { only_visible = false }
+                if m.id == m1.id { has_m1 = true }
+                if m.id == m2.id { has_m2 = true }
+            }
+            assert only_visible && has_m1 && has_m2
+            let sub = board.store_board_more.search(board.model.SearchQuery {
+                q: "lphab".clone(),
+                channel: "".clone(),
+                sender: "".clone(),
+                after: "".clone(),
+                before: "".clone(),
+                sort: "newest".clone(),
+                limit: 20,
+                offset: 0,
+                reader_id: b.id.clone(),
+            })?
+            let found_m4 = false
+            for m in sub { if m.id == m4.id { found_m4 = true } }
+            assert found_m4
+            let filtered = board.store_board_more.search(board.model.SearchQuery {
+                q: "alpha".clone(),
+                channel: c.id.clone(),
+                sender: b.id.clone(),
+                after: "".clone(),
+                before: "".clone(),
+                sort: "newest".clone(),
+                limit: 20,
+                offset: 0,
+                reader_id: a.id.clone(),
+            })?
+            assert filtered.len() == 1 && filtered[0].id == m2.id
+            let oldest = board.store_board_more.search(board.model.SearchQuery {
+                q: "alpha".clone(),
+                channel: "".clone(),
+                sender: "".clone(),
+                after: "".clone(),
+                before: "".clone(),
+                sort: "oldest".clone(),
+                limit: 1,
+                offset: 1,
+                reader_id: b.id.clone(),
+            })?
+            assert oldest.len() == 1 && oldest[0].id == m2.id
+            let ranged = board.store_board_more.search(board.model.SearchQuery {
+                q: "alpha".clone(),
+                channel: "".clone(),
+                sender: "".clone(),
+                after: "2026-01-01T00:00:02Z".clone(),
+                before: "2026-01-01T00:00:04Z".clone(),
+                sort: "oldest".clone(),
+                limit: 20,
+                offset: 0,
+                reader_id: a.id.clone(),
+            })?
+            let range_ok = true
+            for m in ranged { if m.id == m1.id || m.id == m4.id { range_ok = false } }
+            assert range_ok
+            let hidden_filter = try {
+                let _ = board.store_board_more.search(board.model.SearchQuery {
+                    q: "".clone(),
+                    channel: pch.id.clone(),
+                    sender: "".clone(),
+                    after: "".clone(),
+                    before: "".clone(),
+                    sort: "newest".clone(),
+                    limit: 20,
+                    offset: 0,
+                    reader_id: b.id.clone(),
+                })?
+                false
+            } catch { _ => true }
+            assert hidden_filter
+            let _ = board.store_board.edit_message(a, board.model.EditInput {
+                actor: a.id.clone(),
+                message_id: m1.id.clone(),
+                body: "delta only".clone(),
+                at: "2026-01-01T00:00:05Z".clone(),
+            })?
+            let edited_hits = board.store_board_more.search(board.model.SearchQuery {
+                q: "delta".clone(),
+                channel: "".clone(),
+                sender: "".clone(),
+                after: "".clone(),
+                before: "".clone(),
+                sort: "newest".clone(),
+                limit: 20,
+                offset: 0,
+                reader_id: b.id.clone(),
+            })?
+            assert edited_hits.len() == 1 && edited_hits[0].id == m1.id
+        }
+    }
+}
+
+test "msg/route-tasks: upsert by key, replay, visibility, list filters, paging, move" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let b = user("bob", "2026-01-01T00:00:00Z")?
+            let c = channel(a, "general", "public")?
+            let pch = channel(a, "secret", "private")?
+            let t1 = board.store_board_more.upsert_task_by_key(b, "k1", "{\"channel_id\":\"${c.id}\",\"title\":\"First\",\"body\":\"Body one\"}", "2026-01-01T00:00:01Z")?
+            assert t1.status == "open" && t1.edit_rev == 0 && t1.owner_id == b.id
+            let replay = board.store_board_more.upsert_task_by_key(b, "k1", "{\"channel_id\":\"${c.id}\",\"title\":\"First\",\"body\":\"Body one\"}", "2026-01-01T00:00:02Z")?
+            assert replay.id == t1.id && replay.edit_rev == 0
+            let updated = board.store_board_more.upsert_task_by_key(b, "k1", "{\"channel_id\":\"${c.id}\",\"title\":\"First updated\",\"body\":\"Body one\"}", "2026-01-01T00:00:03Z")?
+            assert updated.id == t1.id && updated.edit_rev == 1 && updated.title == "First updated"
+            let t2 = board.store_board_more.upsert_task_by_key(a, "k2", "{\"channel_id\":\"${c.id}\",\"title\":\"Second\"}", "2026-01-01T00:00:04Z")?
+            let priv_t = board.store_board_more.upsert_task_by_key(a, "kp", "{\"channel_id\":\"${pch.id}\",\"title\":\"Private\"}", "2026-01-01T00:00:05Z")?
+            let list = board.store_board_more.list_tasks(b, "", "", 20, 0)?
+            assert list.items.len() == 2 && !list.has_more
+            let page1 = board.store_board_more.list_tasks(b, "", "", 1, 0)?
+            assert page1.items.len() == 1 && page1.has_more && page1.next_cursor == 1
+            let page2 = board.store_board_more.list_tasks(b, "", "", 1, 1)?
+            assert page2.items.len() == 1 && !page2.has_more && page2.items[0].id == t2.id
+            let filtered = board.store_board_more.list_tasks(b, c.id.clone(), "open".clone(), 20, 0)?
+            assert filtered.items.len() == 2
+            let empty = board.store_board_more.list_tasks(b, c.id.clone(), "done".clone(), 20, 0)?
+            assert empty.items.len() == 0
+            let hidden_get = try {
+                let _ = board.store_board_more.get_task(b, priv_t.id.clone())?
+                false
+            } catch { _ => true }
+            assert hidden_get
+            let moved = board.store_board_more.move_task(b, t1.id.clone(), "{\"sort_order\":9}", "2026-01-01T00:00:06Z")?
+            assert moved.id == t1.id
+            let after_fwd = board.store_board_more.list_tasks(b, c.id.clone(), "", 20, 0)?
+            assert after_fwd.items[0].id == t2.id && after_fwd.items[1].id == t1.id
+            let reordered = board.store_board_more.move_task(b, t1.id.clone(), "{\"before_id\":\"${t2.id}\"}", "2026-01-01T00:00:07Z")?
+            assert reordered.id == t1.id
+            let after_back = board.store_board_more.list_tasks(b, c.id.clone(), "", 20, 0)?
+            assert after_back.items[0].id == t1.id && after_back.items[1].id == t2.id
+            let bad = try {
+                let _ = board.store_board_more.upsert_task_by_key(b, "k9", "{\"channel_id\":\"${c.id}\",\"title\":\"  \"}", "2026-01-01T00:00:08Z")?
+                false
+            } catch { _ => true }
+            assert bad
+        }
+    }
+}
+
+test "msg/task-actions: idempotent answer closes and posts message, replay/conflict, done/dismiss/restore, unread" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let b = user("bob", "2026-01-01T00:00:00Z")?
+            let ag = board.store_board.create_principal("helper", "agent", "member", b.id, "2026-01-01T00:00:00Z")?
+            let c = channel(a, "general", "public")?
+            let t1 = board.store_board_more.upsert_task_by_key(ag, "k1", "{\"channel_id\":\"${c.id}\",\"title\":\"Question\"}", "2026-01-01T00:00:01Z")?
+            let agent_denied = try {
+                let _ = board.store_board_more.task_action(ag, t1.id.clone(), "answer", "{\"body\":\"no\"}", "ak0", "2026-01-01T00:00:02Z")?
+                false
+            } catch { board.model.Error.Forbidden => true, _ => false }
+            assert agent_denied
+            let answered = board.store_board_more.task_action(b, t1.id.clone(), "answer", "{\"body\":\"my answer\"}", "ak1", "2026-01-01T00:00:03Z")?
+            assert answered.status == "closed" && answered.message_id.len() > 0
+            let msg_count = sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE body = 'my answer'", [])?
+            assert msg_count == 1
+            let replay = board.store_board_more.task_action(b, t1.id.clone(), "answer", "{\"body\":\"my answer\"}", "ak1", "2026-01-01T00:00:04Z")?
+            assert replay.id == t1.id && replay.message_id == answered.message_id
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE body = 'my answer'", [])? == 1
+            let conflict = try {
+                let _ = board.store_board_more.task_action(b, t1.id.clone(), "answer", "{\"body\":\"different\"}", "ak1", "2026-01-01T00:00:05Z")?
+                false
+            } catch { board.model.Error.Conflict { code } => code == "idempotency_conflict", _ => false }
+            assert conflict
+            let restored = board.store_board_more.task_action(b, t1.id.clone(), "restore", "{}", "ak2", "2026-01-01T00:00:06Z")?
+            assert restored.status == "open"
+            let dismissed = board.store_board_more.task_action(b, t1.id.clone(), "dismiss", "{}", "ak3", "2026-01-01T00:00:07Z")?
+            assert dismissed.status == "dismissed"
+            let done = board.store_board_more.task_action(b, t1.id.clone(), "done", "{}", "ak4", "2026-01-01T00:00:08Z")?
+            assert done.status == "done"
+            let t2 = board.store_board_more.upsert_task_by_key(b, "k2", "{\"channel_id\":\"${c.id}\",\"title\":\"Second\"}", "2026-01-01T00:00:09Z")?
+            let t3 = board.store_board_more.upsert_task_by_key(b, "k3", "{\"channel_id\":\"${c.id}\",\"title\":\"Third\"}", "2026-01-01T00:00:10Z")?
+            let _ = board.store_board_more.task_action(b, t1.id.clone(), "restore", "{}", "ak5", "2026-01-01T00:00:11Z")?
+            let u1 = board.store_board_more.task_unread(b)?
+            assert u1 == "{\"unread\":3,\"open\":3}"
+            board.store_board_more.mark_tasks_read(b.id.clone(), "[\"${t1.id}\",\"${t2.id}\"]", "2026-01-01T00:01:00Z")?
+            let u2 = board.store_board_more.task_unread(b)?
+            assert u2 == "{\"unread\":1,\"open\":3}"
+            let agent_read = try {
+                board.store_board_more.mark_tasks_read(ag.id.clone(), "[\"${t3.id}\"]", "2026-01-01T00:01:00Z")?
+                false
+            } catch { board.model.Error.Forbidden => true, _ => false }
+            assert agent_read
+            board.store_board_more.mark_tasks_read(b.id.clone(), "[\"${t3.id}\"]", "2026-01-01T00:01:01Z")?
+            assert board.store_board_more.task_unread(b)? == "{\"unread\":0,\"open\":3}"
+        }
+    }
+}

@@ -1,0 +1,444 @@
+namespace board.store_board_tests;
+
+// Named tests for board.store_board (identity, channels, messages, threads, reads).
+
+priv fn admin(at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.store_board.create_principal("admin", "user", "admin", "", at)?
+}
+
+priv fn user(name: str, at: str) -> board.model.Principal needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.store_board.create_principal(name, "user", "member", "", at)?
+}
+
+priv fn channel(actor: board.model.Principal, name: str, kind: str, mode: str) -> board.model.Channel needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.store_board.create_channel(actor, name, "", kind, mode, "2026-01-01T00:00:00Z")?
+}
+
+priv fn mi(actor: board.model.Principal, ch: board.model.Channel, key: str, body: str) -> board.model.MessageInput {
+    board.model.MessageInput {
+        sender: actor.id.clone(),
+        channel_id: ch.id.clone().clone(),
+        key: key.clone(),
+        body: body.clone(),
+        reply_to: "",
+        attachments_json: "[]",
+        progress_json: "{}",
+        spin_off: "",
+        at: "2026-01-01T00:00:01Z",
+    }
+}
+
+test "store_board: module split loads and schema has identity/channel/message tables" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('principals','channels','messages','thread_reads','channel_reads')", [])? == 5
+        }
+    }
+}
+
+test "msg/store-credential: tokens hash, rotate revokes old, revoke clears auth" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            assert a.role == "admin"
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            assert tok[0..4] == "fbt_"
+            let who = board.store_board.authenticate(tok, "2026-01-01T00:00:00Z")?
+            assert who.id == a.id
+            let raw_rows = sql.scalar<i64>("SELECT COUNT(*) FROM credentials WHERE token_hash = ?", [sql.text(tok)])?
+            assert raw_rows == 0
+            let cid = sql.scalar<str>("SELECT id FROM credentials WHERE principal_id = ? AND revoked_at IS NULL", [sql.text(a.id)])?
+            let tok2 = board.store_board.rotate_token(a.id, cid, "2026-01-01T00:00:01Z")?
+            let old_denied = try {
+                let _ = board.store_board.authenticate(tok, "2026-01-01T00:00:01Z")?
+                false
+            } catch { _ => true }
+            assert old_denied
+            assert board.store_board.authenticate(tok2, "2026-01-01T00:00:01Z")?.id == a.id
+            let active = sql.scalar<i64>("SELECT COUNT(*) FROM credentials WHERE principal_id = ? AND revoked_at IS NULL", [sql.text(a.id)])?
+            assert active == 1
+            let cid2 = sql.scalar<str>("SELECT id FROM credentials WHERE principal_id = ? AND revoked_at IS NULL", [sql.text(a.id)])?
+            board.store_board.revoke_token(cid2, "2026-01-01T00:00:02Z")?
+            let denied = try {
+                let _ = board.store_board.authenticate(tok2, "2026-01-01T00:00:02Z")?
+                false
+            } catch { _ => true }
+            assert denied
+        }
+    }
+}
+
+test "msg/route-suspend: suspended principal and owned agents lose auth, unsuspend restores" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let owner = user("owner", "2026-01-01T00:00:00Z")?
+            let agent = board.store_board.create_principal("worker", "agent", "member", owner.id, "2026-01-01T00:00:00Z")?
+            let otok = board.store_board.create_token(owner.id, "2026-01-01T00:00:00Z")?
+            let atok = board.store_board.create_token(agent.id, "2026-01-01T00:00:00Z")?
+            let _ = board.store_board.suspend_principal(a, owner.id, true, "2026-01-01T00:00:01Z")?
+            let odenied = try { let _ = board.store_board.authenticate(otok, "2026-01-01T00:00:01Z")?; false } catch { _ => true }
+            let adenied = try { let _ = board.store_board.authenticate(atok, "2026-01-01T00:00:01Z")?; false } catch { _ => true }
+            assert odenied && adenied
+            let susp = board.store_board.list_suspended(a)?
+            assert susp.len() == 1 && susp[0].id == owner.id
+            let _ = board.store_board.suspend_principal(a, owner.id, false, "2026-01-01T00:00:02Z")?
+            assert board.store_board.authenticate(otok, "2026-01-01T00:00:02Z")?.id == owner.id
+            assert board.store_board.authenticate(atok, "2026-01-01T00:00:02Z")?.id == agent.id
+        }
+    }
+}
+
+test "msg/route-invites: invite max uses enforced and join creates principal" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let code = board.store_board.create_invite(a, "member", 1, "", "2026-01-01T00:00:00Z")?
+            let p = board.store_board.join_invite(code, "newbie", "2026-01-01T00:00:01Z")?
+            assert p.name == "newbie" && p.role == "member"
+            let second = try {
+                let _ = board.store_board.join_invite(code, "other", "2026-01-01T00:00:02Z")?
+                false
+            } catch { _ => true }
+            assert second
+            let rows = sql.scalar<i64>("SELECT COUNT(*) FROM audit_log WHERE action = 'create_invite'", [])?
+            assert rows == 1
+        }
+    }
+}
+
+test "msg/route-settings: admin patch roundtrip and private channel blocked when disabled" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let m = user("member", "2026-01-01T00:00:00Z")?
+            assert board.store_board.get_settings()?.contains("\"allow_private_channels\":true")
+            let vs = try { let _ = board.store_board.patch_settings(m, "{\"allow_private_channels\":false}", "2026-01-01T00:00:01Z")?; false } catch { _ => true }
+            assert vs
+            let out = board.store_board.patch_settings(a, "{\"allow_private_channels\":false}", "2026-01-01T00:00:01Z")?
+            assert out.contains("\"allow_private_channels\":false")
+            let blocked = try { let _ = channel(m, "secret", "private", "normal")?; false } catch { _ => true }
+            assert blocked
+            let pub1 = channel(m, "open", "public", "normal")?
+            assert pub1.id.len() > 0
+        }
+    }
+}
+
+test "msg/store-channel-schema: private hidden from non-member, archived refuses writes, delete confirm" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let m = user("member", "2026-01-01T00:00:00Z")?
+            let ch = channel(a, "secret", "private", "normal")?
+            let hidden = try { let _ = board.store_board.get_channel(m, ch.id)?; false } catch { _ => true }
+            assert hidden
+            let visible = board.store_board.get_channel(a, ch.id)?
+            assert visible.kind == "private"
+            board.store_board.add_member(a, ch.id, m.id, "2026-01-01T00:00:01Z")?
+            assert board.store_board.get_channel(m, ch.id)?.id == ch.id
+            let members = board.store_board.list_members(a, ch.id)?
+            assert members.len() == 2
+            let cands = board.store_board.mention_candidates(a, ch.id, "mem")?
+            assert cands.len() == 1 && cands[0].name == "member"
+            board.store_board.remove_member(a, ch.id, m.id, "2026-01-01T00:00:02Z")?
+            assert board.store_board.list_members(a, ch.id)?.len() == 1
+            let pub1 = channel(a, "general", "public", "normal")?
+            let _ = board.store_board.archive_channel(a, pub1.id, true, "2026-01-01T00:00:03Z")?
+            let blocked = try {
+                let _ = board.store_board.post_message(a, mi(a, pub1, "k1", "hi"))?
+                false
+            } catch {
+                board.model.Error.Conflict { code } => code == "channel_archived",
+                _ => false,
+            }
+            assert blocked
+            let _ = board.store_board.archive_channel(a, pub1.id, false, "2026-01-01T00:00:04Z")?
+            let p = board.store_board.post_message(a, mi(a, pub1, "k1", "hi"))?
+            assert p.seq == 1
+            let bad_confirm = try { board.store_board.delete_channel(a, pub1.id, "wrong", "2026-01-01T00:00:05Z")?; false } catch { _ => true }
+            assert bad_confirm
+            board.store_board.delete_channel(a, pub1.id, "general", "2026-01-01T00:00:05Z")?
+            let gone = try { let _ = board.store_board.get_channel(a, pub1.id)?; false } catch { _ => true }
+            assert gone
+        }
+    }
+}
+
+test "msg/route-dms: same pair returns same channel, hide works" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let b = user("bob", "2026-01-01T00:00:00Z")?
+            let d1 = board.store_board.create_dm(a, b.id, "2026-01-01T00:00:01Z")?
+            let d2 = board.store_board.create_dm(b, a.id, "2026-01-01T00:00:02Z")?
+            assert d1.id == d2.id && d1.kind == "dm"
+            board.store_board.hide_dm(a.id, d1.id, true, "2026-01-01T00:00:03Z")?
+            let hidden = sql.scalar<i64>("SELECT hidden FROM channel_members WHERE channel_id = ? AND principal_id = ?", [sql.text(d1.id), sql.text(a.id)])?
+            assert hidden == 1
+            board.store_board.hide_dm(a.id, d1.id, false, "2026-01-01T00:00:04Z")?
+            let shown = sql.scalar<i64>("SELECT hidden FROM channel_members WHERE channel_id = ? AND principal_id = ?", [sql.text(d1.id), sql.text(a.id)])?
+            assert shown == 0
+        }
+    }
+}
+
+test "msg/write-idem: replay same key, conflict on change, per-sender scope, per-channel seq" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let b = user("bob", "2026-01-01T00:00:00Z")?
+            let c1 = channel(a, "one", "public", "normal")?
+            let c2 = channel(a, "two", "public", "normal")?
+            let m1 = board.store_board.post_message(a, mi(a, c1, "k1", "hello"))?
+            assert m1.seq == 1
+            let replay = board.store_board.post_message(a, mi(a, c1, "k1", "hello"))?
+            assert replay.id == m1.id && replay.seq == 1
+            let conflict = try {
+                let _ = board.store_board.post_message(a, mi(a, c1, "k1", "changed"))?
+                false
+            } catch {
+                board.model.Error.Conflict { code } => code == "idempotency_conflict",
+                _ => false,
+            }
+            assert conflict
+            let other = board.store_board.post_message(b, mi(b, c1, "k1", "hello"))?
+            assert other.seq == 2 && other.id != m1.id
+            let m2 = board.store_board.post_message(a, mi(a, c2, "k2", "other channel"))?
+            assert m2.seq == 1
+            let n = sql.scalar<i64>("SELECT COUNT(*) FROM messages", [])?
+            assert n == 3
+            let blank_key = try { let _ = board.store_board.post_message(a, mi(a, c2, "  ", "x"))?; false } catch { _ => true }
+            assert blank_key
+            let blank_body = try { let _ = board.store_board.post_message(a, mi(a, c2, "k9", "   "))?; false } catch { _ => true }
+            assert blank_body
+        }
+    }
+}
+
+test "msg/post-mode: human_only and agent_only and admin_only enforced" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let h = user("human", "2026-01-01T00:00:00Z")?
+            let ag = board.store_board.create_principal("bot", "agent", "member", a.id, "2026-01-01T00:00:00Z")?
+            let ch_h = channel(a, "h-only", "public", "human_only")?
+            let ch_a = channel(a, "a-only", "public", "agent_only")?
+            let ch_ad = channel(a, "ad-only", "public", "admin_only")?
+            let agent_blocked = try { let _ = board.store_board.post_message(ag, mi(ag, ch_h, "k1", "x"))?; false } catch { _ => true }
+            assert agent_blocked
+            assert board.store_board.post_message(h, mi(h, ch_h, "k1", "x"))?.seq == 1
+            let human_blocked = try { let _ = board.store_board.post_message(h, mi(h, ch_a, "k1", "x"))?; false } catch { _ => true }
+            assert human_blocked
+            assert board.store_board.post_message(ag, mi(ag, ch_a, "k1", "x"))?.seq == 1
+            let member_blocked = try { let _ = board.store_board.post_message(h, mi(h, ch_ad, "k1", "x"))?; false } catch { _ => true }
+            assert member_blocked
+            assert board.store_board.post_message(a, mi(a, ch_ad, "k1", "x"))?.seq == 1
+        }
+    }
+}
+
+test "msg/route-edit-delete: edit rev and revisions, delete hides and clears FTS" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let b = user("bob", "2026-01-01T00:00:00Z")?
+            let ch = channel(a, "general", "public", "normal")?
+            let m = board.store_board.post_message(a, mi(a, ch, "k1", "original phrase"))?
+            let e1 = board.store_board.edit_message(a, board.model.EditInput { actor: a.id.clone(), message_id: m.id.clone(), body: "second phrase", at: "2026-01-01T00:00:02Z" })?
+            assert e1.edit_rev == 1 && e1.body == "second phrase"
+            let e2 = board.store_board.edit_message(a, board.model.EditInput { actor: a.id.clone(), message_id: m.id.clone(), body: "third phrase", at: "2026-01-01T00:00:03Z" })?
+            assert e2.edit_rev == 2
+            let revs = board.store_board.list_revisions(a, ch.id, m.id)?
+            assert revs.len() == 2 && revs[0] == "original phrase" && revs[1] == "second phrase"
+            let fts = sql.scalar<i64>("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'third'", [])?
+            assert fts == 1
+            let denied = try {
+                let _ = board.store_board.edit_message(b, board.model.EditInput { actor: b.id.clone(), message_id: m.id.clone(), body: "hijack", at: "2026-01-01T00:00:04Z" })?
+                false
+            } catch { _ => true }
+            assert denied
+            board.store_board.delete_message(a, ch.id, m.id, "2026-01-01T00:00:05Z")?
+            let page = board.store_board.read_messages(a, ch.id, 0, 0, 10, false, "", "")?
+            assert page.items.len() == 0
+            let after_fts = sql.scalar<i64>("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'third'", [])?
+            assert after_fts == 0
+            let reused = board.store_board.post_message(a, mi(a, ch, "k2", "third phrase"))?
+            assert reused.id != m.id && reused.seq == 2
+        }
+    }
+}
+
+test "msg/write-thread: reply joins root, cross-channel refused, thread reads and subscriptions" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let b = user("bob", "2026-01-01T00:00:00Z")?
+            let ch = channel(a, "general", "public", "normal")?
+            let other = channel(a, "other", "public", "normal")?
+            let root = board.store_board.post_message(a, mi(a, ch, "k1", "root"))?
+            let r1 = mi(b, ch, "r1", "reply one")
+            r1.reply_to = root.id.clone()
+            let reply1 = board.store_board.post_message(b, r1)?
+            assert reply1.thread_id == root.id
+            let r2 = mi(a, ch, "r2", "reply two")
+            r2.reply_to = reply1.id.clone()
+            let reply2 = board.store_board.post_message(a, r2)?
+            assert reply2.thread_id == root.id
+            let cross = mi(a, other, "r3", "cross")
+            cross.reply_to = root.id.clone()
+            let refused = try { let _ = board.store_board.post_message(a, cross)?; false } catch { _ => true }
+            assert refused
+            let thread_page = board.store_board.read_messages(a, ch.id, 0, 0, 10, false, root.id, "")?
+            assert thread_page.items.len() == 3
+            let top = board.store_board.read_messages(a, ch.id, 0, 0, 10, true, "", "")?
+            assert top.items.len() == 1 && top.items[0].id == root.id
+            board.store_board.set_thread_subscription(b.id, ch.id, root.id, true, "2026-01-01T00:00:02Z")?
+            let subs = board.store_board.list_thread_subscriptions(b.id, ch.id, "[\"${root.id}\"]")?
+            assert subs.contains("\"${root.id}\":true")
+            board.store_board.mark_thread_read(b.id, ch.id, root.id, reply2.seq, "2026-01-01T00:00:03Z")?
+            let read_seq = sql.scalar<i64>("SELECT last_read_seq FROM thread_reads WHERE channel_id = ? AND thread_id = ? AND principal_id = ?", [sql.text(ch.id), sql.text(root.id), sql.text(b.id)])?
+            assert read_seq == reply2.seq
+            board.store_board.pin_thread(b.id, ch.id, root.id, "2026-01-01T00:00:04Z")?
+            let pinned = board.store_board.list_me_threads(b.id, 10, "", true)?
+            assert pinned.contains(root.id) && pinned.contains("reply two")
+            board.store_board.unpin_thread(b.id, ch.id, root.id, "2026-01-01T00:00:05Z")?
+            assert !board.store_board.list_me_threads(b.id, 10, "", false)?.contains(root.id)
+            board.store_board.put_pin_delegate(b.id, a.id, "2026-01-01T00:00:06Z")?
+            assert board.store_board.list_pin_delegates(b.id)?.contains(a.id)
+            board.store_board.delete_pin_delegate(b.id, a.id, "2026-01-01T00:00:07Z")?
+            assert board.store_board.list_pin_delegates(b.id)? == "[]"
+        }
+    }
+}
+
+test "msg/route-reactions-progress-pins: reaction idempotent, progress log capped, pin cap" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let ch = channel(a, "general", "public", "normal")?
+            let m = board.store_board.post_message(a, mi(a, ch, "k1", "hello"))?
+            board.store_board.add_reaction(a, ch.id, m.id, "+1", "2026-01-01T00:00:02Z")?
+            board.store_board.add_reaction(a, ch.id, m.id, "+1", "2026-01-01T00:00:03Z")?
+            let rc = sql.scalar<i64>("SELECT COUNT(*) FROM reactions WHERE message_id = ?", [sql.text(m.id)])?
+            assert rc == 1
+            board.store_board.remove_reaction(a, ch.id, m.id, "+1", "2026-01-01T00:00:04Z")?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM reactions WHERE message_id = ?", [sql.text(m.id)])? == 0
+            let p = board.store_board.set_progress(a, ch.id, m.id, "{\"state\":\"running\"}", "2026-01-01T00:00:05Z")?
+            assert p.progress_json == "{\"state\":\"running\"}"
+            let i: u64 = 0
+            while i < 70 {
+                let _ = board.store_board.log_progress(a, ch.id, m.id, "{\"step\":${i}}", "2026-01-01T00:00:06Z")?
+                i = i + 1
+            }
+            let pl = sql.scalar<i64>("SELECT COUNT(*) FROM progress_log WHERE message_id = ?", [sql.text(m.id)])?
+            assert pl == 64
+            let m2 = board.store_board.post_message(a, mi(a, ch, "k2", "second"))?
+            board.store_board.pin_message(a, ch.id, m.id, "2026-01-01T00:00:07Z")?
+            let _ = board.store_board.pin_message(a, ch.id, m.id, "2026-01-01T00:00:07Z")?
+            let pins = board.store_board.list_pins(a, ch.id)?
+            assert pins.len() == 1 && pins[0].id == m.id
+            board.store_board.unpin_message(a, ch.id, m.id, "2026-01-01T00:00:08Z")?
+            assert board.store_board.list_pins(a, ch.id)?.len() == 0
+            let _ = m2
+            let cap = sql.scalar<i64>("SELECT COUNT(*) FROM pins WHERE channel_id = ?", [sql.text(ch.id)])?
+            assert cap == 0
+        }
+    }
+}
+
+test "msg/read-page: after/before/top_level/limit/edits_after and empty keeps cursor" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let ch = channel(a, "general", "public", "normal")?
+            let m1 = board.store_board.post_message(a, mi(a, ch, "k1", "one"))?
+            let m2 = board.store_board.post_message(a, mi(a, ch, "k2", "two"))?
+            let m3 = board.store_board.post_message(a, mi(a, ch, "k3", "three"))?
+            let reply = mi(a, ch, "k4", "reply")
+            reply.reply_to = m1.id.clone()
+            let m4 = board.store_board.post_message(a, reply)?
+            let asc = board.store_board.read_messages(a, ch.id, 0, 0, 2, false, "", "")?
+            assert asc.items.len() == 2 && asc.items[0].seq == 1 && asc.has_more
+            assert asc.next_cursor == 2
+            let next = board.store_board.read_messages(a, ch.id, asc.next_cursor, 0, 2, false, "", "")?
+            assert next.items.len() == 2 && next.items[0].seq == 3 && !next.has_more
+            let bef = board.store_board.read_messages(a, ch.id, 0, 3, 2, false, "", "")?
+            assert bef.items.len() == 2 && bef.items[0].seq == 1 && bef.items[1].seq == 2
+            let empty = board.store_board.read_messages(a, ch.id, m4.seq, 0, 10, false, "", "")?
+            assert empty.items.len() == 0 && empty.next_cursor == m4.seq
+            let _ = board.store_board.edit_message(a, board.model.EditInput { actor: a.id.clone(), message_id: m3.id.clone(), body: "three edited", at: "2026-06-01T00:00:00Z" })?
+            let edited = board.store_board.read_messages(a, ch.id, 0, 0, 10, false, "", "2026-02-01T00:00:00Z")?
+            assert edited.items.len() == 1 && edited.items[0].id == m3.id
+            let clamped = board.store_board.read_messages(a, ch.id, 0, 0, 9999, false, "", "")?
+            assert clamped.items.len() == 4
+            let _ = m2
+        }
+    }
+}
+
+test "msg/reads: channel read marker monotonic, mark-all advances floors" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let ch = channel(a, "general", "public", "normal")?
+            let ch2 = channel(a, "second", "public", "normal")?
+            board.store_board.mark_channel_read(board.model.ReadMark { principal_id: a.id.clone(), channel_id: ch.id.clone(), seq: 5, thread_id: "", at: "2026-01-01T00:00:01Z" })?
+            board.store_board.mark_channel_read(board.model.ReadMark { principal_id: a.id.clone(), channel_id: ch.id.clone(), seq: 2, thread_id: "", at: "2026-01-01T00:00:02Z" })?
+            assert sql.scalar<i64>("SELECT last_read_seq FROM channel_reads WHERE channel_id = ? AND principal_id = ?", [sql.text(ch.id), sql.text(a.id)])? == 5
+            board.store_board.mark_all_read(a.id, "{\"${ch.id}\":3,\"${ch2.id}\":7}", "2026-01-01T00:00:03Z")?
+            let seq1 = sql.scalar<i64>("SELECT last_read_seq FROM channel_reads WHERE channel_id = ? AND principal_id = ?", [sql.text(ch.id), sql.text(a.id)])?
+            let seq2 = sql.scalar<i64>("SELECT last_read_seq FROM channel_reads WHERE channel_id = ? AND principal_id = ?", [sql.text(ch2.id), sql.text(a.id)])?
+            assert seq1 == 5 && seq2 == 7
+        }
+    }
+}
+
+test "msg/route-me: me json, prefs roundtrip, trust, groups, guests and roles guard" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let m = user("member", "2026-01-01T00:00:00Z")?
+            let g = board.store_board.create_principal("guest", "user", "guest", "", "2026-01-01T00:00:00Z")?
+            assert board.store_board.get_me(m)?.contains("\"role\":\"member\"")
+            let prefs = board.store_board.put_prefs(m.id, "{\"theme\":\"dark\"}", "2026-01-01T00:00:01Z")?
+            assert prefs == board.store_board.get_prefs(m.id)?
+            board.store_board.set_trusted_user(m.id, a.id, true, "2026-01-01T00:00:02Z")?
+            assert board.store_board.ping_trust(m.id, "{}", "2026-01-01T00:00:03Z")?.contains(a.id)
+            board.store_board.set_trusted_user(m.id, a.id, false, "2026-01-01T00:00:04Z")?
+            assert !board.store_board.ping_trust(m.id, "{}", "2026-01-01T00:00:05Z")?.contains(a.id)
+            let ch = channel(a, "general", "public", "normal")?
+            board.store_board.add_member(a, ch.id, m.id, "2026-01-01T00:00:06Z")?
+            board.store_board.add_member(a, ch.id, g.id, "2026-01-01T00:00:06Z")?
+            let gp = board.store_board.list_principals(g)?
+            assert gp.len() >= 1
+            let last_admin = try {
+                let _ = board.store_board.suspend_principal(a, a.id, true, "2026-01-01T00:00:07Z")?
+                false
+            } catch { _ => true }
+            assert last_admin
+            let non_admin_patch = try {
+                let _ = board.store_board.patch_principal(m, a.id, "member", "", "2026-01-01T00:00:08Z")?
+                false
+            } catch { _ => true }
+            assert non_admin_patch
+            board.store_board.move_channel_group(a.id, "", ch.id, "2026-01-01T00:00:09Z")?
+            assert board.store_board.list_channel_groups(a.id)? == "[]"
+        }
+    }
+}

@@ -1,0 +1,1136 @@
+namespace board.store_assets;
+
+// Msgboard assets and features outside the hot message path: channel docs, attachments and
+// blobs, storage folders, download links, avatars and patterns, thread summaries and
+// spin-offs, analytics, presence, channel export/import. Blob files live under
+// <data-dir>/blobs/{objects,tmp}; every metadata row commits in bsqlite.
+
+@derive(sql.Row)
+priv struct DbFileRow { seq: i64, name: str, file: str }
+
+@derive(sql.Row)
+priv struct PFullRow {
+    id: str,
+    name: str,
+    display_name: str,
+    kind: str,
+    role: str,
+    owner_id: str,
+    suspended: i64,
+    profile_json: str,
+    pattern_json: str,
+    pattern_version: i64,
+    avatar_version: i64,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct ChannelRow {
+    id: str,
+    name: str,
+    description: str,
+    kind: str,
+    private: i64,
+    post_mode: str,
+    created_by: str,
+    archived: i64,
+    next_seq: i64,
+    group_id: str,
+    created_at: str,
+    deleted_at: str,
+}
+
+@derive(sql.Row)
+priv struct DocRow { channel_id: str, version: i64, body: str, author_id: str, at: str }
+
+@derive(sql.Row)
+priv struct AttachRow {
+    id: str,
+    upload_id: str,
+    channel_id: str,
+    filename: str,
+    content_type: str,
+    bytes: i64,
+    checksum_sha256: str,
+    published: i64,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct StorageRow {
+    handle: str,
+    path: str,
+    owner_id: str,
+    bytes: i64,
+    content_type: str,
+    updated_at: str,
+}
+
+@derive(sql.Row)
+priv struct MsgRow {
+    id: str,
+    channel_id: str,
+    seq: i64,
+    sender_id: str,
+    body: str,
+    reply_to: str,
+    thread_id: str,
+    created_at: str,
+    edited_at: str,
+    edit_rev: i64,
+    attachments_json: str,
+    request_id: str,
+    payload_hash: str,
+    progress_json: str,
+    spin_off: str,
+    progress_rev: i64,
+    imported: i64,
+    import_source: str,
+    deleted_at: str,
+}
+
+@derive(sql.Row)
+priv struct SummaryReqRow {
+    id: str,
+    channel_id: str,
+    thread_id: str,
+    requester_id: str,
+    agent_id: str,
+    status: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct SummaryRow {
+    id: str,
+    request_id: str,
+    channel_id: str,
+    thread_id: str,
+    body: str,
+    agent_id: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct AvatarRow { content_type: str, bytes: Vec<u8>, version: i64, updated_at: str }
+
+@derive(sql.Row)
+priv struct PresenceRow {
+    principal_id: str,
+    name: str,
+    state: str,
+    cursor: str,
+    last_poll_at: str,
+    waiting: i64,
+    updated_at: str,
+    age: f64,
+}
+
+@derive(sql.Row)
+priv struct SecRow { secs: f64 }
+
+@derive(sql.Row)
+priv struct CountRow { n: i64 }
+
+@derive(sql.Row)
+priv struct NameCountRow { name: str, n: i64 }
+
+@derive(sql.Row)
+priv struct DownloadRow {
+    key: str,
+    file_id: str,
+    principal_id: str,
+    expires_at: str,
+    created_at: str,
+}
+
+@derive(sql.Row)
+priv struct AttachmentExportRow {
+    id: str,
+    upload_id: str,
+    filename: str,
+    content_type: str,
+    bytes: i64,
+    checksum_sha256: str,
+    published: i64,
+    created_at: str,
+}
+
+priv fn parent_dir(path: str) -> str {
+    let p = try {
+        std.path.parent(path)?
+    } catch {
+        _ => { return "." },
+    }
+    if p.is_empty() { "." } else { p }
+}
+
+priv fn base_dir() -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<DbFileRow>("PRAGMA database_list", [])?
+    let file = ""
+    for r in rows {
+        if r.name == "main" { file = r.file.clone() }
+    }
+    if file.is_empty() { return "." }
+    parent_dir(file)
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { board.model.Error } {
+    let ok = std.sys.Fs.exists(path) ?? false
+    if !ok {
+        try {
+            std.sys.Fs.make_dir_all(path)?
+        } catch {
+            std.sys.IoError { .. } => { fail board.model.Error.Invalid { code: "IO_ERROR", message: "cannot create directory" } },
+        }
+    }
+}
+
+priv fn write_blob(path: str, data: [u8]) needs { std.sys.Fs } fails { board.model.Error } {
+    try {
+        std.sys.Fs.write_durable(path, data, std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => { fail board.model.Error.Invalid { code: "IO_ERROR", message: "cannot write blob" } },
+    }
+}
+
+priv fn read_blob(path: str) -> Vec<u8> needs { std.sys.Fs } fails { board.model.Error } {
+    try {
+        let d = std.sys.Fs.read(path)?
+        d.clone()
+    } catch {
+        std.sys.IoError { .. } => { fail board.model.Error.NotFound },
+    }
+}
+
+priv fn blob_path(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let base = base_dir()?
+    let dir = if id.starts_with("att_") && id.len() >= 6u64 { id[4..6] } else { id[0..2] }
+    "${base}/blobs/objects/${dir}/${id}"
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+priv fn random_hex(bytes: u64) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT lower(hex(randomblob(?)))", [sql.int(bytes.to_i64())])?
+}
+
+priv fn get_principal(id: str) -> Option<PFullRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<PFullRow>("SELECT id, name, display_name, kind, role, owner_id, suspended, profile_json, pattern_json, pattern_version, avatar_version, created_at FROM principals WHERE id = ?", [sql.text(id)])?
+}
+
+priv fn to_principal(r: PFullRow) -> board.model.Principal {
+    board.model.Principal {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        kind: r.kind.clone(),
+        role: r.role.clone(),
+        owner_id: r.owner_id.clone(),
+        suspended: r.suspended != 0,
+        created_at: r.created_at.clone(),
+    }
+}
+
+priv fn get_channel_row(channel_id: str) -> Option<ChannelRow> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<ChannelRow>("SELECT id, name, description, kind, private, post_mode, created_by, archived, next_seq, group_id, created_at, deleted_at FROM channels WHERE id = ?", [sql.text(channel_id)])?
+}
+
+priv fn is_member(actor_id: str, channel_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM channel_members WHERE channel_id = ? AND principal_id = ?", [sql.text(channel_id), sql.text(actor_id)])? > 0
+}
+
+priv fn require_channel(actor: board.model.Principal, channel_id: str) -> ChannelRow needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let ch = match get_channel_row(channel_id)? {
+        Option.Some(c) => c,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if !ch.deleted_at.is_empty() { fail board.model.Error.NotFound }
+    let admin = actor.role == "admin"
+    let member = is_member(actor.id, channel_id)?
+    if !board.rules.channel_visible(ch.kind, member, admin) {
+        fail board.model.Error.NotFound
+    }
+    ch
+}
+
+priv fn require_channel_write(actor: board.model.Principal, channel_id: str) -> ChannelRow needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let ch = require_channel(actor, channel_id)?
+    if ch.archived != 0 {
+        fail board.model.Error.Conflict { code: "channel_archived" }
+    }
+    if !board.rules.posting_allowed(ch.post_mode, actor.kind == "agent", actor.role == "admin") {
+        fail board.model.Error.Forbidden
+    }
+    ch
+}
+
+priv fn can_edit_principal(actor: board.model.Principal, target_id: str) -> PFullRow needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let target = match get_principal(target_id)? {
+        Option.Some(p) => p,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if actor.id == target.id || actor.role == "admin" {
+        return target
+    }
+    if target.kind == "agent" && target.owner_id == actor.id {
+        return target
+    }
+    fail board.model.Error.Forbidden
+}
+
+priv fn validate_storage_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 1024u64 { return false }
+    if path.starts_with("/") || path.ends_with("/") { return false }
+    for c in path.chars() {
+        if c == 92u32 || c < 32u32 || c == 127u32 { return false }
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+priv fn valid_handle(handle: str) -> bool {
+    if handle.is_empty() || handle.len() > 128u64 { return false }
+    if handle == "." || handle == ".." { return false }
+    for c in handle.chars() {
+        if c == 47u32 || c == 92u32 || c < 32u32 || c == 127u32 { return false }
+    }
+    true
+}
+
+priv fn attachment_from_row(r: AttachRow) -> board.model.Attachment {
+    board.model.Attachment {
+        id: r.id.clone(),
+        upload_id: r.upload_id.clone(),
+        channel_id: r.channel_id.clone(),
+        filename: r.filename.clone(),
+        content_type: r.content_type.clone(),
+        bytes: r.bytes,
+        checksum_sha256: r.checksum_sha256.clone(),
+        published: r.published != 0,
+        created_at: r.created_at.clone(),
+    }
+}
+
+priv fn message_from_row(r: MsgRow) -> board.model.BoardMessage {
+    board.model.BoardMessage {
+        id: r.id.clone(),
+        channel_id: r.channel_id.clone(),
+        seq: r.seq,
+        sender: r.sender_id.clone(),
+        body: r.body.clone(),
+        reply_to: r.reply_to.clone(),
+        thread_id: r.thread_id.clone(),
+        created_at: r.created_at.clone(),
+        edited_at: r.edited_at.clone(),
+        edit_rev: r.edit_rev,
+        attachments_json: r.attachments_json.clone(),
+        request_id: r.request_id.clone(),
+        payload_hash: r.payload_hash.clone(),
+        progress_json: r.progress_json.clone(),
+        spin_off: r.spin_off.clone(),
+    }
+}
+
+pub fn get_doc(actor: board.model.Principal, channel_id: str) -> board.model.DocVersion needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = require_channel(actor, channel_id)?
+    let row = match sql.query_opt<DocRow>("SELECT channel_id, version, body, author_id, updated_at AS at FROM docs WHERE channel_id = ?", [sql.text(channel_id)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    board.model.DocVersion { channel_id: row.channel_id.clone(), version: row.version, body: row.body.clone(), author_id: row.author_id.clone(), created_at: row.at.clone() }
+}
+
+pub fn put_doc(actor: board.model.Principal, channel_id: str, body: str, base_version: i64, at: str) -> board.model.DocVersion needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = require_channel_write(actor, channel_id)?
+    if base_version < 0 { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "base_version" } }
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.DocVersion {
+        let aid = actor.id.clone()
+        let cur = match tx.query_opt<DocRow>(sql"SELECT channel_id, version, body, author_id, updated_at AS at FROM docs WHERE channel_id = $channel_id")? {
+            Option.Some(r) => r.version,
+            Option.None => 0i64,
+        }
+        if base_version != cur {
+            fail board.model.Error.RevisionConflict { expected: base_version, actual: cur }
+        }
+        let next = cur + 1i64
+        let _ = tx.exec(sql"INSERT INTO docs(channel_id, version, body, author_id, updated_at) VALUES($channel_id, $next, $body, $aid, $at) ON CONFLICT(channel_id) DO UPDATE SET version = excluded.version, body = excluded.body, author_id = excluded.author_id, updated_at = excluded.updated_at")?
+        let _ = tx.exec(sql"INSERT INTO doc_versions(channel_id, version, body, author_id, created_at) VALUES($channel_id, $next, $body, $aid, $at)")?
+        board.model.DocVersion { channel_id: channel_id.clone(), version: next, body: body.clone(), author_id: aid.clone(), created_at: at.clone() }
+    })?
+}
+
+pub fn list_doc_versions(actor: board.model.Principal, channel_id: str) -> Vec<board.model.DocVersion> needs { sql.Db, std.sys.Fs } fails { sql.Error, board.model.Error } {
+    let _ = require_channel(actor, channel_id)?
+    let rows = sql.query_as<DocRow>("SELECT channel_id, version, body, author_id, created_at AS at FROM doc_versions WHERE channel_id = ? ORDER BY version DESC", [sql.text(channel_id)])?
+    let out = Vec.new<board.model.DocVersion>()
+    for r in rows {
+        out.push(board.model.DocVersion { channel_id: r.channel_id.clone(), version: r.version, body: r.body.clone(), author_id: r.author_id.clone(), created_at: r.at.clone() })
+    }
+    out
+}
+
+pub fn get_doc_version(actor: board.model.Principal, channel_id: str, version: i64) -> board.model.DocVersion needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let _ = require_channel(actor, channel_id)?
+    let row = match sql.query_opt<DocRow>("SELECT channel_id, version, body, author_id, created_at AS at FROM doc_versions WHERE channel_id = ? AND version = ?", [sql.text(channel_id), sql.int(version)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    board.model.DocVersion { channel_id: row.channel_id.clone(), version: row.version, body: row.body.clone(), author_id: row.author_id.clone(), created_at: row.at.clone() }
+}
+
+pub fn put_attachment(actor: board.model.Principal, channel_id: str, upload_id: str, filename: str, content_type: str, checksum: str, bytes: u64, data: [u8], at: str) -> board.model.Attachment needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = require_channel_write(actor, channel_id)?
+    if upload_id.trim().is_empty() { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "upload_id" } }
+    match board.rules.safe_filename(filename) {
+        board.model.Verdict.Valid => {},
+        board.model.Verdict.Invalid { code, .. } => { fail board.model.Error.Invalid { code: code, message: "unsafe filename" } },
+    }
+    let actual: u64 = data.len()
+    if actual != bytes { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "declared bytes mismatch" } }
+    match board.rules.attachment_allowed(actual, -1, 1) {
+        board.model.Verdict.Valid => {},
+        board.model.Verdict.Invalid { code, .. } => {
+            if code == "TOO_LARGE" { fail board.model.Error.TooLarge }
+            fail board.model.Error.Invalid { code: code, message: "attachment not allowed" }
+        },
+    }
+    let computed = sha256_hex(data)
+    if !checksum.is_empty() && !board.rules.checksum_matches(checksum, computed) {
+        fail board.model.Error.Invalid { code: "CHECKSUM_MISMATCH", message: "checksum does not match" }
+    }
+    let existing = sql.query_opt<AttachRow>("SELECT id, upload_id, channel_id, filename, content_type, bytes, checksum_sha256, published, created_at FROM attachments WHERE channel_id = ? AND upload_id = ?", [sql.text(channel_id), sql.text(upload_id)])?
+    match existing {
+        Option.Some(r) => {
+            if r.checksum_sha256 == computed && r.bytes == actual.to_i64() {
+                return attachment_from_row(r)
+            }
+            fail board.model.Error.Conflict { code: "idempotency_conflict" }
+        },
+        Option.None => {},
+    }
+    let raw = random_hex(16)?
+    let id = "att_${raw}"
+    let path = blob_path(id)?
+    let dir = parent_dir(path)
+    ensure_dir(dir)?
+    write_blob(path, data)?
+    let ctype = if content_type.trim().is_empty() { "application/octet-stream" } else { content_type }
+    let _ = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"INSERT INTO attachments(id, upload_id, channel_id, filename, content_type, bytes, checksum_sha256, published, created_at) VALUES($id, $upload_id, $channel_id, $filename, $ctype, $bytes, $computed, 1, $at)")?
+        })?
+    } catch {
+        _ => {
+            let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+            fail board.model.Error.Invalid { code: "IO_ERROR", message: "cannot store attachment" }
+        },
+    }
+    board.model.Attachment {
+        id: id.clone(),
+        upload_id: upload_id.clone(),
+        channel_id: channel_id.clone(),
+        filename: filename.clone(),
+        content_type: ctype.clone(),
+        bytes: bytes.to_i64(),
+        checksum_sha256: computed.clone(),
+        published: true,
+        created_at: at.clone(),
+    }
+}
+
+pub fn get_attachment(actor: board.model.Principal, attachment_id: str) -> board.model.Attachment needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let row = match sql.query_opt<AttachRow>("SELECT id, upload_id, channel_id, filename, content_type, bytes, checksum_sha256, published, created_at FROM attachments WHERE id = ?", [sql.text(attachment_id)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if row.published == 0 { fail board.model.Error.NotFound }
+    let _ = require_channel(actor, row.channel_id)?
+    attachment_from_row(row)
+}
+
+pub fn read_attachment(actor: board.model.Principal, attachment_id: str, range_start: i64, range_end: i64) -> Vec<u8> needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let att = get_attachment(actor, attachment_id)?
+    let path = blob_path(attachment_id)?
+    let data = read_blob(path)?
+    let total = data.len().to_i64()
+    let start = if range_start < 0 { 0i64 } else { range_start }
+    let end = if range_end < 0 || range_end > total { total } else { range_end }
+    if start > total { start = total }
+    if end < start { end = start }
+    let out = Vec.new<u8>()
+    let i: i64 = start
+    while i < end {
+        out.push(data[i.to_u64()])
+        i = i + 1i64
+    }
+    out
+}
+
+pub fn storage_put(actor: board.model.Principal, handle: str, path: str, content_type: str, data: [u8], at: str) -> board.model.StorageFile needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if !valid_handle(handle) { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "invalid handle" } }
+    if !validate_storage_path(path) { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "invalid path" } }
+    let size: i64 = data.len().to_i64()
+    if size > board.model.MAX_STORAGE_BYTES.to_i64() { fail board.model.Error.TooLarge }
+    let prev = sql.query_opt<StorageRow>("SELECT handle, path, owner_id, bytes, content_type, updated_at FROM storage_files WHERE handle = ? AND path = ?", [sql.text(handle), sql.text(path)])?
+    let old_bytes: i64 = match prev {
+        Option.Some(r) => {
+            if r.owner_id != actor.id { fail board.model.Error.Forbidden }
+            r.bytes
+        },
+        Option.None => 0i64,
+    }
+    let delta = size - old_bytes
+    let handle_sum = sql.scalar<i64>("SELECT COALESCE(SUM(bytes), 0) FROM storage_files WHERE handle = ?", [sql.text(handle)])?
+    let owner_sum = sql.scalar<i64>("SELECT COALESCE(SUM(bytes), 0) FROM storage_files WHERE owner_id = ?", [sql.text(actor.id)])?
+    let cap = board.model.MAX_STORAGE_FOLDER_BYTES.to_i64()
+    if handle_sum + delta > cap || owner_sum + delta > cap {
+        fail board.model.Error.TooLarge
+    }
+    let base = base_dir()?
+    let disk = "${base}/storage-cache/${handle}/${path}"
+    let dir = parent_dir(disk)
+    ensure_dir(dir)?
+    write_blob(disk, data)?
+    let ctype = if content_type.trim().is_empty() { "application/octet-stream" } else { content_type }
+    let _ = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let aid = actor.id.clone()
+            let _ = tx.exec(sql"INSERT INTO storage_files(handle, path, owner_id, bytes, content_type, updated_at) VALUES($handle, $path, $aid, $size, $ctype, $at) ON CONFLICT(handle, path) DO UPDATE SET owner_id = excluded.owner_id, bytes = excluded.bytes, content_type = excluded.content_type, updated_at = excluded.updated_at")?
+        })?
+    } catch {
+        _ => { fail board.model.Error.Invalid { code: "IO_ERROR", message: "cannot store file" } },
+    }
+    board.model.StorageFile { handle: handle.clone(), path: path.clone(), bytes: size, content_type: ctype.clone(), updated_at: at.clone() }
+}
+
+pub fn storage_get(actor: board.model.Principal, handle: str, path: str) -> Vec<u8> needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let row = match sql.query_opt<StorageRow>("SELECT handle, path, owner_id, bytes, content_type, updated_at FROM storage_files WHERE handle = ? AND path = ?", [sql.text(handle), sql.text(path)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if row.owner_id != actor.id && actor.role != "admin" { fail board.model.Error.NotFound }
+    let base = base_dir()?
+    let disk = "${base}/storage-cache/${handle}/${path}"
+    read_blob(disk)?
+}
+
+pub fn storage_list(actor: board.model.Principal, handle: str, prefix: str, limit: i64) -> Vec<board.model.StorageFile> needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let lim = board.rules.clamp_board_limit(limit)
+    let rows = sql.query_as<StorageRow>("SELECT handle, path, owner_id, bytes, content_type, updated_at FROM storage_files WHERE handle = ? AND owner_id = ? AND (substr(path, 1, length(?)) = ?) ORDER BY path LIMIT ?", [sql.text(handle), sql.text(actor.id), sql.text(prefix), sql.text(prefix), sql.int(lim)])?
+    let out = Vec.new<board.model.StorageFile>()
+    for r in rows {
+        out.push(board.model.StorageFile { handle: r.handle.clone(), path: r.path.clone(), bytes: r.bytes, content_type: r.content_type.clone(), updated_at: r.updated_at.clone() })
+    }
+    out
+}
+
+pub fn storage_delete(actor: board.model.Principal, handle: str, path: str, at: str) -> () needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let row = match sql.query_opt<StorageRow>("SELECT handle, path, owner_id, bytes, content_type, updated_at FROM storage_files WHERE handle = ? AND path = ?", [sql.text(handle), sql.text(path)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if row.owner_id != actor.id && actor.role != "admin" { fail board.model.Error.NotFound }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM storage_files WHERE handle = $handle AND path = $path")?
+    })?
+    let base = base_dir()?
+    let disk = "${base}/storage-cache/${handle}/${path}"
+    let _ = try { std.sys.Fs.remove(disk)? } catch { _ => () }
+}
+
+priv fn ensure_download_tables() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec_script("CREATE TABLE IF NOT EXISTS download_links(key TEXT PRIMARY KEY, file_id TEXT NOT NULL, principal_id TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, epoch TEXT NOT NULL)")?
+}
+
+priv fn current_epoch() -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let cur = sql.sqlite.Sqlite.pragma_i64("busy_timeout")?
+    if cur > 60000i64 { return "${cur}" }
+    let tok = sql.scalar<i64>("SELECT 100000 + abs(random()) % 900000000", [])?
+    sql.sqlite.Sqlite.pragma_exec("busy_timeout = ${tok}")?
+    "${tok}"
+}
+
+pub fn create_download(actor: board.model.Principal, file_id: str, at: str) -> board.model.DownloadLink needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = get_attachment(actor, file_id)?
+    ensure_download_tables()?
+    let _ = sql.exec("DELETE FROM download_links WHERE expires_at <= ?", [sql.text(at)])?
+    let mine = sql.scalar<i64>("SELECT COUNT(*) FROM download_links WHERE principal_id = ?", [sql.text(actor.id)])?
+    let total = sql.scalar<i64>("SELECT COUNT(*) FROM download_links", [])?
+    if mine >= 32i64 || total >= 2048i64 {
+        fail board.model.Error.TooMany
+    }
+    let exp = match sql.scalar_opt<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?, '+120 seconds')", [sql.text(at)])? {
+        Option.Some(s) => s,
+        Option.None => at,
+    }
+    let key = random_hex(24)?
+    let epoch = current_epoch()?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let aid = actor.id.clone()
+        let _ = tx.exec(sql"INSERT INTO download_links(key, file_id, principal_id, expires_at, created_at, epoch) VALUES($key, $file_id, $aid, $exp, $at, $epoch)")?
+    })?
+    board.model.DownloadLink { key: key.clone(), file_id: file_id.clone(), principal_id: actor.id.clone(), expires_at: exp.clone(), created_at: at.clone() }
+}
+
+pub fn resolve_download(key: str, at: str) -> board.model.DownloadLink needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    ensure_download_tables()?
+    let epoch = current_epoch()?
+    let row = match sql.query_opt<DownloadRow>("SELECT key, file_id, principal_id, expires_at, created_at FROM download_links WHERE key = ? AND epoch = ?", [sql.text(key), sql.text(epoch)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if row.expires_at <= at {
+        let _ = sql.exec("DELETE FROM download_links WHERE key = ?", [sql.text(key)])?
+        fail board.model.Error.NotFound
+    }
+    board.model.DownloadLink { key: row.key.clone(), file_id: row.file_id.clone(), principal_id: row.principal_id.clone(), expires_at: row.expires_at.clone(), created_at: row.created_at.clone() }
+}
+
+pub fn get_avatar(actor: board.model.Principal, principal_id: str) -> Vec<u8> needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    match get_principal(principal_id)? {
+        Option.Some(_) => {},
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    let row = match sql.query_opt<AvatarRow>("SELECT content_type, bytes, version, updated_at FROM avatars WHERE principal_id = ?", [sql.text(principal_id)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    row.bytes.clone()
+}
+
+pub fn put_avatar(actor: board.model.Principal, principal_id: str, content_type: str, data: [u8], at: str) -> str needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = can_edit_principal(actor, principal_id)?
+    if !board.rules.avatar_allowed(data.len(), content_type) {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "avatar must be PNG, JPEG, WebP or GIF up to 256KiB" }
+    }
+    let cur = sql.scalar<i64>("SELECT COALESCE((SELECT version FROM avatars WHERE principal_id = ?), 0)", [sql.text(principal_id)])?
+    let next = cur + 1i64
+    let blob = Vec.new<u8>()
+    let bi: u64 = 0u64
+    while bi < data.len() {
+        blob.push(data[bi])
+        bi = bi + 1u64
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO avatars(principal_id, content_type, bytes, version, updated_at) VALUES($principal_id, $content_type, $blob, $next, $at) ON CONFLICT(principal_id) DO UPDATE SET content_type = excluded.content_type, bytes = excluded.bytes, version = excluded.version, updated_at = excluded.updated_at")?
+        let _ = tx.exec(sql"UPDATE principals SET avatar_version = $next WHERE id = $principal_id")?
+    })?
+    "${next}"
+}
+
+pub fn delete_avatar(actor: board.model.Principal, principal_id: str, at: str) -> () needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = can_edit_principal(actor, principal_id)?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM avatars WHERE principal_id = $principal_id")?
+        let _ = tx.exec(sql"UPDATE principals SET avatar_version = avatar_version + 1 WHERE id = $principal_id")?
+    })?
+}
+
+pub fn put_pattern(actor: board.model.Principal, principal_id: str, pattern_json: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = can_edit_principal(actor, principal_id)?
+    let doc = try {
+        std.json.Doc.parse(pattern_json)?
+    } catch {
+        std.json.Bad { .. } => { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "pattern must be json" } },
+    }
+    if !doc.root().is_object() {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "pattern must be an object" }
+    }
+    let cur = sql.scalar<i64>("SELECT COALESCE((SELECT version FROM patterns WHERE principal_id = ?), 0)", [sql.text(principal_id)])?
+    let next = cur + 1i64
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"INSERT INTO patterns(principal_id, pattern_json, version, updated_at) VALUES($principal_id, $pattern_json, $next, $at) ON CONFLICT(principal_id) DO UPDATE SET pattern_json = excluded.pattern_json, version = excluded.version, updated_at = excluded.updated_at")?
+        let _ = tx.exec(sql"UPDATE principals SET pattern_json = $pattern_json, pattern_version = $next WHERE id = $principal_id")?
+    })?
+}
+
+pub fn get_profile(actor: board.model.Principal, principal_id: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let p = match get_principal(principal_id)? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    let profile_val = valid_json_or_empty(p.profile_json)
+    let pattern_val = valid_json_or_empty(p.pattern_json)
+    let out = "{\"id\":${board.model.json_escape(p.id)},\"name\":${board.model.json_escape(p.name)},\"display_name\":${board.model.json_escape(p.display_name)},\"kind\":${board.model.json_escape(p.kind)},\"role\":${board.model.json_escape(p.role)},\"owner_id\":${board.model.json_escape(p.owner_id)},\"suspended\":${p.suspended != 0},\"profile\":${profile_val},\"pattern\":${pattern_val},\"pattern_version\":${p.pattern_version},\"avatar_version\":${p.avatar_version},\"created_at\":${board.model.json_escape(p.created_at)}}"
+    out
+}
+
+priv fn valid_json_or_empty(raw: str) -> str {
+    let doc = try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        _ => { return "{}" },
+    }
+    if doc.root().is_object() { raw.clone() } else { "{}" }
+}
+
+pub fn list_summary_agents(actor: board.model.Principal) -> Vec<board.model.Principal> needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let rows = sql.query_as<PFullRow>("SELECT id, name, display_name, kind, role, owner_id, suspended, profile_json, pattern_json, pattern_version, avatar_version, created_at FROM principals WHERE kind = 'agent' AND suspended = 0 AND role NOT IN ('disabled','suspended','guest','system') ORDER BY name, id", [])?
+    let out = Vec.new<board.model.Principal>()
+    for r in rows { out.push(to_principal(r)) }
+    out
+}
+
+pub fn list_spin_offs(actor: board.model.Principal, channel_id: str, thread_id: str) -> Vec<board.model.BoardMessage> needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let _ = require_channel(actor, channel_id)?
+    let rows = sql.query_as<MsgRow>("SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, imported, import_source, deleted_at FROM messages WHERE channel_id = ? AND thread_id = ? AND spin_off != '' AND deleted_at = '' ORDER BY seq", [sql.text(channel_id), sql.text(thread_id)])?
+    let out = Vec.new<board.model.BoardMessage>()
+    for r in rows { out.push(message_from_row(r)) }
+    out
+}
+
+pub fn patch_spin_off(actor: board.model.Principal, message_id: str, spin_off: str, at: str) -> board.model.BoardMessage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let row = match sql.query_opt<MsgRow>("SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, imported, import_source, deleted_at FROM messages WHERE id = ? AND deleted_at = ''", [sql.text(message_id)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    let _ = require_channel_write(actor, row.channel_id)?
+    if actor.id != row.sender_id && actor.role != "admin" {
+        fail board.model.Error.Forbidden
+    }
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"UPDATE messages SET spin_off = $spin_off WHERE id = $message_id")?
+    })?
+    let updated = match sql.query_opt<MsgRow>("SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, imported, import_source, deleted_at FROM messages WHERE id = ?", [sql.text(message_id)])? {
+        Option.Some(r) => r,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    message_from_row(updated)
+}
+
+pub fn list_summaries(actor: board.model.Principal, channel_id: str, thread_id: str) -> Vec<board.model.Summary> needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let _ = require_channel(actor, channel_id)?
+    let rows = sql.query_as<SummaryRow>("SELECT id, request_id, channel_id, thread_id, body, agent_id, created_at FROM summaries WHERE channel_id = ? AND thread_id = ? ORDER BY created_at, id", [sql.text(channel_id), sql.text(thread_id)])?
+    let out = Vec.new<board.model.Summary>()
+    for r in rows {
+        out.push(board.model.Summary { id: r.id.clone(), request_id: r.request_id.clone(), channel_id: r.channel_id.clone(), thread_id: r.thread_id.clone(), body: r.body.clone(), agent_id: r.agent_id.clone(), created_at: r.created_at.clone() })
+    }
+    out
+}
+
+pub fn create_summary_request(actor: board.model.Principal, channel_id: str, thread_id: str, agent_id: str, at: str) -> board.model.SummaryRequest needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = require_channel(actor, channel_id)?
+    let agent = match get_principal(agent_id)? {
+        Option.Some(p) => p,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if agent.kind != "agent" || agent.suspended != 0 {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "agent not available" }
+    }
+    let req_id = "sr_${random_hex(12)?}"
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.SummaryRequest {
+        let aid = actor.id.clone()
+        let agid = agent_id.clone()
+        let _ = tx.exec(sql"INSERT INTO summary_requests(id, channel_id, thread_id, requester_id, agent_id, status, created_at) VALUES($req_id, $channel_id, $thread_id, $aid, $agid, 'PENDING', $at)")?
+        let existing_dm = tx.query_opt<ChannelRow>(sql"SELECT c.id, c.name, c.description, c.kind, c.private, c.post_mode, c.created_by, c.archived, c.next_seq, c.group_id, c.created_at, c.deleted_at FROM channels c WHERE c.kind = 'dm' AND c.deleted_at = '' AND EXISTS (SELECT 1 FROM channel_members m WHERE m.channel_id = c.id AND m.principal_id = $aid) AND EXISTS (SELECT 1 FROM channel_members m2 WHERE m2.channel_id = c.id AND m2.principal_id = $agid) LIMIT 1")?
+        let dm_id = ""
+        let dm_seq = 0i64
+        match existing_dm {
+            Option.Some(c) => { dm_id = c.id.clone(); dm_seq = c.next_seq },
+            Option.None => {
+                let new_id = "ch_${tx.scalar<str>(sql"SELECT lower(hex(randomblob(10)))")?}"
+                dm_id = new_id.clone()
+                let a_first = actor.id < agent_id
+                let dm_name = if a_first { "dm:${actor.id}:${agent_id}" } else { "dm:${agent_id}:${actor.id}" }
+                let _ = tx.exec(sql"INSERT INTO channels(id, name, description, kind, private, post_mode, created_by, archived, next_seq, edit_rev, group_id, created_at, deleted_at) VALUES($new_id, $dm_name, '', 'dm', 1, 'normal', $aid, 0, 0, 0, '', $at, '')")?
+                let _ = tx.exec(sql"INSERT INTO channel_members(channel_id, principal_id, role, joined_at, hidden) VALUES($new_id, $aid, 'member', $at, 0)")?
+                let _ = tx.exec(sql"INSERT INTO channel_members(channel_id, principal_id, role, joined_at, hidden) VALUES($new_id, $agid, 'member', $at, 0)")?
+            },
+        }
+        let next_seq = dm_seq + 1i64
+        let msg_id = "m_${tx.scalar<str>(sql"SELECT lower(hex(randomblob(12)))")?}"
+        let body = "Summary request ${req_id} for thread ${thread_id}"
+        let req_key = "summary_request:${req_id}"
+        let _ = tx.exec(sql"INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, created_at, edited_at, edit_rev, deleted_at, imported, import_source) VALUES($msg_id, $dm_id, $next_seq, $aid, $body, '', '', '[]', $req_key, '', '{}', '', 0, $at, '', 0, '', 0, '')")?
+        let _ = tx.exec(sql"UPDATE channels SET next_seq = $next_seq WHERE id = $dm_id")?
+        board.model.SummaryRequest { id: req_id.clone(), channel_id: channel_id.clone(), thread_id: thread_id.clone(), requester_id: actor.id.clone(), agent_id: agent_id.clone(), status: "PENDING", created_at: at.clone() }
+    })?
+}
+
+pub fn get_summary_request(actor: board.model.Principal, request_id: str) -> board.model.SummaryRequest needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let r = match sql.query_opt<SummaryReqRow>("SELECT id, channel_id, thread_id, requester_id, agent_id, status, created_at FROM summary_requests WHERE id = ?", [sql.text(request_id)])? {
+        Option.Some(x) => x,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    let allowed = actor.id == r.requester_id || actor.id == r.agent_id || actor.role == "admin" || is_member(actor.id, r.channel_id)?
+    if !allowed { fail board.model.Error.NotFound }
+    board.model.SummaryRequest { id: r.id.clone(), channel_id: r.channel_id.clone(), thread_id: r.thread_id.clone(), requester_id: r.requester_id.clone(), agent_id: r.agent_id.clone(), status: r.status.clone(), created_at: r.created_at.clone() }
+}
+
+pub fn put_summary_result(actor: board.model.Principal, request_id: str, body: str, at: str) -> board.model.Summary needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let r = match sql.query_opt<SummaryReqRow>("SELECT id, channel_id, thread_id, requester_id, agent_id, status, created_at FROM summary_requests WHERE id = ?", [sql.text(request_id)])? {
+        Option.Some(x) => x,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if actor.id != r.agent_id && actor.role != "admin" { fail board.model.Error.Forbidden }
+    if body.trim().is_empty() { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "summary body blank" } }
+    if std.text.char_count(body) > board.model.MAX_SUMMARY_CHARS { fail board.model.Error.TooLarge }
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.Summary {
+        let aid = actor.id.clone()
+        let cid = r.channel_id.clone()
+        let tid = r.thread_id.clone()
+        let existing = tx.query_opt<SummaryRow>(sql"SELECT id, request_id, channel_id, thread_id, body, agent_id, created_at FROM summaries WHERE request_id = $request_id LIMIT 1")?
+        let sid = ""
+        match existing {
+            Option.Some(s) => {
+                sid = s.id.clone()
+                let _ = tx.exec(sql"UPDATE summaries SET body = $body, agent_id = $aid, created_at = $at WHERE id = $sid")?
+            },
+            Option.None => {
+                let nid = "sum_${tx.scalar<str>(sql"SELECT lower(hex(randomblob(12)))")?}"
+                sid = nid.clone()
+                let _ = tx.exec(sql"INSERT INTO summaries(id, request_id, channel_id, thread_id, body, agent_id, created_at) VALUES($nid, $request_id, $cid, $tid, $body, $aid, $at)")?
+            },
+        }
+        let _ = tx.exec(sql"UPDATE summary_requests SET status = 'READY' WHERE id = $request_id")?
+        board.model.Summary { id: sid.clone(), request_id: request_id.clone(), channel_id: r.channel_id.clone(), thread_id: r.thread_id.clone(), body: body.clone(), agent_id: actor.id.clone(), created_at: at.clone() }
+    })?
+}
+
+pub fn delete_summary_request(actor: board.model.Principal, request_id: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let r = match sql.query_opt<SummaryReqRow>("SELECT id, channel_id, thread_id, requester_id, agent_id, status, created_at FROM summary_requests WHERE id = ?", [sql.text(request_id)])? {
+        Option.Some(x) => x,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if actor.id != r.requester_id && actor.role != "admin" { fail board.model.Error.Forbidden }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql"DELETE FROM summaries WHERE request_id = $request_id")?
+        let _ = tx.exec(sql"DELETE FROM summary_requests WHERE id = $request_id")?
+    })?
+}
+
+pub fn analytics(actor: board.model.Principal, days: i64, from: str, to: str, top_k: i64) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if actor.role != "admin" { fail board.model.Error.Forbidden }
+    if days <= 0 { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "days must be positive" } }
+    let lower = if from.is_empty() {
+        match sql.scalar_opt<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)", [sql.text("-${days} days")])? {
+            Option.Some(s) => s,
+            Option.None => "",
+        }
+    } else { from }
+    let upper = if to.is_empty() { "9999-12-31T23:59:59Z" } else { to }
+    let tk: i64 = if top_k <= 0 { 10i64 } else if top_k > 100 { 100i64 } else { top_k }
+    let msgs = sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE deleted_at = '' AND created_at >= ? AND created_at <= ?", [sql.text(lower), sql.text(upper)])?
+    let channels = sql.scalar<i64>("SELECT COUNT(*) FROM channels WHERE deleted_at = ''", [])?
+    let principals = sql.scalar<i64>("SELECT COUNT(*) FROM principals", [])?
+    let active = sql.scalar<i64>("SELECT COUNT(*) FROM presence WHERE last_poll_at >= ? AND last_poll_at <= ?", [sql.text(lower), sql.text(upper)])?
+    let reactions = sql.scalar<i64>("SELECT COUNT(*) FROM reactions WHERE created_at >= ? AND created_at <= ?", [sql.text(lower), sql.text(upper)])?
+    let secs_rows = sql.query_as<SecRow>("SELECT (julianday(m.created_at) - julianday(p.created_at)) * 86400.0 AS secs FROM messages m JOIN messages p ON p.id = m.reply_to WHERE m.reply_to != '' AND m.deleted_at = '' AND p.deleted_at = '' AND m.created_at >= ? AND m.created_at <= ?", [sql.text(lower), sql.text(upper)])?
+    let secs = Vec.new<f64>()
+    for s in secs_rows { secs.push(s.secs) }
+    let secs_n = secs.len()
+    let avg: f64 = 0.0
+    let p50: f64 = 0.0
+    let p90: f64 = 0.0
+    if secs_n > 0u64 {
+        secs.sort()
+        let sum: f64 = 0.0
+        for v in secs { sum = sum + v }
+        avg = sum / secs_n.to_f64()
+        p50 = secs[(secs_n - 1u64) / 2u64]
+        let p90i = ((secs_n * 9u64) / 10u64)
+        p90 = secs[if p90i >= secs_n { secs_n - 1u64 } else { p90i }]
+    }
+    let top_rows = sql.query_as<NameCountRow>("SELECT sender_id AS name, COUNT(*) AS n FROM messages WHERE deleted_at = '' AND created_at >= ? AND created_at <= ? GROUP BY sender_id ORDER BY n DESC, sender_id LIMIT ?", [sql.text(lower), sql.text(upper), sql.int(tk)])?
+    let top = "["
+    let ti: u64 = 0u64
+    for t in top_rows {
+        if ti > 0u64 { top.push(",") }
+        top.push("{\"id\":${board.model.json_escape(t.name)},\"messages\":${t.n}}")
+        ti = ti + 1u64
+    }
+    top.push("]")
+    let out = "{\"days\":${days},\"from\":${board.model.json_escape(lower)},\"to\":${board.model.json_escape(upper)},\"totals\":{\"messages\":${msgs},\"channels\":${channels},\"principals\":${principals},\"active_principals\":${active},\"reactions\":${reactions}},\"response_times\":{\"count\":${secs_n},\"avg_seconds\":${avg},\"p50_seconds\":${p50},\"p90_seconds\":${p90}},\"top_senders\":${top},\"health\":{\"status\":\"ok\",\"database\":\"ok\"}}"
+    out
+}
+
+pub fn presence_put(actor: board.model.Principal, state: str, cursor: i64, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if actor.kind != "agent" { return () }
+    if actor.suspended { return () }
+    let st = if state.trim().is_empty() { "idle" } else { state }
+    let waiting: i64 = if st == "waiting" { 1i64 } else { 0i64 }
+    let cur = if cursor < 0 { "" } else { "${cursor}" }
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let aid = actor.id.clone()
+        let _ = tx.exec(sql"INSERT INTO presence(principal_id, state, cursor, last_poll_at, waiting, updated_at) VALUES($aid, $st, $cur, $at, $waiting, $at) ON CONFLICT(principal_id) DO UPDATE SET state = excluded.state, cursor = excluded.cursor, last_poll_at = excluded.last_poll_at, waiting = excluded.waiting, updated_at = excluded.updated_at")?
+    })?
+}
+
+pub fn presence_list(actor: board.model.Principal, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let rows = sql.query_as<PresenceRow>("SELECT pr.principal_id AS principal_id, p.name AS name, pr.state AS state, pr.cursor AS cursor, pr.last_poll_at AS last_poll_at, pr.waiting AS waiting, pr.updated_at AS updated_at, COALESCE((julianday(?) - julianday(pr.last_poll_at)) * 86400.0, 999999.0) AS age FROM presence pr JOIN principals p ON p.id = pr.principal_id WHERE p.kind = 'agent' ORDER BY pr.principal_id", [sql.text(at)])?
+    let out = "{\"presence\":["
+    let i: u64 = 0u64
+    for r in rows {
+        if i > 0u64 { out.push(",") }
+        let active = r.age >= 0.0 && r.age < 60.0
+        let stuck = !active && (r.state == "working" || r.state == "running" || r.waiting != 0)
+        out.push("{\"principal_id\":${board.model.json_escape(r.principal_id)},\"name\":${board.model.json_escape(r.name)},\"state\":${board.model.json_escape(r.state)},\"cursor\":${board.model.json_escape(r.cursor)},\"last_poll_at\":${board.model.json_escape(r.last_poll_at)},\"updated_at\":${board.model.json_escape(r.updated_at)},\"active\":${active},\"waiting\":${r.waiting != 0},\"stuck\":${stuck}}")
+        i = i + 1u64
+    }
+    out.push("]}")
+    out
+}
+
+priv fn export_attachment_json(r: AttachmentExportRow) -> str {
+    "{\"id\":${board.model.json_escape(r.id)},\"upload_id\":${board.model.json_escape(r.upload_id)},\"filename\":${board.model.json_escape(r.filename)},\"content_type\":${board.model.json_escape(r.content_type)},\"bytes\":${r.bytes},\"checksum_sha256\":${board.model.json_escape(r.checksum_sha256)},\"published\":${r.published != 0},\"created_at\":${board.model.json_escape(r.created_at)}}"
+}
+
+pub fn export_channel(actor: board.model.Principal, channel_id: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if actor.role != "admin" { fail board.model.Error.Forbidden }
+    let ch = match get_channel_row(channel_id)? {
+        Option.Some(c) => c,
+        Option.None => { fail board.model.Error.NotFound },
+    }
+    if !ch.deleted_at.is_empty() { fail board.model.Error.NotFound }
+    if ch.kind != "public" { fail board.model.Error.Forbidden }
+    let doc = match sql.query_opt<DocRow>("SELECT channel_id, version, body, author_id, updated_at AS at FROM docs WHERE channel_id = ?", [sql.text(channel_id)])? {
+        Option.Some(d) => "{\"version\":${d.version},\"body\":${board.model.json_escape(d.body)},\"author_id\":${board.model.json_escape(d.author_id)},\"created_at\":${board.model.json_escape(d.at)}}",
+        Option.None => "null",
+    }
+    let dv = "["
+    let dvi: u64 = 0u64
+    for d in sql.query_as<DocRow>("SELECT channel_id, version, body, author_id, created_at AS at FROM doc_versions WHERE channel_id = ? ORDER BY version", [sql.text(channel_id)])? {
+        if dvi > 0u64 { dv.push(",") }
+        dv.push("{\"version\":${d.version},\"body\":${board.model.json_escape(d.body)},\"author_id\":${board.model.json_escape(d.author_id)},\"created_at\":${board.model.json_escape(d.at)}}")
+        dvi = dvi + 1u64
+    }
+    dv.push("]")
+    let msgs = "["
+    let mi: u64 = 0u64
+    for m in sql.query_as<MsgRow>("SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, imported, import_source, deleted_at FROM messages WHERE channel_id = ? AND deleted_at = '' ORDER BY seq", [sql.text(channel_id)])? {
+        if mi > 0u64 { msgs.push(",") }
+        msgs.push("{\"id\":${board.model.json_escape(m.id)},\"seq\":${m.seq},\"sender_id\":${board.model.json_escape(m.sender_id)},\"body\":${board.model.json_escape(m.body)},\"reply_to\":${board.model.json_escape(m.reply_to)},\"thread_id\":${board.model.json_escape(m.thread_id)},\"attachments_json\":${board.model.json_escape(m.attachments_json)},\"request_id\":${board.model.json_escape(m.request_id)},\"payload_hash\":${board.model.json_escape(m.payload_hash)},\"progress_json\":${board.model.json_escape(m.progress_json)},\"spin_off\":${board.model.json_escape(m.spin_off)},\"progress_rev\":${m.progress_rev},\"created_at\":${board.model.json_escape(m.created_at)},\"edited_at\":${board.model.json_escape(m.edited_at)},\"edit_rev\":${m.edit_rev}}")
+        mi = mi + 1u64
+    }
+    msgs.push("]")
+    let atts = "["
+    let ai: u64 = 0u64
+    for a in sql.query_as<AttachmentExportRow>("SELECT id, upload_id, filename, content_type, bytes, checksum_sha256, published, created_at FROM attachments WHERE channel_id = ? ORDER BY id", [sql.text(channel_id)])? {
+        if ai > 0u64 { atts.push(",") }
+        atts.push(export_attachment_json(a))
+        ai = ai + 1u64
+    }
+    atts.push("]")
+    let out = "{\"format\":\"board_channel_export_v1\",\"channel\":{\"id\":${board.model.json_escape(ch.id)},\"name\":${board.model.json_escape(ch.name)},\"description\":${board.model.json_escape(ch.description)},\"kind\":${board.model.json_escape(ch.kind)},\"post_mode\":${board.model.json_escape(ch.post_mode)}},\"doc\":${doc},\"doc_versions\":${dv},\"messages\":${msgs},\"attachments\":${atts}}"
+    out
+}
+
+priv fn node_str(n: std.json.DocNode, key: str) -> str {
+    match n.get(key) {
+        Option.Some(v) => v.as_str() ?? "",
+        Option.None => "",
+    }
+}
+
+priv fn node_i64(n: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    match n.get(key) {
+        Option.Some(v) => v.as_i64() ?? fallback,
+        Option.None => fallback,
+    }
+}
+
+pub fn import_channel(actor: board.model.Principal, channel_id: str, bundle_json: str, dry_run: bool, keep_target_doc: bool, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if actor.role != "admin" { fail board.model.Error.Forbidden }
+    let doc = try {
+        std.json.Doc.parse(bundle_json)?
+    } catch {
+        std.json.Bad { .. } => { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "bundle is not json" } },
+    }
+    let root = doc.root()
+    if !root.is_object() || node_str(root, "format") != "board_channel_export_v1" {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "unsupported bundle format" }
+    }
+    let bundle_ch = match root.get("channel") {
+        Option.Some(c) => c,
+        Option.None => { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "bundle channel missing" } },
+    }
+    let target = get_channel_row(channel_id)?
+    let target_exists = target.is_some()
+    let existing_msgs: i64 = if target_exists {
+        sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE channel_id = ? AND deleted_at = ''", [sql.text(channel_id)])?
+    } else { 0i64 }
+    let existing_doc: i64 = if target_exists {
+        sql.scalar<i64>("SELECT COUNT(*) FROM docs WHERE channel_id = ?", [sql.text(channel_id)])?
+    } else { 0i64 }
+    let msg_node = match root.get("messages") {
+        Option.Some(n) => n,
+        Option.None => { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "bundle messages missing" } },
+    }
+    if !msg_node.is_array() { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "bundle messages array" } }
+    let n_msgs = msg_node.len()
+    let blockers = Vec.new<str>()
+    if existing_msgs > 0 {
+        blockers.push("target_not_empty")
+    }
+    if existing_doc > 0 && !keep_target_doc {
+        blockers.push("target_doc_exists")
+    }
+    let blocker_json = "["
+    let bi: u64 = 0u64
+    for b in blockers {
+        if bi > 0u64 { blocker_json.push(",") }
+        blocker_json.push(board.model.json_escape(b))
+        bi = bi + 1u64
+    }
+    blocker_json.push("]")
+    let n_docs: i64 = match root.get("doc_versions") {
+        Option.Some(dn) => if dn.is_array() { dn.len().to_i64() } else { 0i64 },
+        Option.None => 0i64,
+    }
+    let n_atts: i64 = match root.get("attachments") {
+        Option.Some(an) => if an.is_array() { an.len().to_i64() } else { 0i64 },
+        Option.None => 0i64,
+    }
+    if dry_run || blockers.len() > 0u64 {
+        let ok = blockers.len() == 0u64
+        let report = "{\"ok\":${ok},\"dry_run\":${dry_run},\"channel_id\":${board.model.json_escape(channel_id)},\"messages\":${n_msgs.to_i64()},\"doc_versions\":${n_docs},\"attachments\":${n_atts},\"blockers\":${blocker_json}}"
+        if dry_run { return report } else { fail board.model.Error.Conflict { code: "IMPORT_BLOCKED" } }
+    }
+    let orig_channel = node_str(root, "channel")
+    let src_name = node_str(bundle_ch, "name")
+    let src_desc = node_str(bundle_ch, "description")
+    let src_kind = node_str(bundle_ch, "kind")
+    let src_mode = node_str(bundle_ch, "post_mode")
+    let target_kind = if src_kind.is_empty() { "public" } else { src_kind }
+    let target_mode = if src_mode.is_empty() { "normal" } else { src_mode }
+    let base_seq: i64 = 0i64
+    if target_exists {
+        let tc = target ?? { fail board.model.Error.NotFound }
+        base_seq = tc.next_seq
+    }
+    let doc_node = root.get("doc")
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let aid = actor.id.clone()
+        if !target_exists {
+            let used_name = if src_name.is_empty() { channel_id.clone() } else { src_name }
+            let taken = tx.scalar<i64>(sql"SELECT COUNT(*) FROM channels WHERE name = $used_name")?
+            if taken > 0i64 { used_name = "${used_name}-${channel_id}" }
+            let _ = tx.exec(sql"INSERT INTO channels(id, name, description, kind, private, post_mode, created_by, archived, next_seq, edit_rev, group_id, created_at, deleted_at) VALUES($channel_id, $used_name, $src_desc, $target_kind, 0, $target_mode, $aid, 0, 0, 0, '', $at, '')")?
+            let _ = tx.exec(sql"INSERT OR IGNORE INTO channel_members(channel_id, principal_id, role, joined_at, hidden) VALUES($channel_id, $aid, 'member', $at, 0)")?
+        }
+        // doc versions history
+        match root.get("doc_versions") {
+            Option.Some(dn) => {
+                if dn.is_array() {
+                    let di: u64 = 0u64
+                    while di < dn.len() {
+                        match dn.at(di) {
+                            Option.Some(d) => {
+                                let ver = node_i64(d, "version", 0)
+                                let dbody = node_str(d, "body")
+                                let dauth = node_str(d, "author_id")
+                                let dcreated = node_str(d, "created_at")
+                                let _ = tx.exec(sql"INSERT OR IGNORE INTO doc_versions(channel_id, version, body, author_id, created_at) VALUES($channel_id, $ver, $dbody, $dauth, $dcreated)")?
+                            },
+                            Option.None => {},
+                        }
+                        di = di + 1u64
+                    }
+                }
+            },
+            Option.None => {},
+        }
+        if !keep_target_doc {
+            match doc_node {
+                Option.Some(dn) => {
+                    if dn.is_object() {
+                        let ver = node_i64(dn, "version", 1)
+                        let dbody = node_str(dn, "body")
+                        let dauth = node_str(dn, "author_id")
+                        let _ = tx.exec(sql"INSERT INTO docs(channel_id, version, body, author_id, updated_at) VALUES($channel_id, $ver, $dbody, $dauth, $at) ON CONFLICT(channel_id) DO UPDATE SET version = excluded.version, body = excluded.body, author_id = excluded.author_id, updated_at = excluded.updated_at")?
+                        let _ = tx.exec(sql"INSERT OR IGNORE INTO doc_versions(channel_id, version, body, author_id, created_at) VALUES($channel_id, $ver, $dbody, $dauth, $at)")?
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        let mi: u64 = 0u64
+        while mi < msg_node.len() {
+            match msg_node.at(mi) {
+                Option.Some(m) => {
+                    let orig_id = node_str(m, "id")
+                    let taken_id = tx.scalar<i64>(sql"SELECT COUNT(*) FROM messages WHERE id = $orig_id")?
+                    let new_id = if orig_id.is_empty() || taken_id > 0i64 { "m_${tx.scalar<str>(sql"SELECT lower(hex(randomblob(12)))")?}" } else { orig_id.clone() }
+                    // regenerate on the extremely unlikely collision
+                    if taken_id > 0i64 && !orig_id.is_empty() { new_id = "m_${tx.scalar<str>(sql"SELECT lower(hex(randomblob(12)))")?}" }
+                    let seq = base_seq + mi.to_i64() + 1i64
+                    let body = node_str(m, "body")
+                    let reply_to = node_str(m, "reply_to")
+                    let thread_id = node_str(m, "thread_id")
+                    let sender_id = node_str(m, "sender_id")
+                    let atts_json = node_str(m, "attachments_json")
+                    let request_id = node_str(m, "request_id")
+                    let payload_hash = node_str(m, "payload_hash")
+                    let progress_json = node_str(m, "progress_json")
+                    let spin_off = node_str(m, "spin_off")
+                    let progress_rev = node_i64(m, "progress_rev", 0)
+                    let created_at = node_str(m, "created_at")
+                    let edited_at = node_str(m, "edited_at")
+                    let edit_rev = node_i64(m, "edit_rev", 0)
+                    // avoid unique(sender_id, request_id) collisions for imported duplicate keys
+                    let req_id = request_id.clone()
+                    if !req_id.is_empty() {
+                        let req_taken = tx.scalar<i64>(sql"SELECT COUNT(*) FROM messages WHERE sender_id = $sender_id AND request_id = $req_id")?
+                        if req_taken > 0i64 { req_id = "import:${req_id}:${new_id}" }
+                    }
+                    let a_atts = if atts_json.is_empty() { "[]" } else { atts_json }
+                    let a_prog = if progress_json.is_empty() { "{}" } else { progress_json }
+                    let _ = tx.exec(sql"INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, progress_rev, created_at, edited_at, edit_rev, deleted_at, imported, import_source) VALUES($new_id, $channel_id, $seq, $sender_id, $body, $reply_to, $thread_id, $a_atts, $req_id, $payload_hash, $a_prog, $spin_off, $progress_rev, $created_at, $edited_at, $edit_rev, '', 1, $orig_channel)")?
+                },
+                Option.None => {},
+            }
+            mi = mi + 1u64
+        }
+        let new_next = base_seq + n_msgs.to_i64()
+        let _ = tx.exec(sql"UPDATE channels SET next_seq = $new_next WHERE id = $channel_id")?
+        // attachments metadata (ids remapped on collision)
+        match root.get("attachments") {
+            Option.Some(an) => {
+                if an.is_array() {
+                    let ax: u64 = 0u64
+                    while ax < an.len() {
+                        match an.at(ax) {
+                            Option.Some(a) => {
+                                let oid = node_str(a, "id")
+                                let otaken = tx.scalar<i64>(sql"SELECT COUNT(*) FROM attachments WHERE id = $oid")?
+                                let nid = if oid.is_empty() || otaken > 0i64 { "att_${tx.scalar<str>(sql"SELECT lower(hex(randomblob(16)))")?}" } else { oid.clone() }
+                                let upload_id = node_str(a, "upload_id")
+                                let filename = node_str(a, "filename")
+                                let ctype = node_str(a, "content_type")
+                                let bts = node_i64(a, "bytes", 0)
+                                let cks = node_str(a, "checksum_sha256")
+                                let created = node_str(a, "created_at")
+                                let _ = tx.exec(sql"INSERT OR IGNORE INTO attachments(id, upload_id, channel_id, filename, content_type, bytes, checksum_sha256, published, created_at) VALUES($nid, $upload_id, $channel_id, $filename, $ctype, $bts, $cks, 0, $created)")?
+                            },
+                            Option.None => {},
+                        }
+                        ax = ax + 1u64
+                    }
+                }
+            },
+            Option.None => {},
+        }
+    })?
+    "{\"ok\":true,\"dry_run\":false,\"channel_id\":${board.model.json_escape(channel_id)},\"messages\":${n_msgs.to_i64()},\"doc_versions\":${n_docs},\"attachments\":${n_atts},\"blockers\":[]}"
+}
+
+pub fn health() -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    "{\"status\":\"ok\"}"
+}
+
+pub fn metrics() -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let pages = sql.scalar<i64>("PRAGMA page_count", [])?
+    let page_size = sql.scalar<i64>("PRAGMA page_size", [])?
+    let db_bytes = pages * page_size
+    let messages = sql.scalar<i64>("SELECT COUNT(*) FROM messages", [])?
+    let channels = sql.scalar<i64>("SELECT COUNT(*) FROM channels", [])?
+    let principals = sql.scalar<i64>("SELECT COUNT(*) FROM principals", [])?
+    let bus = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages", [])?
+    let acks = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks", [])?
+    let out = "{\"status\":\"ok\",\"messages\":${messages},\"posts\":${messages},\"bus_messages\":${bus},\"acks\":${acks},\"channels\":${channels},\"principals\":${principals},\"polls\":0,\"queues\":0,\"db_bytes\":${db_bytes},\"db_size\":${db_bytes},\"schema_version\":${board.model.SCHEMA_VERSION}}"
+    out
+}

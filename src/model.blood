@@ -1,0 +1,565 @@
+namespace board.model;
+
+// Shared value types, limits and errors for the Blood board: the bus drop-in surface and the
+// msgboard-compatible board surface on one bsqlite database. Pure rules live in board.rules,
+// SQL lives in board.schema and the store_* modules, transports in cli, http and mcp.
+
+pub const SCHEMA_VERSION: i64 = 1;
+pub const MAX_BODY_BYTES: u64 = 65536;
+pub const MAX_CAPTURE_BODY_BYTES: u64 = 65536;
+pub const MAX_SUMMARY_CHARS: u64 = 4000;
+pub const MAX_EVIDENCE_CHARS: u64 = 8000;
+pub const MAX_EVIDENCE_ITEMS: u64 = 16;
+pub const MAX_SENDER_CHARS: u64 = 64;
+pub const MAX_RECIPIENT_CHARS: u64 = 64;
+pub const MAX_KEY_CHARS: u64 = 128;
+pub const MAX_KIND_CHARS: u64 = 64;
+pub const MAX_TASK_ID_CHARS: u64 = 128;
+pub const MAX_NOTE_CHARS: u64 = 1000;
+pub const MAX_PAGE_ROWS: u64 = 500;
+pub const MAX_BUS_PAGE_ROWS: u64 = 100;
+pub const MAX_ACK_BATCH: u64 = 50;
+pub const MAX_ACK_MATCH: u64 = 200;
+pub const MAX_ATTACHMENTS: u64 = 16;
+pub const MAX_ATTACHMENT_BYTES: u64 = 52428800;
+pub const MAX_AVATAR_BYTES: u64 = 262144;
+pub const MAX_STORAGE_BYTES: u64 = 2147483648;
+pub const MAX_STORAGE_FOLDER_BYTES: u64 = 21474836480;
+pub const MAX_PINS: u64 = 50;
+pub const MAX_WAIT_SECONDS: u64 = 30;
+pub const MAX_POLLS: u64 = 2000;
+pub const MAX_UPLOADS: u64 = 4;
+pub const MAX_FOLLOW_CHANNELS: u64 = 100;
+pub const ASK_HISTORY_SCAN_LIMIT: u64 = 1000;
+pub const STALE_AFTER_SECONDS: i64 = 604800;
+pub const LAG_WARN_ROWS: i64 = 50;
+pub const HEARTBEAT_STALE_SECONDS: i64 = 3600;
+
+pub enum Error {
+    Unimplemented,
+    Invalid { code: str, message: str },
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Conflict { code: str },
+    TooLarge,
+    TooMany,
+    Retired { recipient: str },
+    RevisionConflict { expected: i64, actual: i64 },
+}
+
+pub enum Verdict {
+    Valid,
+    Invalid { code: str, message: str },
+}
+
+pub enum Order { Asc, Desc }
+
+pub enum AckStatus { Acknowledged }
+
+pub enum DispositionKind { Consumed, Rejected, Ignored, FailedRetryable, FailedFinal, Routed }
+
+pub enum BacklogCategory { Acknowledged, AdmittedRequests, ConsumerDeclined, Unreviewed }
+
+pub enum DeliveryStage {
+    Claimed,
+    BridgeReceived,
+    NativeSent,
+    Pasted,
+    Queued,
+    Accepted,
+    TurnStarted,
+    Acked,
+    Unknown,
+    FailedRetryable,
+    FailedFinal,
+}
+
+pub enum PostMode { Normal, HumanOnly, AdminOnly, AgentOnly }
+
+pub enum ChannelKind { Public, Private, Dm }
+
+pub enum RecipientAction { Keep, Remap { to: str }, Retire }
+
+pub enum SignatureKind { Human, Agent, System, Automated }
+
+pub struct BusMessage {
+    pub sequence: i64,
+    pub message_id: str,
+    pub idempotency_key: str,
+    pub sender: str,
+    pub recipient: str,
+    pub task_id: str,
+    pub kind: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub message_sha256: str,
+    pub created_at: str,
+    pub msg_class: str,
+    pub from_addr: str,
+    pub to_addr: str,
+    pub via: str,
+    pub outcome: str,
+    pub session: str,
+}
+
+pub struct CaptureInput {
+    pub sender: str,
+    pub key: str,
+    pub recipient: str,
+    pub task_id: str,
+    pub kind: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub body: str,
+    pub msg_class: str,
+    pub from_addr: str,
+    pub to_addr: str,
+    pub via: str,
+    pub outcome: str,
+    pub session: str,
+    pub wake_hint: bool,
+    pub at: str,
+}
+
+pub struct BusBody {
+    pub sequence: i64,
+    pub body: str,
+}
+
+pub struct BusViewQuery {
+    pub sender: str,
+    pub recipient: str,
+    pub kind: str,
+    pub msg_class: str,
+    pub thread: str,
+    pub before_sequence: i64,
+    pub limit: i64,
+}
+
+pub struct Ack {
+    pub message_id: str,
+    pub recipient: str,
+    pub status: str,
+    pub note: str,
+    pub acknowledged_at: str,
+    pub job_id: str,
+}
+
+pub struct Disposition {
+    pub message_id: str,
+    pub recipient: str,
+    pub disposition: str,
+    pub reason_code: str,
+    pub detail: str,
+    pub job_id: str,
+    pub created_at: str,
+}
+
+pub struct ConsumerCursor {
+    pub recipient: str,
+    pub cursor: i64,
+    pub updated_at: str,
+}
+
+pub struct Checkpoint {
+    pub campaign: str,
+    pub actor: str,
+    pub revision: i64,
+    pub body: str,
+    pub prev_digest: str,
+    pub digest: str,
+    pub message_sequence: i64,
+    pub created_at: str,
+}
+
+pub struct Delivery {
+    pub message_id: str,
+    pub recipient: str,
+    pub attempt: i64,
+    pub provider: str,
+    pub route: str,
+    pub stage: str,
+    pub claim_token: str,
+    pub claimed_until: str,
+    pub evidence_json: str,
+    pub assignment_id: str,
+    pub assignment_epoch: i64,
+    pub created_at: str,
+}
+
+pub struct Principal {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub role: str,
+    pub owner_id: str,
+    pub suspended: bool,
+    pub created_at: str,
+}
+
+pub struct Channel {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub kind: str,
+    pub post_mode: str,
+    pub created_by: str,
+    pub archived: bool,
+    pub next_seq: i64,
+    pub edit_rev: i64,
+}
+
+pub struct BoardMessage {
+    pub id: str,
+    pub channel_id: str,
+    pub seq: i64,
+    pub sender: str,
+    pub body: str,
+    pub reply_to: str,
+    pub thread_id: str,
+    pub created_at: str,
+    pub edited_at: str,
+    pub edit_rev: i64,
+    pub attachments_json: str,
+    pub request_id: str,
+    pub payload_hash: str,
+    pub progress_json: str,
+    pub spin_off: str,
+}
+
+pub struct Item<T> {
+    pub value: T,
+    pub acked: bool,
+    pub ack_note: str,
+    pub acked_at: str,
+    pub backlog_category: str,
+}
+
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: i64,
+    pub has_more: bool,
+}
+
+pub struct BusPostOutcome {
+    pub message_id: str,
+    pub sequence: i64,
+    pub recipient: str,
+    pub created_at: str,
+    pub duplicate: bool,
+    pub warnings: Vec<str>,
+}
+
+pub struct AckOutcome {
+    pub acknowledged: bool,
+    pub duplicate: bool,
+    pub acknowledged_at: str,
+    pub stored_note: str,
+    pub requested_note_ignored: bool,
+}
+
+pub struct AckBatchOutcome {
+    pub acks: Vec<AckOutcome>,
+    pub acknowledged: u64,
+    pub duplicates: u64,
+}
+
+pub struct AckMatchOutcome {
+    pub matched: u64,
+    pub acknowledged: u64,
+    pub by_kind: str,
+    pub last_sequence: i64,
+    pub has_more: bool,
+    pub refused_dismissals: Vec<str>,
+}
+
+pub struct ReadQuery {
+    pub recipient: str,
+    pub after_sequence: i64,
+    pub limit: i64,
+    pub include_acknowledged: bool,
+    pub order: Order,
+    pub message_id: str,
+    pub sequence: i64,
+}
+
+pub struct ReadPage {
+    pub messages: Vec<Item<BusMessage>>,
+    pub next_sequence: i64,
+    pub next_after_sequence: i64,
+    pub has_more: bool,
+}
+
+pub struct ConsumeBatch {
+    pub messages: Vec<BusMessage>,
+    pub cursor: i64,
+    pub next_sequence: i64,
+}
+
+pub struct BusStatus {
+    pub schema_version: str,
+    pub latest_sequence: i64,
+    pub total: i64,
+    pub unacked: i64,
+    pub healthy: bool,
+    pub warnings: Vec<str>,
+    pub body: str,
+}
+
+pub struct AsksReport {
+    pub schema_version: str,
+    pub asks: str,
+    pub count: i64,
+    pub unresolved: i64,
+    pub has_more: bool,
+    pub next_before_sequence: i64,
+    pub history_truncated: bool,
+}
+
+pub struct CheckpointWrite {
+    pub campaign: str,
+    pub actor: str,
+    pub expected_revision: i64,
+    pub body: str,
+    pub prev_digest: str,
+    pub digest: str,
+    pub promote: bool,
+}
+
+pub struct PostInput {
+    pub sender: str,
+    pub key: str,
+    pub recipient: str,
+    pub task_id: str,
+    pub kind: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub wake_hint: bool,
+    pub at: str,
+}
+
+pub struct MessageInput {
+    pub sender: str,
+    pub channel_id: str,
+    pub key: str,
+    pub body: str,
+    pub reply_to: str,
+    pub attachments_json: str,
+    pub progress_json: str,
+    pub spin_off: str,
+    pub at: str,
+}
+
+pub struct EditInput {
+    pub actor: str,
+    pub message_id: str,
+    pub body: str,
+    pub at: str,
+}
+
+pub struct ReadMark {
+    pub principal_id: str,
+    pub channel_id: str,
+    pub seq: i64,
+    pub thread_id: str,
+    pub at: str,
+}
+
+pub struct ActivityQuery {
+    pub principal_id: str,
+    pub after: str,
+    pub limit: i64,
+    pub channels: Vec<str>,
+    pub reactions: bool,
+    pub unread: bool,
+    pub wait_seconds: u64,
+}
+
+pub struct ActivityItem {
+    pub message: BoardMessage,
+    pub reason: str,
+    pub unread: bool,
+}
+
+pub struct SearchQuery {
+    pub q: str,
+    pub channel: str,
+    pub sender: str,
+    pub after: str,
+    pub before: str,
+    pub sort: str,
+    pub limit: i64,
+    pub offset: i64,
+    pub reader_id: str,
+}
+
+pub struct TaskItem {
+    pub id: str,
+    pub channel_id: str,
+    pub key: str,
+    pub status: str,
+    pub title: str,
+    pub body: str,
+    pub owner_id: str,
+    pub message_id: str,
+    pub created_at: str,
+    pub updated_at: str,
+    pub edit_rev: i64,
+}
+
+pub struct Attachment {
+    pub id: str,
+    pub upload_id: str,
+    pub channel_id: str,
+    pub filename: str,
+    pub content_type: str,
+    pub bytes: i64,
+    pub checksum_sha256: str,
+    pub published: bool,
+    pub created_at: str,
+}
+
+pub struct StorageFile {
+    pub handle: str,
+    pub path: str,
+    pub bytes: i64,
+    pub content_type: str,
+    pub updated_at: str,
+}
+
+pub struct DownloadLink {
+    pub key: str,
+    pub file_id: str,
+    pub principal_id: str,
+    pub expires_at: str,
+    pub created_at: str,
+}
+
+pub struct DocVersion {
+    pub channel_id: str,
+    pub version: i64,
+    pub body: str,
+    pub author_id: str,
+    pub created_at: str,
+}
+
+pub struct SummaryRequest {
+    pub id: str,
+    pub channel_id: str,
+    pub thread_id: str,
+    pub requester_id: str,
+    pub agent_id: str,
+    pub status: str,
+    pub created_at: str,
+}
+
+pub struct Summary {
+    pub id: str,
+    pub request_id: str,
+    pub channel_id: str,
+    pub thread_id: str,
+    pub body: str,
+    pub agent_id: str,
+    pub created_at: str,
+}
+
+pub struct AuditEntry {
+    pub id: i64,
+    pub actor_id: str,
+    pub action: str,
+    pub target: str,
+    pub detail: str,
+    pub created_at: str,
+}
+
+pub struct ImportReport {
+    pub dry_run: bool,
+    pub messages: i64,
+    pub acks: i64,
+    pub consumers: i64,
+    pub dispositions: i64,
+    pub deliveries: i64,
+    pub digest_mismatches: i64,
+    pub malformed_evidence: i64,
+    pub max_sequence: i64,
+    pub blockers: Vec<str>,
+}
+
+pub struct ServeOptions {
+    pub data_dir: str,
+    pub host: str,
+    pub port: u16,
+    pub log_level: str,
+    pub replica: str,
+    pub snapshot_seconds: f64,
+}
+
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers_json: str,
+    pub body: str,
+    pub token: str,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+    pub headers_json: str,
+    pub body_bytes: Option<Vec<u8>> = Option<Vec<u8>>.None,
+}
+
+priv fn hex_digit(v: u32) -> str {
+    if v < 10u32 { std.text.from_scalar(48u32 + v) } else { std.text.from_scalar(87u32 + v) }
+}
+
+pub fn json_escape(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 8u32 {
+            out.push("\\b")
+        } else if c == 12u32 {
+            out.push("\\f")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            out.push("\\u00")
+            out.push(hex_digit((c >> 4u32) & 0xFu32))
+            out.push(hex_digit(c & 0xFu32))
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn query_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+pub fn query_get(query: str, key: str) -> str {
+    for part in std.text.split(query, "&") {
+        let kv: Option<std.text.Pair> = try { Option.Some(std.text.split_once(part, "=")?) } catch { _ => Option.None }
+        match kv {
+            Option.Some(pair) => {
+                if query_decode(pair.before) == key { return query_decode(pair.after) }
+            },
+            Option.None => {},
+        }
+    }
+    ""
+}

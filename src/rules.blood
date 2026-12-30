@@ -1,0 +1,994 @@
+namespace board.rules;
+
+// Pure domain rules: no I/O, no clock, no database. Every function here is deterministic and
+// table-testable; stores call these before touching bsqlite.
+
+priv struct CanonPair { key: str, val: str }
+
+priv fn invalid(message: str) -> board.model.Verdict {
+    board.model.Verdict.Invalid { code: "INVALID_INPUT", message: message.clone() }
+}
+
+priv fn too_large(message: str) -> board.model.Error {
+    board.model.Error.TooLarge
+}
+
+priv fn push_hex4(mut out: str, v: u32) {
+    std.text.push_hex_u64(mut out, v.to_u64(), 4)
+}
+
+priv fn canonical_string(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 8u32 {
+            out.push("\\b")
+        } else if c == 12u32 {
+            out.push("\\f")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 || c >= 127u32 {
+            if c <= 0xFFFFu32 {
+                out.push("\\u")
+                push_hex4(mut out, c)
+            } else {
+                let cp = c - 0x10000u32
+                let hi = 0xD800u32 + (cp >> 10u32)
+                let lo = 0xDC00u32 + (cp & 0x3FFu32)
+                out.push("\\u")
+                push_hex4(mut out, hi)
+                out.push("\\u")
+                push_hex4(mut out, lo)
+            }
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn raw_text(n: std.json.DocNode) -> str fails { board.model.Error } {
+    try {
+        std.text.from_utf8_slice(n.raw_bytes())?
+    } catch {
+        _ => { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "invalid json raw" } },
+    }
+}
+
+priv fn canonical_node(n: std.json.DocNode) -> str fails { board.model.Error } {
+    match n.kind() {
+        std.json.Kind.Null => "null",
+        std.json.Kind.Bool => {
+            if n.as_bool() ?? false { "true" } else { "false" }
+        },
+        std.json.Kind.Number => raw_text(n)?,
+        std.json.Kind.Str => canonical_string(n.as_str() ?? ""),
+        std.json.Kind.Array => {
+            let out = "["
+            let count = n.len()
+            for i in 0..count {
+                let item = n.at(i) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "json array" } }
+                if i > 0 { out.push(",") }
+                out.push(canonical_node(item)?)
+            }
+            out.push("]")
+            out
+        },
+        std.json.Kind.Object => {
+            let fields = n.fields()
+            let pairs = loop (idx: u64 = 0, acc: Vec<CanonPair> = Vec.new<CanonPair>()) {
+                match fields.next(n) {
+                    Option.Some(f) => {
+                        acc.push(CanonPair { key: f.key_str(), val: canonical_node(f.value)? })
+                        continue(idx + 1, acc)
+                    },
+                    Option.None => break acc,
+                }
+            }
+            pairs.sort_by { (a: CanonPair, b: CanonPair) -> std.Ordering => std.text.cmp(a.key, b.key) }
+            let out = "{"
+            let i: u64 = 0
+            for p in pairs {
+                if i > 0 { out.push(",") }
+                out.push(canonical_string(p.key))
+                out.push(":")
+                out.push(p.val)
+                i += 1
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+priv fn parse_doc(raw: str) -> std.json.Doc fails { board.model.Error } {
+    try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "malformed json" } },
+    }
+}
+
+priv fn parse_value(raw: str) -> str fails { board.model.Error } {
+    let doc = parse_doc(raw)?
+    canonical_node(doc.root())?
+}
+
+priv fn sha256_hex(s: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    std.enc.hex_str(digest)
+}
+
+pub fn canonical_evidence_json(raw: str) -> str fails { board.model.Error } {
+    let doc = parse_doc(raw)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "evidence must be a list" }
+    }
+    let n_items = root.len()
+    if n_items > board.model.MAX_EVIDENCE_ITEMS {
+        fail board.model.Error.TooMany
+    }
+    let out = "["
+    for i in 0..n_items {
+        let item = root.at(i) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "evidence item" } }
+        if item.kind() != std.json.Kind.Object {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "evidence item must be an object" }
+        }
+        if i > 0 { out.push(",") }
+        out.push(canonical_node(item)?)
+    }
+    out.push("]")
+    if std.text.char_count(out) > board.model.MAX_EVIDENCE_CHARS {
+        fail board.model.Error.TooLarge
+    }
+    out
+}
+
+pub fn message_sha256(key: str, sender: str, recipient: str, task_id: str, kind: str, summary: str, evidence_json: str) -> str fails { board.model.Error } {
+    let evidence = canonical_evidence_json(evidence_json)?
+    let text = "{\"evidence\":"
+    text.push(evidence)
+    text.push(",\"idempotency_key\":")
+    text.push(canonical_string(key))
+    text.push(",\"kind\":")
+    text.push(canonical_string(kind))
+    text.push(",\"recipient\":")
+    text.push(canonical_string(recipient))
+    text.push(",\"sender\":")
+    text.push(canonical_string(sender))
+    text.push(",\"summary\":")
+    text.push(canonical_string(summary))
+    text.push(",\"task_id\":")
+    text.push(canonical_string(task_id))
+    text.push("}")
+    sha256_hex(text)
+}
+
+pub fn board_payload_hash(channel_id: str, body: str, reply_to: str, attachments_json: str, progress_json: str, spin_off: str) -> str fails { board.model.Error } {
+    let att_raw = if attachments_json.trim().is_empty() { "[]" } else { attachments_json }
+    let att_doc = parse_doc(att_raw)?
+    let att_node = att_doc.root()
+    if att_node.kind() != std.json.Kind.Array {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "attachments must be a list" }
+    }
+    let att_count = att_node.len()
+    let canon_atts: Vec<str> = []
+    for i in 0..att_count {
+        let item = att_node.at(i) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "attachment item" } }
+        if item.kind() != std.json.Kind.Object {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "attachment must be an object" }
+        }
+        canon_atts.push(canonical_node(item)?)
+    }
+    canon_atts.sort_by { (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) }
+    let att_text = "["
+    let ai: u64 = 0
+    for a in canon_atts {
+        if ai > 0 { att_text.push(",") }
+        att_text.push(a)
+        ai += 1
+    }
+    att_text.push("]")
+    let progress_text = if progress_json.trim().is_empty() {
+        "null"
+    } else {
+        parse_value(progress_json)?
+    }
+    let reply_raw = reply_to.trim()
+    let reply_text = if reply_raw.is_empty() {
+        "0"
+    } else {
+        let parsed: Option<i64> = try {
+            Option.Some(std.text.parse_i64(reply_raw)?)
+        } catch {
+            _ => Option.None,
+        }
+        match parsed {
+            Option.Some(n) => std.text.show(n),
+            Option.None => canonical_string(reply_raw),
+        }
+    }
+    let text = "{\"attachments\":"
+    text.push(att_text)
+    text.push(",\"body\":")
+    text.push(canonical_string(body))
+    text.push(",\"channel_id\":")
+    text.push(canonical_string(channel_id))
+    text.push(",\"progress\":")
+    text.push(progress_text)
+    text.push(",\"reply_to\":")
+    text.push(reply_text)
+    text.push(",\"spin_off\":")
+    text.push(canonical_string(spin_off))
+    text.push("}")
+    sha256_hex(text)
+}
+
+pub fn validate_bus_fields(sender: str, key: str, recipient: str, task_id: str, kind: str, summary: str, evidence_json: str) -> board.model.Verdict {
+    if sender.trim().is_empty() { return invalid("sender: blank") }
+    if key.trim().is_empty() { return invalid("key: blank") }
+    if recipient.trim().is_empty() { return invalid("recipient: blank") }
+    if kind.trim().is_empty() { return invalid("kind: blank") }
+    if summary.trim().is_empty() { return invalid("summary: blank") }
+    if std.text.char_count(sender) > board.model.MAX_SENDER_CHARS { return invalid("sender: over limit") }
+    if std.text.char_count(key) > board.model.MAX_KEY_CHARS { return invalid("key: over limit") }
+    if std.text.char_count(recipient) > board.model.MAX_RECIPIENT_CHARS { return invalid("recipient: over limit") }
+    if std.text.char_count(task_id) > board.model.MAX_TASK_ID_CHARS { return invalid("task_id: over limit") }
+    if std.text.char_count(kind) > board.model.MAX_KIND_CHARS { return invalid("kind: over limit") }
+    if std.text.char_count(summary) > board.model.MAX_SUMMARY_CHARS { return invalid("summary: over limit") }
+    let ok = try {
+        let _ = canonical_evidence_json(evidence_json)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok { return invalid("evidence: invalid") }
+    board.model.Verdict.Valid
+}
+
+pub fn validate_board_fields(body: str, attachments: u64) -> board.model.Verdict {
+    if body.trim().is_empty() {
+        return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "body must not be blank" }
+    }
+    if body.len() > 65536 {
+        return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "body exceeds 64 KiB" }
+    }
+    if attachments > 16 {
+        return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "at most 16 attachments" }
+    }
+    board.model.Verdict.Valid
+}
+
+pub fn is_reserved_sender(sender: str) -> bool {
+    let _ = sender
+    false
+}
+
+pub fn is_reserved_sender_in(sender: str, reserved_json: str) -> bool {
+    json_string_array_contains(reserved_json, sender)
+}
+
+pub fn is_automated_sender(sender: str) -> bool {
+    let _ = sender
+    false
+}
+
+priv fn json_string_array_contains(raw: str, want: str) -> bool {
+    let found = try {
+        let doc = parse_doc(raw)?
+        let root = doc.root()
+        if root.kind() != std.json.Kind.Array {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "automated_senders must be a list" }
+        }
+        let hit = false
+        let n = root.len()
+        for i in 0..n {
+            let item = root.at(i) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "automated sender item" } }
+            if item.kind() == std.json.Kind.Str && (item.as_str() ?? "") == want {
+                hit = true
+            }
+        }
+        hit
+    } catch {
+        _ => false,
+    }
+    found
+}
+
+pub fn is_automated_sender_in(sender: str, automated_json: str) -> bool {
+    json_string_array_contains(automated_json, sender)
+}
+
+pub fn is_automated_sender_config(sender: str, config_json: str) -> bool {
+    let arr_raw = try {
+        let doc = parse_doc(config_json)?
+        let root = doc.root()
+        if root.kind() == std.json.Kind.Array {
+            canonical_node(root)?
+        } else if root.kind() == std.json.Kind.Object {
+            match root.get("automated_senders") {
+                Option.Some(node) => canonical_node(node)?,
+                Option.None => "[]",
+            }
+        } else {
+            "[]"
+        }
+    } catch {
+        _ => "[]",
+    }
+    json_string_array_contains(arr_raw, sender)
+}
+
+pub fn resolve_recipient(recipient: str, successors_json: str, retired_json: str) -> board.model.RecipientAction fails { board.model.Error } {
+    let succ_doc = parse_doc(successors_json)?
+    let succ_root = succ_doc.root()
+    if succ_root.kind() != std.json.Kind.Object {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "successors must be an object" }
+    }
+    let ret_doc = parse_doc(retired_json)?
+    let ret_root = ret_doc.root()
+    if ret_root.kind() != std.json.Kind.Array {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "retired must be a list" }
+    }
+    let retired = false
+    let rcount = ret_root.len()
+    for i in 0..rcount {
+        let item = ret_root.at(i) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "retired item" } }
+        if item.kind() != std.json.Kind.Str {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "retired item" }
+        }
+        if (item.as_str() ?? "") == recipient {
+            retired = true
+        }
+    }
+    if retired { return board.model.RecipientAction.Retire }
+    let found = succ_root.get(recipient)
+    match found {
+        Option.Some(node) => {
+            if node.kind() != std.json.Kind.Str {
+                fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "successor must be a string" }
+            }
+            board.model.RecipientAction.Remap { to: node.as_str() ?? "" }
+        },
+        Option.None => board.model.RecipientAction.Keep,
+    }
+}
+
+priv fn is_format_or_emoji(c: u32) -> bool {
+    if c == 0xFE0Fu32 || c == 0x200Du32 || c == 0x20E3u32 { return true }
+    if c >= 0x1F000u32 && c <= 0x1FAFFu32 { return true }
+    if c >= 0x2600u32 && c <= 0x27BFu32 { return true }
+    if c >= 0x2B00u32 && c <= 0x2BFFu32 { return true }
+    if c >= 0xFE00u32 && c <= 0xFE0Fu32 { return true }
+    if c >= 0xE0100u32 && c <= 0xE01EFu32 { return true }
+    if c == 0x200Bu32 || c == 0x200Cu32 || c == 0x200Eu32 || c == 0x200Fu32 { return true }
+    if c >= 0x202Au32 && c <= 0x202Eu32 { return true }
+    if c >= 0x2060u32 && c <= 0x206Fu32 { return true }
+    if c == 0xFEFFu32 || c == 0x00ADu32 || c == 0x180Eu32 { return true }
+    false
+}
+
+pub fn pickup_word_tuple(note: str) -> str fails { board.model.Error } {
+    let lowered = std.text.lower(note)
+    let out = ""
+    let pending = false
+    for c in lowered.chars() {
+        if is_format_or_emoji(c) { continue }
+        if std.text.is_whitespace(c) {
+            if !out.is_empty() && !pending { pending = true }
+            continue
+        }
+        if std.text.is_alphanumeric(c) {
+            if pending { out.push(" ") }
+            pending = false
+            out.push(std.text.from_scalar(c))
+        } else {
+            if !out.is_empty() && !pending { pending = true }
+        }
+    }
+    out
+}
+
+priv fn is_cf_char(c: u32) -> bool {
+    if c == 0xADu32 || c == 0x61Cu32 || c == 0x6DDu32 || c == 0x70Fu32 || c == 0x8E2u32 { return true }
+    if c >= 0x600u32 && c <= 0x605u32 { return true }
+    if c >= 0x890u32 && c <= 0x891u32 { return true }
+    if c == 0x180Eu32 || c == 0xFEFFu32 { return true }
+    if c >= 0x200Bu32 && c <= 0x200Fu32 { return true }
+    if c >= 0x202Au32 && c <= 0x202Eu32 { return true }
+    if c >= 0x2060u32 && c <= 0x2064u32 { return true }
+    if c >= 0x2066u32 && c <= 0x206Fu32 { return true }
+    if c >= 0xFFF9u32 && c <= 0xFFFBu32 { return true }
+    if c == 0x110BDu32 || c == 0x110CDu32 { return true }
+    if c >= 0x13430u32 && c <= 0x1343Fu32 { return true }
+    if c >= 0x1BCA0u32 && c <= 0x1BCA3u32 { return true }
+    if c >= 0x1D173u32 && c <= 0x1D17Au32 { return true }
+    if c == 0xE0001u32 || (c >= 0xE0020u32 && c <= 0xE007Fu32) { return true }
+    false
+}
+
+priv fn is_pickup_emoji(c: u32) -> bool {
+    (c >= 0x2190u32 && c <= 0x2BFFu32) || (c >= 0x1F000u32 && c <= 0x1FAFFu32)
+}
+
+priv fn pickup_note_words(note: str) -> Vec<str> {
+    let visible = ""
+    for c in note.chars() {
+        if !is_cf_char(c) { visible.push(std.text.from_scalar(c)) }
+    }
+    let lowered = std.text.lower(visible)
+    let words = Vec.new<str>()
+    let cur = ""
+    for c in lowered.chars() {
+        if std.text.is_alphanumeric(c) {
+            cur.push(std.text.from_scalar(c))
+        } else if !cur.is_empty() {
+            words.push(cur)
+            cur = ""
+        }
+    }
+    if !cur.is_empty() { words.push(cur) }
+    if words.len() == 0 {
+        for c in visible.chars() {
+            if is_pickup_emoji(c) { words.push(std.text.from_scalar(c)) }
+        }
+    }
+    words
+}
+
+pub fn ack_note_resolves(note: str) -> bool {
+    let words = pickup_note_words(note)
+    let n = words.len()
+    if n == 0 { return false }
+    let reachable = Vec.new<bool>()
+    for _ in 0..(n + 1) { reachable.push(false) }
+    reachable[0] = true
+    let phrases: Vec<str> = [
+        "note", "noted", "read", "seen", "ack", "acked", "acknowledged", "received",
+        "received with thanks", "ok", "okay", "working", "working on it", "on it",
+        "picked up", "in progress", "got it", "understood", "will do", "looking",
+        "looking into it", "copy", "copy that", "roger", "crss send delivered",
+    ]
+    for e in 0..n {
+        let end = e + 1
+        for phrase in phrases {
+            let parts = phrase.split(" ")
+            let plen = parts.len()
+            if plen <= end && reachable[end - plen] {
+                let matches = true
+                for j in 0..plen {
+                    if words[end - plen + j] != parts[j] { matches = false }
+                }
+                if matches { reachable[end] = true }
+            }
+        }
+    }
+    !reachable[n]
+}
+
+pub fn is_pickup_note(note: str) -> bool {
+    !ack_note_resolves(note)
+}
+
+pub fn kind_class(kind: str) -> str {
+    let k = std.text.lower(kind)
+    if k.contains("alert") || k.starts_with("urgent") { return "ALERT" }
+    let fyi = k == "report" || k == "receipt" || k == "checkpoint" || k == "task_completed"
+        || k == "task_failed" || k == "completed" || k == "accepted" || k == "ack"
+        || k == "status" || k == "info" || k == "note" || k == "review_response"
+        || k == "review_result" || k == "review_pass" || k == "review_amend"
+        || k == "research_update" || k == "research_reply" || k == "research_response"
+        || k == "research_lesson" || k == "research_reconciliation" || k == "research_review"
+        || k == "research_qualification" || k == "repair_diagnosis" || k == "verification"
+        || k == "execution_status" || k == "execution_update" || k == "execution_reconcile"
+        || k == "execution_reconciliation" || k == "execution_reconciliation_update"
+        || k == "execution_incident_reconciliation" || k == "broker_fill_reconciliation"
+        || k == "issue_update" || k == "scope_claim" || k == "coordination" || k == "code_review"
+    if fyi { return "FYI" }
+    "ASK"
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn lit_at(b: [u8], at: u64, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit).view_of()
+    let n = lb.len()
+    if at + n > b.len() { return false }
+    for i in 0..n {
+        if b[at + i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn skip_ws_plus(b: [u8], at: u64) -> Option<u64> {
+    let p = at
+    let n = b.len()
+    while p < n && is_ws_byte(b[p]) { p += 1 }
+    if p > at { Option.Some(p) } else { Option.None }
+}
+
+priv fn skip_ws_star(b: [u8], at: u64) -> u64 {
+    let p = at
+    let n = b.len()
+    while p < n && is_ws_byte(b[p]) { p += 1 }
+    p
+}
+
+priv fn word_at(b: [u8], at: u64, lit: str) -> bool {
+    if !lit_at(b, at, lit) { return false }
+    let n = b.len()
+    let end = at + lit.len()
+    if at > 0 && is_word_byte(b[at - 1]) { return false }
+    if end < n && is_word_byte(b[end]) { return false }
+    true
+}
+
+priv fn dismissal_match(b: [u8]) -> bool {
+    let n = b.len()
+    for i in 0..n {
+        if lit_at(b, i, "wrong") {
+            if skip_ws_plus(b, i + 5) is .Some(p) {
+                if lit_at(b, p, "mailbox") { return true }
+            }
+        }
+        if lit_at(b, i, "misrout") { return true }
+        if lit_at(b, i, "bounc") { return true }
+        if lit_at(b, i, "not") {
+            if skip_ws_plus(b, i + 3) is .Some(p) {
+                if lit_at(b, p, "mine") { return true }
+                if lit_at(b, p, "mcp") { return true }
+                if lit_at(b, p, "an") {
+                    if skip_ws_plus(b, p + 2) is .Some(q) {
+                        if lit_at(b, q, "mcp") { return true }
+                    }
+                }
+                if lit_at(b, p, "a") {
+                    if skip_ws_plus(b, p + 1) is .Some(q) {
+                        if lit_at(b, q, "mcp") { return true }
+                    }
+                }
+            }
+        }
+        if lit_at(b, i, "out") {
+            if skip_ws_plus(b, i + 3) is .Some(p) {
+                if lit_at(b, p, "of") {
+                    if skip_ws_plus(b, p + 2) is .Some(q) {
+                        if lit_at(b, q, "scope") { return true }
+                    }
+                }
+            }
+        }
+        if word_at(b, i, "stale") { return true }
+    }
+    false
+}
+
+priv fn done_match(b: [u8]) -> bool {
+    let n = b.len()
+    let words: Vec<str> = ["done", "fixed", "receipt", "merged", "landed", "resolved"]
+    for i in 0..n {
+        for w in words {
+            if word_at(b, i, w) { return true }
+        }
+    }
+    false
+}
+
+priv fn forward_target_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 || b == 46u8 || b == 45u8
+}
+
+priv fn blocked_forward_target(b: [u8], at: u64) -> bool {
+    let words: Vec<str> = ["the", "no", "none", "nothing", "nobody", "anyone", "a", "an"]
+    for w in words {
+        if lit_at(b, at, w) {
+            let end = at + w.len()
+            if end >= b.len() || !is_word_byte(b[end]) { return true }
+        }
+    }
+    false
+}
+
+priv fn forward_match(b: [u8]) -> bool {
+    let n = b.len()
+    for i in 0..n {
+        if i > 0 {
+            let prev = b[i - 1]
+            if is_word_byte(prev) || prev == 45u8 { continue }
+        }
+        if i >= 4 && b[i - 4] == 110u8 && b[i - 3] == 111u8 && b[i - 2] == 116u8 && b[i - 1] == 32u8 {
+            continue
+        }
+        let p = 0u64
+        let is_verb = true
+        if lit_at(b, i, "forward") {
+            p = i + 7
+            if lit_at(b, p, "ed") { p = p + 2 }
+            else if lit_at(b, p, "ing") { p = p + 3 }
+        } else if lit_at(b, i, "rerout") {
+            p = i + 6
+            while p < n && is_word_byte(b[p]) { p += 1 }
+        } else if lit_at(b, i, "hand") {
+            p = i + 4
+            if lit_at(b, p, "ed") { p = p + 2 }
+            let q = skip_ws_star(b, p)
+            if lit_at(b, q, "off") { p = q + 3 } else { is_verb = false }
+        } else if lit_at(b, i, "rout") {
+            p = i + 4
+            if lit_at(b, p, "ed") { p = p + 2 }
+        } else {
+            is_verb = false
+        }
+        if !is_verb { continue }
+        let q0 = match skip_ws_plus(b, p) {
+            Option.Some(q) => q,
+            Option.None => continue,
+        }
+        if !lit_at(b, q0, "to") { continue }
+        let mut_q = q0 + 2
+        if mut_q < n && b[mut_q] == 58u8 { mut_q += 1 }
+        let mut_q2 = skip_ws_star(b, mut_q)
+        if mut_q2 < n && b[mut_q2] == 64u8 { mut_q2 += 1 }
+        if blocked_forward_target(b, mut_q2) { continue }
+        let t = mut_q2
+        let count = 0u64
+        while t + count < n && forward_target_char(b[t + count]) && count < 3 {
+            count += 1
+        }
+        if count >= 3 { return true }
+    }
+    false
+}
+
+pub fn dismissal_refused_with(note: str, sender: str, kind: str, automated_json: str) -> bool {
+    if is_automated_sender_in(sender, automated_json) { return false }
+    if kind_class(kind) == "FYI" { return false }
+    if note.is_empty() { return false }
+    let lower = std.text.lower(note)
+    let bytes = std.bytes.of_str(lower)
+    let b = bytes.view_of()
+    dismissal_match(b) && !forward_match(b) && !done_match(b)
+}
+
+pub fn dismissal_refused(note: str, sender: str, kind: str) -> bool {
+    dismissal_refused_with(note, sender, kind, "[]")
+}
+
+pub fn validate_ack_note_with(note: str, sender: str, kind: str, automated_json: str) -> board.model.Verdict {
+    if std.text.char_count(note) > board.model.MAX_NOTE_CHARS {
+        return invalid("note: over limit")
+    }
+    if dismissal_refused_with(note, sender, kind, automated_json) {
+        return invalid("dismissal refused without forward or completion")
+    }
+    board.model.Verdict.Valid
+}
+
+pub fn validate_ack_note(note: str, sender: str, kind: str) -> board.model.Verdict {
+    if note.len() > 1000 {
+        return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "acknowledgement note exceeds 1000 characters" }
+    }
+    if dismissal_refused(note, sender, kind) {
+        return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "acknowledgement note must state a reason the reviewer refused the dismissal" }
+    }
+    board.model.Verdict.Valid
+}
+
+pub fn validate_disposition(disposition: str, reason_code: str, detail: str) -> board.model.Verdict {
+    let allowed = disposition == "CONSUMED" || disposition == "REJECTED" || disposition == "IGNORED" || disposition == "FAILED_RETRYABLE" || disposition == "FAILED_FINAL" || disposition == "ROUTED"
+    if !allowed { return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "invalid disposition" } }
+    if reason_code.trim().len() == 0 { return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "reason_code must be non-blank" } }
+    let stripped = detail.replace("\n", "").replace("\r", "")
+    if stripped.len() > 400 { return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "detail exceeds 400 characters" } }
+    board.model.Verdict.Valid
+}
+
+pub fn backlog_category(acked: bool, kind: str, disposition: str, job_id: str) -> board.model.BacklogCategory {
+    if acked { return .Acknowledged }
+    if kind == "JOB_REQUEST" && disposition == "CONSUMED" && job_id != "" { return .AdmittedRequests }
+    if disposition == "IGNORED" || disposition == "REJECTED" { return .ConsumerDeclined }
+    .Unreviewed
+}
+
+priv fn request_options(request_evidence_json: str) -> Vec<str> fails { board.model.Error } {
+    let doc = parse_doc(request_evidence_json)?
+    let root = doc.root()
+    if root.kind() != std.json.Kind.Array || root.len() != 1 {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request evidence must have one object" }
+    }
+    let item = root.at(0) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request evidence" } }
+    if item.kind() != std.json.Kind.Object {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request object" }
+    }
+    if ((item.get("type") ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request type" } }).as_str() ?? "") != "decision_request" {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request type" }
+    }
+    let opts_node = item.get("options") ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request options" } }
+    if opts_node.kind() != std.json.Kind.Array {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request options" }
+    }
+    let n = opts_node.len()
+    if n < 2 || n > 6 {
+        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request options count" }
+    }
+    let opts: Vec<str> = []
+    for i in 0..n {
+        let o = opts_node.at(i) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request option" } }
+        if o.kind() != std.json.Kind.Str {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request option" }
+        }
+        let text = o.as_str() ?? ""
+        if text.trim().is_empty() || std.text.char_count(text) > 200 {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request option" }
+        }
+        opts.push(text)
+    }
+    opts
+}
+
+pub fn validate_decision_request(evidence_json: str) -> board.model.Verdict {
+    let ok = try {
+        let opts = request_options(evidence_json)?
+        let doc = parse_doc(evidence_json)?
+        let item = doc.root().at(0) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request" } }
+        let rec = item.get("recommended") ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "recommended" } }
+        let r = rec.as_i64() ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "recommended" } }
+        if r < 1 || r.to_u64() > opts.len() {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "recommended" }
+        }
+        if std.text.lower(evidence_json).contains("execution_approved_human") {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "forbidden token" }
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if ok { board.model.Verdict.Valid } else { invalid("decision_request_invalid") }
+}
+
+pub fn validate_decision(evidence_json: str, request_evidence_json: str) -> board.model.Verdict {
+    let ok = try {
+        if std.text.lower(evidence_json).contains("execution_approved_human") || std.text.lower(request_evidence_json).contains("execution_approved_human") {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "forbidden token" }
+        }
+        let opts = request_options(request_evidence_json)?
+        let doc = parse_doc(evidence_json)?
+        let root = doc.root()
+        if root.kind() != std.json.Kind.Array || root.len() != 1 {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision evidence must have one object" }
+        }
+        let item = root.at(0) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision object" } }
+        if item.kind() != std.json.Kind.Object {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision object" }
+        }
+        let rdoc = parse_doc(request_evidence_json)?
+        let ritem = rdoc.root().at(0) ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision_request object" } }
+        let typed = match item.get("type") {
+            Option.Some(t) => t.as_str() ?? "",
+            Option.None => "",
+        }
+        let has_reply = item.get("reply_to")
+        let has_choice = item.get("choice")
+        if typed == "decision" {
+            let rr = has_reply ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "reply_to missing" } }
+            let reply = rr.as_i64() ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "reply_to invalid" } }
+            if reply <= 0 {
+                fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "reply_to invalid" }
+            }
+            let rc = has_choice ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "choice missing" } }
+            let choice = rc.as_i64() ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "choice invalid" } }
+            if choice < 1 || choice.to_u64() > opts.len() {
+                fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "choice out of range" }
+            }
+            match ritem.get("message_id") {
+                Option.Some(mid) => {
+                    let want = mid.as_i64() ?? -1
+                    if want != reply {
+                        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision not reciprocal" }
+                    }
+                },
+                Option.None => {},
+            }
+        } else if has_reply is Option.Some(rr) {
+            let reply = rr.as_i64() ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "reply_to invalid" } }
+            if reply <= 0 {
+                fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "reply_to invalid" }
+            }
+            match ritem.get("message_id") {
+                Option.Some(mid) => {
+                    let want = mid.as_i64() ?? -1
+                    if want != reply {
+                        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision not reciprocal" }
+                    }
+                },
+                Option.None => {},
+            }
+            match has_choice {
+                Option.Some(rc) => {
+                    let choice = rc.as_i64() ?? { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "choice invalid" } }
+                    if choice < 1 || choice.to_u64() > opts.len() {
+                        fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "choice out of range" }
+                    }
+                },
+                Option.None => {},
+            }
+        } else {
+            fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "decision must have reply_to" }
+        }
+        true
+    } catch {
+        _ => false,
+    }
+    if ok { board.model.Verdict.Valid } else { invalid("decision_invalid") }
+}
+
+pub fn validate_checkpoint_write(req: board.model.CheckpointWrite, latest_revision: i64, latest_digest: str) -> board.model.Verdict {
+    if req.body.trim().is_empty() { return invalid("body: blank") }
+    if std.text.char_count(req.body) > 4000 { return invalid("body: over limit") }
+    if latest_revision == 0 {
+        if req.expected_revision != 0 { return invalid("expected_revision must be 0") }
+        if req.promote || !req.prev_digest.is_empty() || !req.digest.is_empty() {
+            return invalid("promote requires existing revision")
+        }
+        return board.model.Verdict.Valid
+    }
+    if req.expected_revision != latest_revision { return invalid("expected_revision conflict") }
+    if req.expected_revision < latest_revision { return invalid("downgrade") }
+    if !req.promote { return invalid("downgrade: promote false on existing") }
+    if req.prev_digest != latest_digest { return invalid("prev_digest mismatch") }
+    if req.digest.is_empty() { return invalid("digest required") }
+    board.model.Verdict.Valid
+}
+
+pub fn checkpoint_digest(prev_digest: str, campaign: str, actor: str, revision: i64, body: str) -> str fails { board.model.Error } {
+    let text = "{\"actor\":"
+    text.push(canonical_string(actor))
+    text.push(",\"body\":")
+    text.push(canonical_string(body))
+    text.push(",\"campaign\":")
+    text.push(canonical_string(campaign))
+    text.push(",\"prev_digest\":")
+    text.push(canonical_string(prev_digest))
+    text.push(",\"revision\":")
+    text.push(std.text.show(revision))
+    text.push("}")
+    sha256_hex(text)
+}
+
+pub fn clamp_bus_limit(limit: i64) -> i64 {
+    if limit < 1 { 1 } else if limit > 100 { 100 } else { limit }
+}
+
+pub fn clamp_board_limit(limit: i64) -> i64 {
+    if limit < 1 { 1 } else if limit > 500 { 500 } else { limit }
+}
+
+pub fn clamp_ack_batch(limit: i64) -> i64 {
+    if limit < 1 { 1 } else if limit > 200 { 200 } else { limit }
+}
+
+pub fn account_surrogate_pair(ch: str) -> bool {
+    for c in ch.chars() {
+        return c > 0xFFFFu32
+    }
+    false
+}
+
+pub fn thread_root(parent_id: str, parent_thread_id: str, parent_is_root: bool) -> str {
+    if parent_is_root { return parent_id.clone() }
+    if parent_thread_id.len() > 0 { return parent_thread_id.clone() }
+    parent_id.clone()
+}
+
+pub fn posting_allowed(mode: str, actor_is_agent: bool, actor_is_admin: bool) -> bool {
+    if mode == "normal" { true }
+    else if mode == "human_only" { !actor_is_agent }
+    else if mode == "agent_only" { actor_is_agent }
+    else if mode == "admin_only" { actor_is_admin }
+    else { false }
+}
+
+pub fn channel_visible(kind: str, is_member: bool, is_admin: bool) -> bool {
+    if kind == "public" { true }
+    else if kind == "private" { is_member || is_admin }
+    else if kind == "dm" { is_member }
+    else { false }
+}
+
+pub fn agent_outranks_owner(agent_owner_id: str, actor_id: str) -> bool {
+    !agent_owner_id.is_empty() && agent_owner_id != actor_id
+}
+
+pub fn last_admin_guard(actor_role: str, target_role: str, target_is_last_admin: bool) -> bool {
+    target_is_last_admin && actor_role == "admin" && target_role != "admin"
+}
+
+pub fn avatar_allowed(bytes: u64, content_type: str) -> bool {
+    if bytes == 0 || bytes > board.model.MAX_AVATAR_BYTES { return false }
+    let ct = std.text.lower(content_type.trim())
+    ct == "image/png" || ct == "image/jpeg" || ct == "image/webp" || ct == "image/gif"
+}
+
+pub fn attachment_allowed(bytes: u64, declared_bytes: i64, count: u64) -> board.model.Verdict {
+    if count > board.model.MAX_ATTACHMENTS { return invalid("attachments: over limit") }
+    if bytes > board.model.MAX_ATTACHMENT_BYTES { return invalid("attachment: over limit") }
+    if declared_bytes >= 0 {
+        if declared_bytes.to_u64() > board.model.MAX_ATTACHMENT_BYTES {
+            return invalid("attachment declared: over limit")
+        }
+        if declared_bytes.to_u64() != bytes {
+            return invalid("attachment declared mismatch")
+        }
+    }
+    board.model.Verdict.Valid
+}
+
+pub fn checksum_matches(expected_hex: str, actual_hex: str) -> bool {
+    let eb = std.bytes.of_str(expected_hex)
+    let ab = std.bytes.of_str(actual_hex)
+    if eb.len() != ab.len() { return false }
+    let diff = 0u32
+    let i = 0u64
+    loop (idx: u64 = 0, acc: u32 = 0) {
+        if idx >= eb.len() { break acc }
+        let e = eb.view_of()[idx]
+        let a = ab.view_of()[idx]
+        let d = e ^ a
+        if (e >= 65u8 && e <= 90u8) || (a >= 65u8 && a <= 90u8) { d = d | 1u8 }
+        continue(idx + 1, acc | d.to_u32())
+    } == 0u32
+}
+
+pub fn expires_at(now_unix: i64, seconds: i64) -> i64 {
+    if seconds <= 0 { return now_unix }
+    let max = i64.MAX
+    if now_unix > max - seconds { max } else { now_unix + seconds }
+}
+
+pub fn normalize_error_code(code: str) -> str {
+    let out = ""
+    let pending = false
+    for c in code.trim().chars() {
+        if (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) {
+            if pending && !out.is_empty() { out.push("_") }
+            pending = false
+            out.push(std.text.from_scalar(c))
+        } else if c >= 65u32 && c <= 90u32 {
+            if pending && !out.is_empty() { out.push("_") }
+            pending = false
+            out.push(std.text.from_scalar(c + 32u32))
+        } else {
+            if !out.is_empty() { pending = true }
+        }
+    }
+    out
+}
+
+pub fn safe_filename(name: str) -> board.model.Verdict {
+    if name.is_empty() { return invalid("filename: empty") }
+    if name.len() > 255 { return invalid("filename: over limit") }
+    if name != name.trim() { return invalid("filename: whitespace") }
+    if name == "." || name == ".." { return invalid("filename: dots") }
+    for b in std.bytes.of_str(name).view_of() {
+        if b == 47u8 || b == 92u8 || b == 0u8 || b < 32u8 || b == 127u8 {
+            return invalid("filename: unsafe character")
+        }
+    }
+    board.model.Verdict.Valid
+}

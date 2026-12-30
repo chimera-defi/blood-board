@@ -1,0 +1,1895 @@
+namespace board.store_bus;
+
+// Bus drop-in store on bsqlite. Validation and digests are pure board.rules calls; every
+// multi-row write is one sql.tx_write transaction. Hot unread paths read coordination_unacked
+// first and then fetch messages by primary key, avoiding the planner/UPDATE pitfalls in SPIKE_STORE.
+
+priv const BUS_COLS: str = "sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class AS msg_class, \"from\" AS from_addr, \"to\" AS to_addr, via, outcome, session";
+priv const BUS_COLS_M: str = "m.sequence, m.message_id, m.idempotency_key, m.sender, m.recipient, m.task_id, m.kind, m.summary, m.evidence_json, m.message_sha256, m.created_at, m.class AS msg_class, m.\"from\" AS from_addr, m.\"to\" AS to_addr, m.via, m.outcome, m.session";
+
+@derive(sql.Row)
+priv struct SeqRow { pub sequence: i64 }
+
+@derive(sql.Row)
+priv struct BusMessageRow {
+    pub sequence: i64,
+    pub message_id: str,
+    pub idempotency_key: str,
+    pub sender: str,
+    pub recipient: str,
+    pub task_id: str,
+    pub kind: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub message_sha256: str,
+    pub created_at: str,
+    pub msg_class: str,
+    pub from_addr: str,
+    pub to_addr: str,
+    pub via: str,
+    pub outcome: str,
+    pub session: str,
+}
+
+@derive(sql.Row)
+priv struct PostExistingRow {
+    pub sequence: i64,
+    pub message_id: str,
+    pub recipient: str,
+    pub created_at: str,
+    pub message_sha256: str,
+}
+
+@derive(sql.Row)
+priv struct AckRow {
+    pub message_id: str,
+    pub recipient: str,
+    pub status: str,
+    pub note: str,
+    pub acknowledged_at: str,
+    pub job_id: str,
+}
+
+@derive(sql.Row)
+priv struct DispositionRow {
+    pub message_id: str,
+    pub recipient: str,
+    pub disposition: str,
+    pub reason_code: str,
+    pub detail: str,
+    pub job_id: str,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct DeliveryRow {
+    pub message_id: str,
+    pub recipient: str,
+    pub attempt: i64,
+    pub provider: str,
+    pub route: str,
+    pub stage: str,
+    pub claim_token: str,
+    pub claimed_until: str,
+    pub evidence_json: str,
+    pub assignment_id: str,
+    pub assignment_epoch: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct CheckpointRow {
+    pub campaign: str,
+    pub revision: i64,
+    pub actor: str,
+    pub body: str,
+    pub prev_digest: str,
+    pub digest: str,
+    pub message_sequence: i64,
+    pub created_at: str,
+}
+
+@derive(sql.Row)
+priv struct AckCandidateRow {
+    pub message_id: str,
+    pub sequence: i64,
+    pub kind: str,
+    pub sender: str,
+}
+
+@derive(sql.Row)
+priv struct CountRow { pub n: i64 }
+
+@derive(sql.Row)
+priv struct NameCountRow { pub name: str, pub n: i64 }
+
+@derive(std.Json)
+priv struct SpoolCapture {
+    sender: str,
+    key: str,
+    recipient: str,
+    task_id: str,
+    kind: str,
+    summary: str,
+    evidence_json: str,
+    body: str,
+    msg_class: str,
+    from_addr: str,
+    to_addr: str,
+    via: str,
+    outcome: str,
+    session: str,
+    wake_hint: bool,
+    at: str,
+}
+
+@derive(std.Json)
+priv struct ArchiveRow {
+    sequence: i64,
+    message_id: str,
+    idempotency_key: str,
+    sender: str,
+    recipient: str,
+    task_id: str,
+    kind: str,
+    summary: str,
+    evidence_json: str,
+    message_sha256: str,
+    created_at: str,
+    msg_class: str,
+    from_addr: str,
+    to_addr: str,
+    via: str,
+    outcome: str,
+    session: str,
+    body: str,
+    ack_note: str,
+    acknowledged_at: str,
+}
+
+priv fn invalid_input(message: str) -> board.model.Error {
+    board.model.Error.Invalid { code: "INVALID_INPUT", message: message.clone() }
+}
+
+priv fn setting_or(key: str, fallback: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<str>("SELECT value FROM settings WHERE key = ?", [sql.text(key)])? ?? fallback
+}
+
+priv fn recipient_error(recipient: str) -> board.model.Error {
+    board.model.Error.Invalid { code: "COORDINATION_RECIPIENT_RETIRED", message: "recipient is retired" }
+}
+
+priv fn stored_ack_recipient(stored: str, requested: str, successors_json: str) -> Option<str> fails { board.model.Error } {
+    if stored == requested { return Option.Some(stored.clone()) }
+    match board.rules.resolve_recipient(requested, successors_json, "[]")? {
+        board.model.RecipientAction.Remap { to } => {
+            if to == stored { Option.Some(stored.clone()) } else { Option.None }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn check_verdict(v: board.model.Verdict) -> () fails { board.model.Error } {
+    match v {
+        board.model.Verdict.Valid => (),
+        board.model.Verdict.Invalid { code, message } => {
+            fail board.model.Error.Invalid { code: code.clone(), message: message.clone() }
+        },
+    }
+}
+
+priv fn category_text(c: board.model.BacklogCategory) -> str {
+    match c {
+        board.model.BacklogCategory.Acknowledged => "acknowledged",
+        board.model.BacklogCategory.AdmittedRequests => "admitted_requests",
+        board.model.BacklogCategory.ConsumerDeclined => "consumer_declined",
+        board.model.BacklogCategory.Unreviewed => "unreviewed",
+    }
+}
+
+priv fn message_from_row(r: BusMessageRow) -> board.model.BusMessage fails { board.model.Error } {
+    let evidence = try {
+        board.rules.canonical_evidence_json(r.evidence_json)?
+    } catch {
+        _ => "null",
+    }
+    board.model.BusMessage {
+        sequence: r.sequence,
+        message_id: r.message_id.clone(),
+        idempotency_key: r.idempotency_key.clone(),
+        sender: r.sender.clone(),
+        recipient: r.recipient.clone(),
+        task_id: r.task_id.clone(),
+        kind: r.kind.clone(),
+        summary: r.summary.clone(),
+        evidence_json: evidence,
+        message_sha256: r.message_sha256.clone(),
+        created_at: r.created_at.clone(),
+        msg_class: r.msg_class.clone(),
+        from_addr: r.from_addr.clone(),
+        to_addr: r.to_addr.clone(),
+        via: r.via.clone(),
+        outcome: r.outcome.clone(),
+        session: r.session.clone(),
+    }
+}
+
+priv fn fetch_message_seq(sequence: i64) -> Option<board.model.BusMessage> needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let q = "SELECT ${BUS_COLS} FROM coordination_messages WHERE sequence = ? LIMIT 1"
+    let row = sql.query_opt<BusMessageRow>(q, [sql.int(sequence)])?
+    match row {
+        Option.Some(r) => Option.Some(message_from_row(r)?),
+        Option.None => Option.None,
+    }
+}
+
+priv fn fetch_message_id(message_id: str) -> Option<board.model.BusMessage> needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let q = "SELECT ${BUS_COLS} FROM coordination_messages WHERE message_id = ? LIMIT 1"
+    let row = sql.query_opt<BusMessageRow>(q, [sql.text(message_id)])?
+    match row {
+        Option.Some(r) => Option.Some(message_from_row(r)?),
+        Option.None => Option.None,
+    }
+}
+
+priv fn item_for(move m: board.model.BusMessage) -> board.model.Item<board.model.BusMessage> needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let ack = sql.query_opt<AckRow>("SELECT message_id, recipient, status, note, acknowledged_at, job_id FROM coordination_acks WHERE message_id = ? AND recipient = ?", [sql.text(m.message_id), sql.text(m.recipient)])?
+    let disp = sql.query_opt<DispositionRow>("SELECT message_id, recipient, disposition, reason_code, detail, job_id, created_at FROM coordination_dispositions WHERE message_id = ? AND recipient = ?", [sql.text(m.message_id), sql.text(m.recipient)])?
+    let disp_name = match disp {
+        Option.Some(d) => d.disposition.clone(),
+        Option.None => "",
+    }
+    let disp_job = match disp {
+        Option.Some(d) => d.job_id.clone(),
+        Option.None => "",
+    }
+    match ack {
+        Option.Some(a) => {
+            let cat = board.rules.backlog_category(true, m.kind, disp_name, disp_job)
+            board.model.Item { value: m, acked: true, ack_note: a.note.clone(), acked_at: a.acknowledged_at.clone(), backlog_category: category_text(cat) }
+        },
+        Option.None => {
+            let cat = board.rules.backlog_category(false, m.kind, disp_name, disp_job)
+            board.model.Item { value: m, acked: false, ack_note: "", acked_at: "", backlog_category: category_text(cat) }
+        },
+    }
+}
+
+priv fn page_from_rows(mut rows: Vec<BusMessageRow>, limit: i64, cursor: i64, desc: bool) -> board.model.ReadPage needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let has_more = rows.len() > limit.to_u64()
+    if has_more { rows.truncate(limit.to_u64()) }
+    let items: Vec<board.model.Item<board.model.BusMessage>> = []
+    let highest = cursor
+    let lowest = cursor
+    for r in rows {
+        if r.sequence > highest { highest = r.sequence }
+        if lowest == cursor || r.sequence < lowest { lowest = r.sequence }
+        let m = message_from_row(r)?
+        items.push(item_for(move m)?)
+    }
+    if items.len() == 0 {
+        board.model.ReadPage { messages: items, next_sequence: cursor, next_after_sequence: cursor, has_more: false }
+    } else {
+        board.model.ReadPage { messages: items, next_sequence: highest, next_after_sequence: if desc { lowest } else { highest }, has_more: has_more }
+    }
+}
+
+priv fn vec_has_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+priv fn vec_has_i64(xs: Vec<i64>, want: i64) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+priv fn token_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn redact_prefix(text: str, prefix: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while true {
+        let found: Option<u64> = try {
+            Option.Some(rest.find(prefix)?)
+        } catch {
+            _ => Option.None,
+        }
+        match found {
+            Option.Some(pos) => {
+                out.push(rest[0..pos])
+                out.push(prefix)
+                out.push("[redacted]")
+                let at = pos + prefix.len()
+                while at < rest.len() && token_byte(rest.byte(at)) {
+                    at += 1
+                }
+                rest = rest[at..rest.len()].clone()
+            },
+            Option.None => break,
+        }
+    }
+    out.push(rest)
+    out
+}
+
+
+priv fn ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn secret_word_byte(b: u8) -> bool {
+    ascii_alpha(b) || ascii_digit(b) || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+priv fn boundary_before(text: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let b = text.byte(at - 1)
+    !(ascii_alpha(b) || ascii_digit(b) || b == 95u8 || b == 45u8)
+}
+
+priv fn prefixed_secret(token: str) -> bool {
+    let prefixes: Vec<str> = ["sk-", "gsk_", "xai-", "ghp_", "gho_", "github_pat_", "AIza", "AKIA", "hf_", "csk-", "nvapi-", "vck_", "fw_", "sk_live_", "sk_test_", "rk_live_", "rk_test_", "xoxa-", "xoxb-", "xoxc-", "xoxd-", "xoxe-", "xoxo-", "xoxp-", "xoxr-", "xoxs-", "glpat-", "pypi-Ag", "SG."]
+    for p in prefixes {
+        if token.starts_with(p) && token.len() >= p.len() + 16 { return true }
+    }
+    if token.starts_with("npm_") && token.len() >= 34 {
+        let alnum30 = true
+        for i in 4..34 {
+            if !(ascii_alpha(token.byte(i)) || ascii_digit(token.byte(i))) { alnum30 = false }
+        }
+        if alnum30 { return true }
+    }
+    false
+}
+
+priv fn hex_secret(token: str) -> bool {
+    let start = if token.starts_with("0x") { 2 } else { 0 }
+    if token.len() - start < 64 { return false }
+    for i in start..token.len() {
+        let b = token.byte(i)
+        let hex = ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !hex { return false }
+    }
+    true
+}
+
+priv fn long_token_secret(token: str) -> bool {
+    if token.len() < 32 { return false }
+    let digit = false
+    let lower = false
+    let upper = false
+    let nonhex_letter = false
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if ascii_digit(b) { digit = true }
+        if b >= 97u8 && b <= 122u8 { lower = true }
+        if b >= 65u8 && b <= 90u8 { upper = true }
+        if (b >= 103u8 && b <= 122u8) || (b >= 71u8 && b <= 90u8) { nonhex_letter = true }
+        if !(ascii_alpha(b) || ascii_digit(b) || b == 95u8 || b == 45u8) { return false }
+    }
+    (digit && lower && upper) || (digit && nonhex_letter)
+}
+
+priv fn jwt_secret(token: str) -> bool {
+    if !token.starts_with("eyJ") { return false }
+    let first_end: u64 = 3
+    while first_end < token.len() && token.byte(first_end) != 46u8 { first_end += 1 }
+    if first_end >= token.len() || first_end - 3 < 10 { return false }
+    let second_end = first_end + 1
+    while second_end < token.len() && token.byte(second_end) != 46u8 { second_end += 1 }
+    if second_end >= token.len() || second_end - first_end - 1 < 10 { return false }
+    let third_len: u64 = 0
+    let at = second_end + 1
+    while at < token.len() && token.byte(at) != 46u8 {
+        third_len += 1
+        at += 1
+    }
+    third_len >= 10
+}
+
+priv fn scan_secret_tokens(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if !secret_word_byte(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && secret_word_byte(text.byte(i)) { i += 1 }
+        if start > 0 && secret_word_byte(text.byte(start - 1)) { continue }
+        let token = text[start..i]
+        if prefixed_secret(token) || jwt_secret(token) { return true }
+        let part_start: u64 = 0
+        let at: u64 = 0
+        while at <= token.len() {
+            if at == token.len() || token.byte(at) == 46u8 {
+                if at > part_start {
+                    let part = token[part_start..at]
+                    if hex_secret(part) || long_token_secret(part) { return true }
+                }
+                part_start = at + 1
+            }
+            at += 1
+        }
+    }
+    false
+}
+
+priv fn name_secret_present(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        if !secret_word_byte(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && secret_word_byte(text.byte(i)) { i += 1 }
+        let token = text[start..i]
+        if prefixed_secret(token) { return true }
+    }
+    false
+}
+
+priv fn aws_secret_present(text: str) -> bool {
+    if text.len() < 40 { return false }
+    let n = text.len()
+    let start: u64 = 0
+    while start + 40 <= n {
+        if boundary_before(text, start) && (start + 40 == n || !aws_charset(text.byte(start + 40))) {
+            let good = true
+            let digit = false
+            let lower = false
+            let upper = false
+            let slashplus = false
+            for j in start..start + 40 {
+                let b = text.byte(j)
+                if !aws_charset(b) { good = false }
+                if ascii_digit(b) { digit = true }
+                if b >= 97u8 && b <= 122u8 { lower = true }
+                if b >= 65u8 && b <= 90u8 { upper = true }
+                if b == 47u8 || b == 43u8 { slashplus = true }
+            }
+            if good && digit && lower && upper && slashplus { return true }
+        }
+        start += 1
+    }
+    false
+}
+
+priv fn aws_charset(b: u8) -> bool {
+    ascii_alpha(b) || ascii_digit(b) || b == 47u8 || b == 43u8
+}
+
+priv fn space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn key_secret_at(lower: str, at: u64, authorization: bool) -> bool {
+    let i = at
+    while i < lower.len() && space_byte(lower.byte(i)) { i += 1 }
+    if i < lower.len() && (lower.byte(i) == 34u8 || lower.byte(i) == 39u8) { i += 1 }
+    while i < lower.len() && space_byte(lower.byte(i)) { i += 1 }
+    if i >= lower.len() || (lower.byte(i) != 58u8 && lower.byte(i) != 61u8) { return false }
+    i += 1
+    while i < lower.len() && space_byte(lower.byte(i)) { i += 1 }
+    if i < lower.len() && (lower.byte(i) == 34u8 || lower.byte(i) == 39u8) { i += 1 }
+    let start = i
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if authorization {
+            if b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8 || b == 38u8 { break }
+        } else if space_byte(b) || b == 34u8 || b == 39u8 || b == 44u8 || b == 59u8 || b == 38u8 { break }
+        i += 1
+    }
+    let value = lower[start..i].trim()
+    if authorization {
+        (value.starts_with("token ") || value.starts_with("basic ")) && value.len() >= 14
+    } else {
+        !value.is_empty()
+    }
+}
+
+priv fn key_secret_present(text: str) -> bool {
+    let lower = std.text.lower(text)
+    let keys: Vec<str> = ["password", "passwd", "pwd", "api_key", "api-key", "apikey", "secret", "token", "key"]
+    for key in keys {
+        let at: u64 = 0
+        while at < lower.len() {
+            let found: Option<u64> = try {
+                Option.Some(lower.find_from(key, at)?)
+            } catch {
+                _ => Option.None,
+            }
+            match found {
+                Option.Some(pos) => {
+                    if boundary_before(lower, pos) && key_secret_at(lower, pos + key.len(), false) { return true }
+                    at = pos + key.len()
+                },
+                Option.None => break,
+            }
+        }
+    }
+    let auth = "authorization"
+    let at: u64 = 0
+    while at < lower.len() {
+        let found: Option<u64> = try {
+            Option.Some(lower.find_from(auth, at)?)
+        } catch {
+            _ => Option.None,
+        }
+        match found {
+            Option.Some(pos) => {
+                if boundary_before(lower, pos) && key_secret_at(lower, pos + auth.len(), true) { return true }
+                at = pos + auth.len()
+            },
+            Option.None => break,
+        }
+    }
+    false
+}
+
+priv fn bearer_token_byte(b: u8) -> bool {
+    ascii_alpha(b) || ascii_digit(b) || b == 46u8 || b == 95u8 || b == 126u8 || b == 43u8 || b == 47u8 || b == 61u8 || b == 45u8
+}
+
+priv fn bearer_secret_present(text: str) -> bool {
+    let lower = std.text.lower(text)
+    let needle = "bearer "
+    let at: u64 = 0
+    while at < lower.len() {
+        let found: Option<u64> = try {
+            Option.Some(lower.find_from(needle, at)?)
+        } catch {
+            _ => Option.None,
+        }
+        match found {
+            Option.Some(pos) => {
+                let start = pos + needle.len()
+                let end = start
+                while end < lower.len() && bearer_token_byte(lower.byte(end)) { end += 1 }
+                if end - start >= 16 { return true }
+                at = start
+            },
+            Option.None => break,
+        }
+    }
+    false
+}
+
+priv fn url_secret_present(text: str) -> bool {
+    let at: u64 = 0
+    while at + 3 < text.len() {
+        let found: Option<u64> = try {
+            Option.Some(text.find_from("://", at)?)
+        } catch {
+            _ => Option.None,
+        }
+        match found {
+            Option.Some(pos) => {
+                let i = pos + 3
+                let colon: u64 = 0
+                let password_start: u64 = 0
+                while i < text.len() {
+                    let b = text.byte(i)
+                    if b == 64u8 {
+                        if colon > 0 && i - password_start >= 8 { return true }
+                        break
+                    }
+                    if space_byte(b) || b == 47u8 || b == 34u8 || b == 39u8 { break }
+                    if b == 58u8 && colon == 0 {
+                        colon = i
+                        password_start = i + 1
+                    }
+                    i += 1
+                }
+                at = pos + 3
+            },
+            Option.None => break,
+        }
+    }
+    false
+}
+
+priv fn whole_line_secret_present(text: str) -> bool {
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.len() < 20 { continue }
+        let good = true
+        let digit = false
+        let alpha = false
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if !(ascii_alpha(b) || ascii_digit(b) || b == 95u8 || b == 43u8 || b == 61u8 || b == 45u8) { good = false }
+            if ascii_digit(b) { digit = true }
+            if ascii_alpha(b) { alpha = true }
+        }
+        if good && digit && alpha { return true }
+    }
+    false
+}
+
+priv fn secret_present(text: str) -> bool {
+    scan_secret_tokens(text) || aws_secret_present(text) || key_secret_present(text) || bearer_secret_present(text) || url_secret_present(text) || whole_line_secret_present(text)
+}
+
+priv fn redact_capture_text(text: str) -> str {
+    if secret_present(text) { "body withheld" } else { text.clone() }
+}
+
+priv fn new_message_id(key: str, sender: str, at: str) -> str {
+    let text = "${key}\n${sender}\n${at}"
+    let hex = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+    let short = hex[0..20]
+    "msg-${short}"
+}
+
+pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPostOutcome> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let successors_json = setting_or("bus_successors_json", "{}")?
+    let retired_json = setting_or("bus_retired_json", "[]")?
+    let reserved_json = setting_or("bus_reserved_senders_json", "[]")?
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<board.model.BusPostOutcome> {
+        let outs: Vec<board.model.BusPostOutcome> = []
+        for input in inputs {
+            check_verdict(board.rules.validate_bus_fields(input.sender, input.key, input.recipient, input.task_id, input.kind, input.summary, input.evidence_json))?
+            if board.rules.is_reserved_sender_in(input.sender, reserved_json) { fail invalid_input("reserved sender") }
+            if input.kind == "decision_request" {
+                check_verdict(board.rules.validate_decision_request(input.evidence_json))?
+            }
+            let sender = input.sender.clone()
+            let key = input.key.clone()
+            let requested_recipient = input.recipient.clone()
+            let task_id = input.task_id.clone()
+            let kind = input.kind.clone()
+            let summary = input.summary.clone()
+            let evidence = board.rules.canonical_evidence_json(input.evidence_json)?
+            let prior = tx.query_opt<PostExistingRow>(sql"SELECT sequence, message_id, recipient, created_at, message_sha256 FROM coordination_messages WHERE sender = $sender AND idempotency_key = $key LIMIT 1")?
+            let exact_retry = prior is Option.Some(_)
+            let recipient = requested_recipient.clone()
+            let warnings: Vec<str> = []
+            match board.rules.resolve_recipient(requested_recipient, successors_json, retired_json)? {
+                board.model.RecipientAction.Keep => {},
+                board.model.RecipientAction.Retire => fail recipient_error(input.recipient),
+                board.model.RecipientAction.Remap { to } => {
+                    if std.text.lower(kind) != "decision" && sender != requested_recipient && sender != to && !exact_retry {
+                        recipient = to.clone()
+                        warnings.push("recipient moved; delivered to successor")
+                    }
+                },
+            }
+            let digest = board.rules.message_sha256(key, sender, recipient, task_id, kind, summary, evidence)?
+            let at = input.at.clone()
+            let closes_message_id = ""
+            let close_choice: i64 = 0
+            if std.text.lower(kind) == "decision" {
+                if std.text.lower(summary).contains("execution_approved_human") || std.text.lower(evidence).contains("execution_approved_human") {
+                    fail invalid_input("EXECUTION_APPROVED_HUMAN is not valid bus decision evidence")
+                }
+                let reply_to = reply_to_in_evidence(evidence)
+                if reply_to <= 0 { fail invalid_input("decision requires a positive reply_to") }
+                let req = tx.query_opt<BusMessageRow>(sql"SELECT sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class AS msg_class, \"from\" AS from_addr, \"to\" AS to_addr, via, outcome, session FROM coordination_messages WHERE sequence = $reply_to LIMIT 1")?
+                let request_row = match req {
+                    Option.Some(r) => r,
+                    Option.None => fail invalid_input("decision reply_to not found"),
+                }
+                if std.text.lower(request_row.kind) != "decision_request" || request_row.sender != recipient || request_row.recipient != sender {
+                    fail invalid_input("decision is not reciprocal to its request")
+                }
+                check_verdict(board.rules.validate_decision(evidence, request_row.evidence_json))?
+                closes_message_id = request_row.message_id.clone()
+                close_choice = decision_choice_in_evidence(evidence)
+            }
+            match prior {
+                Option.Some(e) => {
+                    if e.message_sha256 != digest { fail board.model.Error.Conflict { code: "IDEMPOTENCY_CONFLICT" } }
+                    outs.push(board.model.BusPostOutcome { message_id: e.message_id.clone(), sequence: e.sequence, recipient: e.recipient.clone(), created_at: e.created_at.clone(), duplicate: true, warnings: [] })
+                },
+                Option.None => {
+                    let message_id = new_message_id(key, sender, at)
+                    let inserted = tx.returning_one<SeqRow>(sql"INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class) VALUES($message_id, $key, $sender, $recipient, $task_id, $kind, $summary, $evidence, $digest, $at, 'mail') RETURNING sequence")?
+                    if !closes_message_id.is_empty() {
+                        let close_note = "closed: choice ${close_choice} (decision seq ${inserted.sequence})"
+                        let close_recipient = sender.clone()
+                        let close_mid = closes_message_id.clone()
+                        let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($close_mid, $close_recipient, 'ACKNOWLEDGED', $close_note, $at, '') ON CONFLICT(message_id, recipient) DO NOTHING")?
+                    }
+                    outs.push(board.model.BusPostOutcome { message_id: message_id, sequence: inserted.sequence, recipient: recipient, created_at: at, duplicate: false, warnings: warnings })
+                },
+            }
+        }
+        outs
+    })?
+}
+
+pub fn post(input: board.model.PostInput) -> board.model.BusPostOutcome needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    check_verdict(board.rules.validate_bus_fields(input.sender, input.key, input.recipient, input.task_id, input.kind, input.summary, input.evidence_json))?
+    let reserved_json = setting_or("bus_reserved_senders_json", "[]")?
+    if board.rules.is_reserved_sender_in(input.sender, reserved_json) {
+        fail invalid_input("reserved sender")
+    }
+    if input.kind == "decision_request" {
+        check_verdict(board.rules.validate_decision_request(input.evidence_json))?
+    }
+    let sender = input.sender.clone()
+    let key = input.key.clone()
+    let requested_recipient = input.recipient.clone()
+    let task_id = input.task_id.clone()
+    let kind = input.kind.clone()
+    let summary = input.summary.clone()
+    let evidence = board.rules.canonical_evidence_json(input.evidence_json)?
+    let successors_json = setting_or("bus_successors_json", "{}")?
+    let retired_json = setting_or("bus_retired_json", "[]")?
+    let prior = sql.query_opt<PostExistingRow>("SELECT sequence, message_id, recipient, created_at, message_sha256 FROM coordination_messages WHERE sender = ? AND idempotency_key = ? LIMIT 1", [sql.text(sender), sql.text(key)])?
+    let exact_retry = prior is Option.Some(_)
+    let recipient = requested_recipient.clone()
+    let warnings: Vec<str> = []
+    match board.rules.resolve_recipient(requested_recipient, successors_json, retired_json)? {
+        board.model.RecipientAction.Keep => {},
+        board.model.RecipientAction.Retire => fail recipient_error(input.recipient),
+        board.model.RecipientAction.Remap { to } => {
+            if std.text.lower(kind) != "decision" && sender != requested_recipient && sender != to && !exact_retry {
+                recipient = to.clone()
+                warnings.push("recipient moved; delivered to successor")
+            }
+        },
+    }
+    let digest = board.rules.message_sha256(key, sender, recipient, task_id, kind, summary, evidence)?
+    let at = input.at.clone()
+    let new_id = new_message_id(key, sender, at)
+    let closes_message_id = ""
+    let close_choice: i64 = 0
+    if std.text.lower(kind) == "decision" {
+        if std.text.lower(summary).contains("execution_approved_human") || std.text.lower(evidence).contains("execution_approved_human") {
+            fail invalid_input("EXECUTION_APPROVED_HUMAN is not valid bus decision evidence")
+        }
+        let reply_to = reply_to_in_evidence(evidence)
+        if reply_to <= 0 { fail invalid_input("decision requires a positive reply_to") }
+        let req = sql.query_opt<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE sequence = ? LIMIT 1", [sql.int(reply_to)])?
+        let request_row = match req {
+            Option.Some(r) => r,
+            Option.None => fail invalid_input("decision reply_to not found"),
+        }
+        if std.text.lower(request_row.kind) != "decision_request" || request_row.sender != recipient || request_row.recipient != sender {
+            fail invalid_input("decision is not reciprocal to its request")
+        }
+        check_verdict(board.rules.validate_decision(evidence, request_row.evidence_json))?
+        closes_message_id = request_row.message_id.clone()
+        close_choice = decision_choice_in_evidence(evidence)
+    }
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.BusPostOutcome {
+        let existing = tx.query_opt<PostExistingRow>(sql"SELECT sequence, message_id, recipient, created_at, message_sha256 FROM coordination_messages WHERE sender = $sender AND idempotency_key = $key LIMIT 1")?
+        match existing {
+            Option.Some(e) => {
+                if e.message_sha256 != digest {
+                    fail board.model.Error.Conflict { code: "IDEMPOTENCY_CONFLICT" }
+                }
+                board.model.BusPostOutcome { message_id: e.message_id.clone(), sequence: e.sequence, recipient: e.recipient.clone(), created_at: e.created_at.clone(), duplicate: true, warnings: [] }
+            },
+            Option.None => {
+                let message_id = new_id.clone()
+                let inserted = tx.returning_one<SeqRow>(sql"INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class) VALUES($message_id, $key, $sender, $recipient, $task_id, $kind, $summary, $evidence, $digest, $at, 'mail') RETURNING sequence")?
+                if !closes_message_id.is_empty() {
+                    let close_note = "closed: choice ${close_choice} (decision seq ${inserted.sequence})"
+                    let close_recipient = sender.clone()
+                    let close_mid = closes_message_id.clone()
+                    let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($close_mid, $close_recipient, 'ACKNOWLEDGED', $close_note, $at, '') ON CONFLICT(message_id, recipient) DO NOTHING")?
+                }
+                board.model.BusPostOutcome { message_id: message_id, sequence: inserted.sequence, recipient: recipient, created_at: at, duplicate: false, warnings: warnings }
+            },
+        }
+    })?
+}
+
+pub fn capture(input: board.model.CaptureInput) -> board.model.BusPostOutcome needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if input.msg_class != "mail" && input.msg_class != "copy" {
+        fail invalid_input("class must be mail or copy")
+    }
+    if input.body.len() > board.model.MAX_CAPTURE_BODY_BYTES {
+        fail board.model.Error.TooLarge
+    }
+    let clean_summary = redact_capture_text(input.summary)
+    let clean_body = redact_capture_text(input.body)
+    let clean_sender = if name_secret_present(input.sender) { "withheld" } else { input.sender.clone() }
+    check_verdict(board.rules.validate_bus_fields(clean_sender, input.key, input.recipient, input.task_id, input.kind, clean_summary, input.evidence_json))?
+    let sender = clean_sender.clone()
+    let key = input.key.clone()
+    let recipient = input.recipient.clone()
+    let task_id = input.task_id.clone()
+    let kind = input.kind.clone()
+    let summary = clean_summary.clone()
+    let evidence = board.rules.canonical_evidence_json(input.evidence_json)?
+    let body = clean_body.clone()
+    let msg_class = input.msg_class.clone()
+    let from_addr = input.from_addr.clone()
+    let to_addr = input.to_addr.clone()
+    let via = input.via.clone()
+    let outcome = input.outcome.clone()
+    let session = input.session.clone()
+    let at = input.at.clone()
+    let digest = board.rules.message_sha256(key, sender, recipient, task_id, kind, summary, evidence)?
+    let new_id = new_message_id(key, sender, at)
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.BusPostOutcome {
+        let existing = tx.query_opt<PostExistingRow>(sql"SELECT sequence, message_id, recipient, created_at, message_sha256 FROM coordination_messages WHERE sender = $sender AND idempotency_key = $key LIMIT 1")?
+        match existing {
+            Option.Some(e) => {
+                if e.message_sha256 != digest {
+                    fail board.model.Error.Conflict { code: "IDEMPOTENCY_CONFLICT" }
+                }
+                board.model.BusPostOutcome { message_id: e.message_id.clone(), sequence: e.sequence, recipient: e.recipient.clone(), created_at: e.created_at.clone(), duplicate: true, warnings: [] }
+            },
+            Option.None => {
+                let message_id = new_id.clone()
+                let inserted = tx.returning_one<SeqRow>(sql"INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class, \"from\", \"to\", via, outcome, session) VALUES($message_id, $key, $sender, $recipient, $task_id, $kind, $summary, $evidence, $digest, $at, $msg_class, $from_addr, $to_addr, $via, $outcome, $session) RETURNING sequence")?
+                let seq = inserted.sequence
+                let _ = tx.exec(sql"INSERT INTO bus_bodies(sequence, body) VALUES($seq, $body)")?
+                let note = if outcome.is_empty() { "captured" } else { outcome }
+                let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($message_id, $recipient, 'ACKNOWLEDGED', $note, $at, '')")?
+                board.model.BusPostOutcome { message_id: message_id, sequence: seq, recipient: recipient, created_at: at, duplicate: false, warnings: [] }
+            },
+        }
+    })?
+}
+
+pub fn get_body(sequence: i64) -> board.model.BusBody needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let text = try {
+        sql.scalar<str>("SELECT body FROM bus_bodies WHERE sequence = ?", [sql.int(sequence)])?
+    } catch {
+        _ => fail board.model.Error.NotFound,
+    }
+    board.model.BusBody { sequence: sequence, body: text }
+}
+
+pub fn spool_capture(dir: str, input: board.model.CaptureInput) -> str needs { std.sys.Fs } fails { board.model.Error } {
+    let rec = SpoolCapture {
+        sender: if name_secret_present(input.sender) { "withheld" } else { input.sender.clone() }, key: input.key.clone(), recipient: input.recipient.clone(), task_id: input.task_id.clone(),
+        kind: input.kind.clone(), summary: redact_capture_text(input.summary), evidence_json: input.evidence_json.clone(), body: redact_capture_text(input.body),
+        msg_class: input.msg_class.clone(), from_addr: input.from_addr.clone(), to_addr: input.to_addr.clone(), via: input.via.clone(),
+        outcome: input.outcome.clone(), session: input.session.clone(), wake_hint: input.wake_hint, at: input.at.clone(),
+    }
+    let encoded = std.json.encode(rec)
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(encoded).view_of()))
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => fail invalid_input("cannot create spool directory") }
+    let path = "${dir}/capture-${digest}.json"
+    try {
+        std.sys.Fs.write_durable(path, std.bytes.of_str(encoded).view_of(), std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail invalid_input("cannot write capture spool"),
+    }
+    path
+}
+
+priv fn capture_from_spool(rec: SpoolCapture) -> board.model.CaptureInput {
+    board.model.CaptureInput {
+        sender: rec.sender.clone(), key: rec.key.clone(), recipient: rec.recipient.clone(), task_id: rec.task_id.clone(),
+        kind: rec.kind.clone(), summary: rec.summary.clone(), evidence_json: rec.evidence_json.clone(), body: rec.body.clone(),
+        msg_class: rec.msg_class.clone(), from_addr: rec.from_addr.clone(), to_addr: rec.to_addr.clone(), via: rec.via.clone(),
+        outcome: rec.outcome.clone(), session: rec.session.clone(), wake_hint: rec.wake_hint, at: rec.at.clone(),
+    }
+}
+
+pub fn retry_spool(dir: str) -> u64 needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail invalid_input("cannot read capture spool"),
+    }
+    let done: u64 = 0
+    for entry in entries {
+        if entry.kind is .File && entry.name.starts_with("capture-") && entry.name.ends_with(".json") {
+            let path = "${dir}/${entry.name}"
+            let raw = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                _ => { continue },
+            }
+            let parsed: Option<SpoolCapture> = try {
+                Option.Some(std.json.decode<SpoolCapture>(raw)?)
+            } catch {
+                _ => Option.None,
+            }
+            match parsed {
+                Option.Some(rec) => {
+                    let ok = try {
+                        let _ = capture(capture_from_spool(rec))?
+                        true
+                    } catch {
+                        _ => false,
+                    }
+                    if ok {
+                        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+                        done += 1
+                    }
+                },
+                Option.None => {},
+            }
+        }
+    }
+    done
+}
+
+pub fn read(query: board.model.ReadQuery) -> board.model.ReadPage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let limit = board.rules.clamp_bus_limit(query.limit)
+    if !query.message_id.is_empty() || query.sequence > 0 {
+        let found = if !query.message_id.is_empty() {
+            sql.query_opt<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE message_id = ? AND recipient = ?", [sql.text(query.message_id), sql.text(query.recipient)])?
+        } else {
+            sql.query_opt<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE sequence = ? AND recipient = ?", [sql.int(query.sequence), sql.text(query.recipient)])?
+        }
+        match found {
+            Option.Some(r) => {
+                let seq = r.sequence
+                let m = message_from_row(r)?
+                let item = item_for(move m)?
+                board.model.ReadPage { messages: [item], next_sequence: seq, next_after_sequence: seq, has_more: false }
+            },
+            Option.None => fail board.model.Error.NotFound,
+        }
+    } else {
+        let rows = if query.include_acknowledged {
+            if query.order is board.model.Order.Asc {
+                sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE recipient = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?", [sql.text(query.recipient), sql.int(query.after_sequence), sql.int(limit + 1)])?
+            } else {
+                sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE recipient = ? AND (? = 0 OR sequence < ?) ORDER BY sequence DESC LIMIT ?", [sql.text(query.recipient), sql.int(query.after_sequence), sql.int(query.after_sequence), sql.int(limit + 1)])?
+            }
+        } else {
+            let ids = if query.order is board.model.Order.Asc {
+                sql.query_as<SeqRow>("SELECT sequence FROM coordination_unacked WHERE recipient = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?", [sql.text(query.recipient), sql.int(query.after_sequence), sql.int(limit + 1)])?
+            } else {
+                sql.query_as<SeqRow>("SELECT sequence FROM coordination_unacked WHERE recipient = ? AND (? = 0 OR sequence < ?) ORDER BY sequence DESC LIMIT ?", [sql.text(query.recipient), sql.int(query.after_sequence), sql.int(query.after_sequence), sql.int(limit + 1)])?
+            }
+            let collected: Vec<BusMessageRow> = []
+            for id in ids {
+                let one = sql.query_opt<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE sequence = ? LIMIT 1", [sql.int(id.sequence)])?
+                if one is Option.Some(r) { collected.push(r) }
+            }
+            collected
+        }
+        page_from_rows(mut rows, limit, query.after_sequence, query.order is board.model.Order.Desc)?
+    }
+}
+
+pub fn ack(message_id: str, recipient: str, note: str, at: str) -> board.model.AckOutcome needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if message_id.trim().is_empty() || recipient.trim().is_empty() {
+        fail invalid_input("message_id and recipient are required")
+    }
+    let mid = message_id.clone()
+    let recip = recipient.clone()
+    let note_text = note.clone()
+    let ack_at = at.clone()
+    let successors_json = setting_or("bus_successors_json", "{}")?
+    let automated_json = setting_or("bus_automated_senders_json", "[]")?
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.AckOutcome {
+        let message = tx.query_opt<BusMessageRow>(sql"SELECT sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class AS msg_class, \"from\" AS from_addr, \"to\" AS to_addr, via, outcome, session FROM coordination_messages WHERE message_id = $mid LIMIT 1")?
+        let row = match message {
+            Option.Some(r) => r,
+            Option.None => fail board.model.Error.NotFound,
+        }
+        if row.recipient != recip {
+            match stored_ack_recipient(row.recipient, recip, successors_json)? {
+                Option.Some(effective) => { recip = effective },
+                Option.None => fail board.model.Error.NotFound,
+            }
+        }
+        let existing = tx.query_opt<AckRow>(sql"SELECT message_id, recipient, status, note, acknowledged_at, job_id FROM coordination_acks WHERE message_id = $mid AND recipient = $recip LIMIT 1")?
+        match existing {
+            Option.Some(e) => {
+                if !board.rules.ack_note_resolves(e.note) && board.rules.ack_note_resolves(note_text) && !board.rules.dismissal_refused_with(note_text, row.sender, row.kind, automated_json) {
+                    let _ = tx.exec(sql"UPDATE coordination_acks SET note = $note_text WHERE message_id = $mid AND recipient = $recip")?
+                    board.model.AckOutcome { acknowledged: true, duplicate: true, acknowledged_at: e.acknowledged_at.clone(), stored_note: note_text, requested_note_ignored: false }
+                } else {
+                    board.model.AckOutcome { acknowledged: true, duplicate: true, acknowledged_at: e.acknowledged_at.clone(), stored_note: e.note.clone(), requested_note_ignored: e.note != note_text }
+                }
+            },
+            Option.None => {
+                check_verdict(board.rules.validate_ack_note_with(note_text, row.sender, row.kind, automated_json))?
+                let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($mid, $recip, 'ACKNOWLEDGED', $note_text, $ack_at, '')")?
+                board.model.AckOutcome { acknowledged: true, duplicate: false, acknowledged_at: ack_at, stored_note: note_text, requested_note_ignored: false }
+            },
+        }
+    })?
+}
+
+pub fn ack_batch(message_ids: Vec<str>, recipient: str, note: str, at: str) -> board.model.AckBatchOutcome needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if message_ids.len() == 0 || message_ids.len() > board.model.MAX_ACK_BATCH {
+        fail invalid_input("ack batch must contain 1..50 ids")
+    }
+    let ids: Vec<str> = []
+    for id in message_ids {
+        if !vec_has_str(ids, id) { ids.push(id.clone()) }
+    }
+    let outcomes: Vec<board.model.AckOutcome> = []
+    let acked: u64 = 0
+    let dups: u64 = 0
+    let successors_json = setting_or("bus_successors_json", "{}")?
+    let automated_json = setting_or("bus_automated_senders_json", "[]")?
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.AckBatchOutcome {
+        for id in ids {
+            let message = tx.query_opt<BusMessageRow>(sql"SELECT sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class AS msg_class, \"from\" AS from_addr, \"to\" AS to_addr, via, outcome, session FROM coordination_messages WHERE message_id = $id LIMIT 1")?
+            let row = match message {
+                Option.Some(r) => r,
+                Option.None => fail board.model.Error.NotFound,
+            }
+            if row.recipient != recipient {
+                match stored_ack_recipient(row.recipient, recipient, successors_json)? {
+                    Option.Some(_) => {},
+                    Option.None => fail board.model.Error.NotFound,
+                }
+            }
+            check_verdict(board.rules.validate_ack_note_with(note, row.sender, row.kind, automated_json))?
+        }
+        for id in ids {
+            let message = tx.query_opt<BusMessageRow>(sql"SELECT sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class AS msg_class, \"from\" AS from_addr, \"to\" AS to_addr, via, outcome, session FROM coordination_messages WHERE message_id = $id LIMIT 1")?
+            if message is Option.None { fail board.model.Error.NotFound }
+            let effective_recipient = recipient.clone()
+            if message is Option.Some(m) && m.recipient != recipient {
+                match stored_ack_recipient(m.recipient, recipient, successors_json)? {
+                    Option.Some(e) => { effective_recipient = e },
+                    Option.None => fail board.model.Error.NotFound,
+                }
+            }
+            let existing = tx.query_opt<AckRow>(sql"SELECT message_id, recipient, status, note, acknowledged_at, job_id FROM coordination_acks WHERE message_id = $id AND recipient = $effective_recipient LIMIT 1")?
+            match existing {
+                Option.Some(e) => {
+                    dups += 1
+                    outcomes.push(board.model.AckOutcome { acknowledged: true, duplicate: true, acknowledged_at: e.acknowledged_at.clone(), stored_note: e.note.clone(), requested_note_ignored: e.note != note })
+                },
+                Option.None => {
+                    let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($id, $effective_recipient, 'ACKNOWLEDGED', $note, $at, '')")?
+                    acked += 1
+                    outcomes.push(board.model.AckOutcome { acknowledged: true, duplicate: false, acknowledged_at: at.clone(), stored_note: note.clone(), requested_note_ignored: false })
+                },
+            }
+        }
+        board.model.AckBatchOutcome { acks: outcomes, acknowledged: acked, duplicates: dups }
+    })?
+}
+
+pub fn ack_matching(recipient: str, up_to_sequence: i64, kind: str, note: str, dry_run: bool, at: str) -> board.model.AckMatchOutcome needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if up_to_sequence < 1 { fail invalid_input("up_to_sequence must be positive") }
+    let cap = board.model.MAX_ACK_MATCH.to_i64()
+    let automated_json = setting_or("bus_automated_senders_json", "[]")?
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.AckMatchOutcome {
+        let rows = if kind.is_empty() {
+            tx.query_as<AckCandidateRow>(sql"SELECT m.message_id, m.sequence, m.kind, m.sender FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = $recipient AND m.sequence <= $up_to_sequence ORDER BY m.sequence LIMIT ${cap + 1}")?
+        } else {
+            tx.query_as<AckCandidateRow>(sql"SELECT m.message_id, m.sequence, m.kind, m.sender FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = $recipient AND m.sequence <= $up_to_sequence AND m.kind = $kind ORDER BY m.sequence LIMIT ${cap + 1}")?
+        }
+        let has_more = rows.len() > board.model.MAX_ACK_MATCH
+        let matched: u64 = 0
+        let refused: Vec<str> = []
+        let by_kind = "{"
+        let last_sequence: i64 = 0
+        let kind_counts: Vec<str> = []
+        let kind_nums: Vec<u64> = []
+        let n: u64 = 0
+        for row in rows {
+            if n >= board.model.MAX_ACK_MATCH { continue }
+            n += 1
+            if board.rules.dismissal_refused_with(note, row.sender, row.kind, automated_json) {
+                refused.push(row.message_id.clone())
+                continue
+            }
+            matched += 1
+            last_sequence = row.sequence
+            let found = false
+            for i in 0..kind_counts.len() {
+                if kind_counts[i] == row.kind {
+                    kind_nums[i] += 1
+                    found = true
+                }
+            }
+            if !found {
+                kind_counts.push(row.kind.clone())
+                kind_nums.push(1)
+            }
+            if !dry_run {
+                let ack_message_id = row.message_id.clone()
+                let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($ack_message_id, $recipient, 'ACKNOWLEDGED', $note, $at, '') ON CONFLICT(message_id, recipient) DO NOTHING")?
+            }
+        }
+        for i in 0..kind_counts.len() {
+            if i > 0 { by_kind.push(",") }
+            by_kind.push(std.json.encode(kind_counts[i]))
+            by_kind.push(":")
+            by_kind.push(std.text.show(kind_nums[i]))
+        }
+        by_kind.push("}")
+        board.model.AckMatchOutcome { matched: matched, acknowledged: if dry_run { 0 } else { matched }, by_kind: by_kind, last_sequence: last_sequence, has_more: has_more, refused_dismissals: refused }
+    })?
+}
+
+pub fn consume_batch(recipient: str, limit: i64) -> board.model.ConsumeBatch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let lim = board.rules.clamp_bus_limit(limit)
+    let cursor = sql.scalar_opt<i64>("SELECT cursor FROM coordination_consumers WHERE recipient = ?", [sql.text(recipient)])? ?? 0
+    let rows = sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE recipient = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?", [sql.text(recipient), sql.int(cursor), sql.int(lim)])?
+    let messages: Vec<board.model.BusMessage> = []
+    let next = cursor
+    for r in rows {
+        next = r.sequence
+        messages.push(message_from_row(r)?)
+    }
+    board.model.ConsumeBatch { messages: messages, cursor: cursor, next_sequence: next }
+}
+
+pub fn checkpoint(recipient: str, sequence: i64, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if recipient.trim().is_empty() || sequence < 0 { fail invalid_input("recipient and nonnegative sequence required") }
+    let _ = sql.exec("INSERT INTO coordination_consumers(recipient, cursor, updated_at) VALUES(?, ?, ?) ON CONFLICT(recipient) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at", [sql.text(recipient), sql.int(sequence), sql.text(at)])?
+}
+
+pub fn record_disposition(message_id: str, recipient: str, disposition: str, reason_code: str, detail: str, job_id: str, at: str) -> board.model.Disposition needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let clean_detail = detail.replace("\r", "").replace("\n", "")
+    check_verdict(board.rules.validate_disposition(disposition, reason_code, clean_detail))?
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.Disposition {
+        let exists = tx.query_opt<DispositionRow>(sql"SELECT message_id, recipient, disposition, reason_code, detail, job_id, created_at FROM coordination_dispositions WHERE message_id = $message_id AND recipient = $recipient LIMIT 1")?
+        match exists {
+            Option.Some(d) => board.model.Disposition { message_id: d.message_id.clone(), recipient: d.recipient.clone(), disposition: d.disposition.clone(), reason_code: d.reason_code.clone(), detail: d.detail.clone(), job_id: d.job_id.clone(), created_at: d.created_at.clone() },
+            Option.None => {
+                let m = tx.scalar_opt<i64>(sql"SELECT sequence FROM coordination_messages WHERE message_id = $message_id AND recipient = $recipient")?
+                if m is Option.None { fail board.model.Error.NotFound }
+                let _ = tx.exec(sql"INSERT INTO coordination_dispositions(message_id, recipient, disposition, reason_code, detail, job_id, created_at) VALUES($message_id, $recipient, $disposition, $reason_code, $clean_detail, $job_id, $at)")?
+                board.model.Disposition { message_id: message_id.clone(), recipient: recipient.clone(), disposition: disposition.clone(), reason_code: reason_code.clone(), detail: clean_detail, job_id: job_id.clone(), created_at: at.clone() }
+            },
+        }
+    })?
+}
+
+pub fn unresolved_asks(recipient: str, limit: i64, include_resolved: bool, before_sequence: i64) -> board.model.AsksReport needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let lim = board.rules.clamp_bus_limit(limit)
+    let rows = sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE recipient = ? AND class = 'mail' AND (? = 0 OR sequence < ?) ORDER BY sequence DESC LIMIT ?", [sql.text(recipient), sql.int(before_sequence), sql.int(before_sequence), sql.int(1000)])?
+    let asks_json = "["
+    let count: i64 = 0
+    let unresolved: i64 = 0
+    let next_before: i64 = 0
+    let kept: u64 = 0
+    let truncated = rows.len() >= 1000
+    for r in rows {
+        if board.rules.kind_class(r.kind) != "ASK" { continue }
+        let ack = sql.query_opt<AckRow>("SELECT message_id, recipient, status, note, acknowledged_at, job_id FROM coordination_acks WHERE message_id = ? AND recipient = ? LIMIT 1", [sql.text(r.message_id), sql.text(r.recipient)])?
+        let resolved = match ack {
+            Option.Some(a) => board.rules.ack_note_resolves(a.note),
+            Option.None => false,
+        }
+        if !include_resolved && resolved { continue }
+        count += 1
+        if !resolved { unresolved += 1 }
+        if kept < lim.to_u64() {
+            if kept > 0 { asks_json.push(",") }
+            asks_json.push("{\"sequence\":")
+            asks_json.push(std.text.show(r.sequence))
+            asks_json.push(",\"message_id\":")
+            asks_json.push(std.json.encode(r.message_id))
+            asks_json.push(",\"resolved\":")
+            asks_json.push(if resolved { "true" } else { "false" })
+            asks_json.push("}")
+            kept += 1
+        }
+        if next_before == 0 || r.sequence < next_before { next_before = r.sequence }
+    }
+    asks_json.push("]")
+    board.model.AsksReport { schema_version: "AGENT_COORDINATION_ASKS_V1", asks: asks_json, count: count, unresolved: unresolved, has_more: count.to_u64() > kept, next_before_sequence: next_before, history_truncated: truncated }
+}
+
+priv fn age_seconds(now: str, then: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    if now.is_empty() || then.is_empty() { return 0 }
+    let age = sql.scalar_opt<i64>("SELECT CAST((julianday(?) - julianday(?)) * 86400 AS INTEGER)", [sql.text(now), sql.text(then)])?
+    match age {
+        Option.Some(v) => if v < 0 { 0 } else { v },
+        Option.None => 0,
+    }
+}
+
+priv fn status_cutoff(now: str, seconds: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-' || ? || ' seconds')", [sql.text(now), sql.int(seconds)])?
+}
+
+priv fn freshness_json(recipient: str, now: str, stale_cutoff: str, heartbeat_cutoff: str) -> (str, bool) needs { sql.Db } fails { sql.Error } {
+    let consumer = sql.query_opt<NameCountRow>("SELECT recipient AS name, cursor AS n FROM coordination_consumers WHERE recipient = ?", [sql.text(recipient)])?
+    let registered = consumer is Option.Some(_)
+    let cursor: i64 = match consumer {
+        Option.Some(c) => c.n,
+        Option.None => 0,
+    }
+    let last_seen = match consumer {
+        Option.Some(_) => sql.scalar_opt<str>("SELECT updated_at FROM coordination_consumers WHERE recipient = ?", [sql.text(recipient)])? ?? "",
+        Option.None => "",
+    }
+    let pending = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE recipient = ? AND class = 'mail' AND sequence > ?", [sql.text(recipient), sql.int(cursor)])?
+    let unacked = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = ?", [sql.text(recipient)])?
+    let stale = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = ? AND m.created_at <= ?", [sql.text(recipient), sql.text(stale_cutoff)])?
+    let actionable = unacked - stale
+    let oldest = sql.scalar_opt<str>("SELECT MIN(m.created_at) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = ?", [sql.text(recipient)])? ?? ""
+    let age = age_seconds(now, oldest)?
+    let last_age = age_seconds(now, last_seen)?
+    let heartbeat_stale = registered && !last_seen.is_empty() && last_seen <= heartbeat_cutoff
+    let warnings: Vec<str> = []
+    let overdue = pending > board.model.LAG_WARN_ROWS
+    if overdue { warnings.push("consumer lag over 50") }
+    if heartbeat_stale { warnings.push("heartbeat stale") }
+    if !registered { warnings.push("recipient has never been seen consuming") }
+    let warn_json = "["
+    for i in 0..warnings.len() {
+        if i > 0 { warn_json.push(",") }
+        warn_json.push(std.json.encode(warnings[i]))
+    }
+    warn_json.push("]")
+    let stale_bool = if heartbeat_stale { "true" } else { "false" }
+    let reg_bool = if registered { "true" } else { "false" }
+    let text = "{\"recipient\":${std.json.encode(recipient)},\"consumer_registered\":${reg_bool},\"cursor\":${cursor},\"lag\":${pending},\"pending_after_cursor\":${pending},\"unacked\":${unacked},\"unacked_stale\":${stale},\"unacked_actionable\":${actionable},\"oldest_unacked_at\":${std.json.encode(oldest)},\"backlog_age_seconds\":${age},\"last_seen\":${std.json.encode(last_seen)},\"last_seen_age_seconds\":${last_age},\"stale\":${stale_bool},\"warnings\":${warn_json}}"
+    (text, heartbeat_stale || overdue)
+}
+
+pub fn status(recipient: str, now: str) -> board.model.BusStatus needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let scoped = !recipient.is_empty()
+    let total = if scoped {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE recipient = ? AND class = 'mail'", [sql.text(recipient)])?
+    } else {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE class = 'mail'", [])?
+    }
+    let unacked_count = if scoped {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = ?", [sql.text(recipient)])?
+    } else {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked", [])?
+    }
+    let stale_cutoff = status_cutoff(now, board.model.STALE_AFTER_SECONDS)?
+    let heartbeat_cutoff = status_cutoff(now, board.model.HEARTBEAT_STALE_SECONDS)?
+    let stale_count = if scoped {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = ? AND m.created_at <= ?", [sql.text(recipient), sql.text(stale_cutoff)])?
+    } else {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE m.created_at <= ?", [sql.text(stale_cutoff)])?
+    }
+    let actionable = unacked_count - stale_count
+    let latest = if scoped {
+        sql.scalar_opt<i64>("SELECT MAX(sequence) FROM coordination_messages WHERE recipient = ? AND class = 'mail'", [sql.text(recipient)])? ?? 0
+    } else {
+        sql.scalar_opt<i64>("SELECT MAX(sequence) FROM coordination_messages WHERE class = 'mail'", [])? ?? 0
+    }
+    let warnings: Vec<str> = []
+    if unacked_count > board.model.LAG_WARN_ROWS { warnings.push("unacked lag over 50") }
+
+    // by recipient unacked counts
+    let by_rec_rows = if scoped {
+        sql.query_as<NameCountRow>("SELECT recipient AS name, COUNT(*) AS n FROM coordination_unacked WHERE recipient = ? GROUP BY recipient ORDER BY recipient", [sql.text(recipient)])?
+    } else {
+        sql.query_as<NameCountRow>("SELECT recipient AS name, COUNT(*) AS n FROM coordination_unacked GROUP BY recipient ORDER BY recipient", [])?
+    }
+    let by_rec = "{"
+    for i in 0..by_rec_rows.len() {
+        if i > 0 { by_rec.push(",") }
+        by_rec.push(std.json.encode(by_rec_rows[i].name))
+        by_rec.push(":")
+        by_rec.push(std.text.show(by_rec_rows[i].n))
+    }
+    by_rec.push("}")
+
+    // dispositions counts
+    let disp_rows = if scoped {
+        sql.query_as<NameCountRow>("SELECT disposition AS name, COUNT(*) AS n FROM coordination_dispositions WHERE recipient = ? GROUP BY disposition ORDER BY disposition", [sql.text(recipient)])?
+    } else {
+        sql.query_as<NameCountRow>("SELECT disposition AS name, COUNT(*) AS n FROM coordination_dispositions GROUP BY disposition ORDER BY disposition", [])?
+    }
+    let disp_json = "{"
+    for i in 0..disp_rows.len() {
+        if i > 0 { disp_json.push(",") }
+        disp_json.push(std.json.encode(disp_rows[i].name))
+        disp_json.push(":")
+        disp_json.push(std.text.show(disp_rows[i].n))
+    }
+    disp_json.push("}")
+    let routed_to_owner = sql.scalar_opt<i64>("SELECT COUNT(*) FROM coordination_dispositions WHERE disposition = 'ROUTED'", [])? ?? 0
+    let consumed_by_router = sql.scalar_opt<i64>("SELECT COUNT(*) FROM coordination_dispositions WHERE disposition = 'CONSUMED'", [])? ?? 0
+    let pending_handoffs = if scoped {
+        sql.scalar_opt<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE u.recipient = ? AND m.kind = 'JOB_REQUEST'", [sql.text(recipient)])? ?? 0
+    } else {
+        sql.scalar_opt<i64>("SELECT COUNT(*) FROM coordination_unacked u JOIN coordination_messages m ON m.sequence = u.sequence AND m.recipient = u.recipient WHERE m.kind = 'JOB_REQUEST'", [])? ?? 0
+    }
+
+    // backlog classification counts
+    let acked_backlog = if scoped {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.recipient = ? AND m.class = 'mail'", [sql.text(recipient)])?
+    } else {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient WHERE m.class = 'mail'", [])?
+    }
+    let admitted = if scoped {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.recipient = ? AND m.class = 'mail' AND m.kind = 'JOB_REQUEST' AND d.disposition = 'CONSUMED' AND d.job_id != ''", [sql.text(recipient)])?
+    } else {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient LEFT JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.class = 'mail' AND m.kind = 'JOB_REQUEST' AND d.disposition = 'CONSUMED' AND d.job_id != ''", [])?
+    }
+    let declined = if scoped {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.recipient = ? AND m.class = 'mail' AND d.disposition IN ('IGNORED','REJECTED')", [sql.text(recipient)])?
+    } else {
+        sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages m LEFT JOIN coordination_acks a ON a.message_id = m.message_id AND a.recipient = m.recipient JOIN coordination_dispositions d ON d.message_id = m.message_id AND d.recipient = m.recipient WHERE a.message_id IS NULL AND m.class = 'mail' AND d.disposition IN ('IGNORED','REJECTED')", [])?
+    }
+    let unreviewed = total - acked_backlog - admitted - declined
+    if unreviewed < 0 { unreviewed = 0 }
+
+    // consumer freshness list (registered consumers, plus requested recipient if unregistered)
+    let consumers: Vec<str> = []
+    let seen: Vec<str> = []
+    let consumer_rows = if scoped {
+        sql.query_as<NameCountRow>("SELECT recipient AS name, cursor AS n FROM coordination_consumers WHERE recipient = ? ORDER BY recipient", [sql.text(recipient)])?
+    } else {
+        sql.query_as<NameCountRow>("SELECT recipient AS name, cursor AS n FROM coordination_consumers ORDER BY recipient", [])?
+    }
+    for c in consumer_rows {
+        let (fj, unhealthy) = freshness_json(c.name, now, stale_cutoff, heartbeat_cutoff)?
+        consumers.push(fj)
+        seen.push(c.name.clone())
+        if unhealthy { warnings.push("consumer ${c.name} freshness warning") }
+    }
+    if scoped && !vec_has_str(seen, recipient) {
+        let (fj, _u) = freshness_json(recipient, now, stale_cutoff, heartbeat_cutoff)?
+        consumers.push(fj)
+    }
+    let consumers_json = "["
+    for i in 0..consumers.len() {
+        if i > 0 { consumers_json.push(",") }
+        consumers_json.push(consumers[i])
+    }
+    consumers_json.push("]")
+
+    // per-recipient tracking (high-water math ignores reads/cursors)
+    let tracking_json = if scoped {
+        let acked_count = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks a JOIN coordination_messages m ON m.message_id = a.message_id AND m.recipient = a.recipient WHERE a.recipient = ?", [sql.text(recipient)])?
+        let max_acked = sql.scalar_opt<i64>("SELECT MAX(m.sequence) FROM coordination_acks a JOIN coordination_messages m ON m.message_id = a.message_id AND m.recipient = a.recipient WHERE a.recipient = ?", [sql.text(recipient)])? ?? 0
+        let below = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked u WHERE u.recipient = ? AND u.sequence < ?", [sql.text(recipient), sql.int(max_acked)])?
+        let last_ack = sql.scalar_opt<str>("SELECT MAX(acknowledged_at) FROM coordination_acks WHERE recipient = ?", [sql.text(recipient)])? ?? ""
+        let last_sent = sql.scalar_opt<i64>("SELECT MAX(sequence) FROM coordination_messages WHERE recipient = ? AND class = 'mail'", [sql.text(recipient)])? ?? 0
+        let has_cursor = sql.scalar_opt<i64>("SELECT 1 FROM coordination_consumers WHERE recipient = ?", [sql.text(recipient)])?
+        let read_tracking = if has_cursor is Option.Some(_) { "CURSOR" } else { "NONE" }
+        "{\"recipient\":${std.json.encode(recipient)},\"acked_count\":${acked_count},\"max_acked_sequence\":${max_acked},\"unacked_below_high_water\":${below},\"last_ack_at\":${std.json.encode(last_ack)},\"last_sent_sequence\":${last_sent},\"read_tracking\":${std.json.encode(read_tracking)},\"watcher_poll_at\":\"\",\"watcher_wake_at\":\"\"}"
+    } else {
+        "null"
+    }
+
+    let healthy = warnings.len() == 0
+    let warn_json = "["
+    for i in 0..warnings.len() {
+        if i > 0 { warn_json.push(",") }
+        warn_json.push(std.json.encode(warnings[i]))
+    }
+    warn_json.push("]")
+    let encoded_now = std.json.encode(now)
+    let healthy_text = if healthy { "true" } else { "false" }
+    let body = "{\"schema_version\":\"AGENT_COORDINATION_STATUS_V1\",\"total\":${total},\"unacked\":${unacked_count},\"stale\":${stale_count},\"actionable\":${actionable},\"by_recipient\":${by_rec},\"backlog\":{\"classification\":\"consumer_disposition_v2\",\"counts\":{\"acknowledged\":${acked_backlog},\"admitted_requests\":${admitted},\"consumer_declined\":${declined},\"unreviewed\":${unreviewed}}},\"routing\":{\"routed_to_owner\":${routed_to_owner},\"consumed_by_router\":${consumed_by_router},\"pending_handoffs\":${pending_handoffs}},\"dispositions\":${disp_json},\"consumers\":${consumers_json},\"consumer_freshness\":${consumers_json},\"recipient_tracking\":${tracking_json},\"latest_sequence\":${latest},\"now\":${encoded_now},\"healthy\":${healthy_text},\"warnings\":${warn_json}}"
+    board.model.BusStatus { schema_version: "AGENT_COORDINATION_STATUS_V1", latest_sequence: latest, total: total, unacked: unacked_count, healthy: healthy, warnings: warnings, body: body }
+}
+
+priv fn nonempty_object_json(text: str) -> bool {
+    try {
+        let doc = std.json.Doc.parse(text)?
+        let root = doc.root()
+        root.kind() == std.json.Kind.Object && root.len() > 0
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn merge_object_json(old_text: str, new_text: str) -> str {
+    let old = old_text.trim()
+    let add = new_text.trim()
+    if old.is_empty() || old == "{}" { return add.clone() }
+    if old.len() >= 1 && add.len() >= 1 && old.byte(old.len() - 1) == 125u8 && add.byte(0) == 123u8 {
+        let out = old[0..old.len() - 1].clone()
+        out.push(",")
+        out.push(add[1..add.len()])
+        return out
+    }
+    add.clone()
+}
+
+pub fn claim_delivery(message_id: str, recipient: str, provider: str, route: str, ttl_seconds: i64, now: str) -> board.model.Delivery needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if provider.trim().is_empty() || route.trim().is_empty() || ttl_seconds <= 0 { fail invalid_input("provider, route and positive ttl required") }
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.Delivery {
+        let terminal = tx.scalar_opt<i64>(sql"SELECT 1 FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND stage IN ('ACKED','FAILED_FINAL') LIMIT 1")?
+        if terminal is Option.Some(_) { fail board.model.Error.Conflict { code: "DELIVERY_TERMINAL" } }
+        let live = tx.query_opt<DeliveryRow>(sql"SELECT message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient ORDER BY attempt DESC LIMIT 1")?
+        match live {
+            Option.Some(d) => {
+                if d.stage == "UNKNOWN" {
+                    fail board.model.Error.Conflict { code: "DELIVERY_UNKNOWN" }
+                }
+                if d.stage != "FAILED_RETRYABLE" && d.claimed_until > now {
+                    fail board.model.Error.Conflict { code: "DELIVERY_CLAIMED" }
+                }
+                let attempt = d.attempt + 1
+                let token_src = "${message_id}:${recipient}:${attempt}:${now}"
+                let token = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token_src).view_of()))
+                let until = tx.scalar<str>(sql"SELECT replace(datetime($now, '+' || $ttl_seconds || ' seconds'), ' ', 'T') || 'Z'")?
+                let _ = tx.exec(sql"INSERT INTO coordination_deliveries(message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at) VALUES($message_id, $recipient, $attempt, $provider, $route, 'CLAIMED', $token, $until, '{}', '', 0, $now)")?
+                board.model.Delivery { message_id: message_id.clone(), recipient: recipient.clone(), attempt: attempt, provider: provider.clone(), route: route.clone(), stage: "CLAIMED", claim_token: token, claimed_until: until, evidence_json: "{}", assignment_id: "", assignment_epoch: 0, created_at: now.clone() }
+            },
+            Option.None => {
+                let m = tx.scalar_opt<i64>(sql"SELECT sequence FROM coordination_messages WHERE message_id = $message_id AND recipient = $recipient")?
+                if m is Option.None { fail board.model.Error.NotFound }
+                let token_src = "${message_id}:${recipient}:1:${now}"
+                let token = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token_src).view_of()))
+                let until = tx.scalar<str>(sql"SELECT replace(datetime($now, '+' || $ttl_seconds || ' seconds'), ' ', 'T') || 'Z'")?
+                let _ = tx.exec(sql"INSERT INTO coordination_deliveries(message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at) VALUES($message_id, $recipient, 1, $provider, $route, 'CLAIMED', $token, $until, '{}', '', 0, $now)")?
+                board.model.Delivery { message_id: message_id.clone(), recipient: recipient.clone(), attempt: 1, provider: provider.clone(), route: route.clone(), stage: "CLAIMED", claim_token: token, claimed_until: until, evidence_json: "{}", assignment_id: "", assignment_epoch: 0, created_at: now.clone() }
+            },
+        }
+    })?
+}
+
+pub fn record_delivery(message_id: str, recipient: str, attempt: i64, claim_token: str, stage: str, evidence_json: str, now: str) -> board.model.Delivery needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let allowed = stage == "BRIDGE_RECEIVED" || stage == "NATIVE_SENT" || stage == "PASTED" || stage == "QUEUED" || stage == "ACCEPTED" || stage == "TURN_STARTED" || stage == "ACKED" || stage == "UNKNOWN" || stage == "FAILED_RETRYABLE" || stage == "FAILED_FINAL"
+    if !allowed || claim_token.is_empty() || !nonempty_object_json(evidence_json) { fail invalid_input("invalid delivery stage, token or evidence") }
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.Delivery {
+        let row = tx.query_opt<DeliveryRow>(sql"SELECT message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND attempt = $attempt LIMIT 1")?
+        let d = match row {
+            Option.Some(x) => x,
+            Option.None => fail board.model.Error.NotFound,
+        }
+        if d.claim_token != claim_token { fail board.model.Error.Forbidden }
+        if d.stage == "ACKED" || d.stage == "FAILED_FINAL" { fail board.model.Error.Conflict { code: "DELIVERY_TERMINAL" } }
+        if stage == "ACKED" || stage == "FAILED_FINAL" {
+            let other = if stage == "ACKED" { "FAILED_FINAL" } else { "ACKED" }
+            let conflict = tx.scalar_opt<i64>(sql"SELECT 1 FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND attempt != $attempt AND stage = $other LIMIT 1")?
+            if conflict is Option.Some(_) { fail board.model.Error.Conflict { code: "DELIVERY_FINAL_CONFLICT" } }
+        }
+        let merged_evidence = merge_object_json(d.evidence_json, evidence_json)
+        let _ = tx.exec(sql"UPDATE coordination_deliveries SET stage = $stage, evidence_json = $merged_evidence WHERE message_id = $message_id AND recipient = $recipient AND attempt = $attempt")?
+        board.model.Delivery { message_id: d.message_id.clone(), recipient: d.recipient.clone(), attempt: d.attempt, provider: d.provider.clone(), route: d.route.clone(), stage: stage.clone(), claim_token: d.claim_token.clone(), claimed_until: d.claimed_until.clone(), evidence_json: merged_evidence.clone(), assignment_id: d.assignment_id.clone(), assignment_epoch: d.assignment_epoch, created_at: d.created_at.clone() }
+    })?
+}
+
+pub fn list_deliveries(message_id: str, recipient: str) -> Vec<board.model.Delivery> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let rows = if recipient.is_empty() {
+        sql.query_as<DeliveryRow>("SELECT message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at FROM coordination_deliveries WHERE message_id = ? ORDER BY attempt, recipient", [sql.text(message_id)])?
+    } else {
+        sql.query_as<DeliveryRow>("SELECT message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at FROM coordination_deliveries WHERE message_id = ? AND recipient = ? ORDER BY attempt, recipient", [sql.text(message_id), sql.text(recipient)])?
+    }
+    let out: Vec<board.model.Delivery> = []
+    for d in rows {
+        out.push(board.model.Delivery { message_id: d.message_id.clone(), recipient: d.recipient.clone(), attempt: d.attempt, provider: d.provider.clone(), route: d.route.clone(), stage: d.stage.clone(), claim_token: d.claim_token.clone(), claimed_until: d.claimed_until.clone(), evidence_json: d.evidence_json.clone(), assignment_id: d.assignment_id.clone(), assignment_epoch: d.assignment_epoch, created_at: d.created_at.clone() })
+    }
+    out
+}
+
+pub fn workflow_checkpoint_put(req: board.model.CheckpointWrite, at: str) -> board.model.Checkpoint needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let campaign = req.campaign.clone()
+    let actor = req.actor.clone()
+    let body = req.body.clone()
+    let req_prev_digest = req.prev_digest.clone()
+    let cp_sender = setting_or("bus_checkpoint_sender", "checkpoint")?
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.Checkpoint {
+        let latest = tx.query_opt<CheckpointRow>(sql"SELECT campaign, revision, actor, body, prev_digest, digest, message_sequence, created_at FROM bus_checkpoints WHERE campaign = $campaign ORDER BY revision DESC LIMIT 1")?
+        let latest_rev: i64 = 0
+        let latest_digest = ""
+        let latest_body = ""
+        let latest_sequence: i64 = 0
+        let latest_created = ""
+        match latest {
+            Option.Some(c) => {
+                latest_rev = c.revision
+                latest_digest = c.digest.clone()
+                latest_body = c.body.clone()
+                latest_sequence = c.message_sequence
+                latest_created = c.created_at.clone()
+            },
+            Option.None => {},
+        }
+        if latest_rev > 0 && req.expected_revision == 0 && latest_body == req.body {
+            board.model.Checkpoint { campaign: req.campaign.clone(), actor: req.actor.clone(), revision: latest_rev, body: req.body.clone(), prev_digest: req.prev_digest.clone(), digest: latest_digest, message_sequence: latest_sequence, created_at: latest_created }
+        } else {
+            if latest_rev > 0 && req.expected_revision != latest_rev {
+                fail board.model.Error.RevisionConflict { expected: req.expected_revision, actual: latest_rev }
+            }
+            check_verdict(board.rules.validate_checkpoint_write(req, latest_rev, latest_digest))?
+            let revision = latest_rev + 1
+            let digest = if req.digest.is_empty() { board.rules.checkpoint_digest(req.prev_digest, req.campaign, req.actor, revision, req.body)? } else { req.digest.clone() }
+            let evidence = "[{\"digest\":\"${digest}\",\"prev_digest\":\"${req_prev_digest}\",\"revision\":${revision}}]"
+            let key_src = "${campaign}:${revision}"
+            let key_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key_src).view_of()))
+            let cp_key = "${cp_sender}-${key_hash}"
+            let cp_recipient = actor.clone()
+            let cp_kind = "CHECKPOINT"
+            let bus_digest = board.rules.message_sha256(cp_key, cp_sender, cp_recipient, campaign, cp_kind, body, evidence)?
+            let key_text = "${cp_sender}\n${cp_key}\n${at}"
+            let id_hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key_text).view_of()))
+            let message_id = "msg-${id_hash[0..20]}"
+            let inserted = tx.returning_one<SeqRow>(sql"INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class) VALUES($message_id, $cp_key, $cp_sender, $cp_recipient, $campaign, $cp_kind, $body, $evidence, $bus_digest, $at, 'mail') RETURNING sequence")?
+            let cp_note = "Workflow checkpoint persisted; no consumer action required."
+            let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($message_id, $cp_recipient, 'ACKNOWLEDGED', $cp_note, $at, '')")?
+            let message_sequence = inserted.sequence
+            let _ = tx.exec(sql"INSERT INTO bus_checkpoints(campaign, revision, actor, body, prev_digest, digest, message_sequence, created_at) VALUES($campaign, $revision, $actor, $body, $req_prev_digest, $digest, $message_sequence, $at)")?
+            board.model.Checkpoint { campaign: req.campaign.clone(), actor: req.actor.clone(), revision: revision, body: req.body.clone(), prev_digest: req.prev_digest.clone(), digest: digest, message_sequence: message_sequence, created_at: at.clone() }
+        }
+    })?
+}
+
+pub fn workflow_checkpoint_get(campaign: str) -> board.model.Checkpoint needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let row = sql.query_opt<CheckpointRow>("SELECT campaign, revision, actor, body, prev_digest, digest, message_sequence, created_at FROM bus_checkpoints WHERE campaign = ? ORDER BY revision DESC LIMIT 1", [sql.text(campaign)])?
+    match row {
+        Option.Some(c) => board.model.Checkpoint { campaign: c.campaign.clone(), actor: c.actor.clone(), revision: c.revision, body: c.body.clone(), prev_digest: c.prev_digest.clone(), digest: c.digest.clone(), message_sequence: c.message_sequence, created_at: c.created_at.clone() },
+        Option.None => fail board.model.Error.NotFound,
+    }
+}
+
+pub fn workflow_checkpoint_list(after_campaign: str, limit: i64) -> board.model.Page<board.model.Checkpoint> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let lim = board.rules.clamp_bus_limit(limit)
+    let rows = sql.query_as<CheckpointRow>("SELECT c.campaign, c.revision, c.actor, c.body, c.prev_digest, c.digest, c.message_sequence, c.created_at FROM bus_checkpoints c WHERE c.revision = (SELECT MAX(b.revision) FROM bus_checkpoints b WHERE b.campaign = c.campaign) AND (? = '' OR c.campaign > ?) ORDER BY c.campaign LIMIT ?", [sql.text(after_campaign), sql.text(after_campaign), sql.int(lim + 1)])?
+    let has_more = rows.len() > lim.to_u64()
+    let items: Vec<board.model.Checkpoint> = []
+    let n: u64 = 0
+    let next: i64 = 0
+    for c in rows {
+        if n >= lim.to_u64() { continue }
+        n += 1
+        next += 1
+        items.push(board.model.Checkpoint { campaign: c.campaign.clone(), actor: c.actor.clone(), revision: c.revision, body: c.body.clone(), prev_digest: c.prev_digest.clone(), digest: c.digest.clone(), message_sequence: c.message_sequence, created_at: c.created_at.clone() })
+    }
+    board.model.Page { items: items, next_cursor: next, has_more: has_more }
+}
+
+pub fn get_message(sequence: i64) -> board.model.BusMessage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    match fetch_message_seq(sequence)? {
+        Option.Some(m) => m,
+        Option.None => fail board.model.Error.NotFound,
+    }
+}
+
+pub fn recent(limit: i64, sender: str) -> Vec<board.model.BusMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let lim = board.rules.clamp_bus_limit(limit)
+    let rows = if sender.is_empty() {
+        sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages ORDER BY sequence DESC LIMIT ?", [sql.int(lim)])?
+    } else {
+        sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE sender = ? ORDER BY sequence DESC LIMIT ?", [sql.text(sender), sql.int(lim)])?
+    }
+    let out: Vec<board.model.BusMessage> = []
+    for r in rows { out.push(message_from_row(r)?) }
+    out
+}
+
+pub fn unacked(recipient: str) -> Vec<board.model.BusMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let ids = sql.query_as<SeqRow>("SELECT sequence FROM coordination_unacked WHERE recipient = ? ORDER BY sequence LIMIT 100", [sql.text(recipient)])?
+    let out: Vec<board.model.BusMessage> = []
+    for id in ids {
+        match fetch_message_seq(id.sequence)? {
+            Option.Some(m) => out.push(m),
+            Option.None => {},
+        }
+    }
+    out
+}
+
+pub fn counts(recipient: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let total = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE recipient = ? AND class = 'mail'", [sql.text(recipient)])?
+    let pending = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = ?", [sql.text(recipient)])?
+    let encoded_recipient = std.json.encode(recipient)
+    "{\"recipient\":${encoded_recipient},\"total\":${total},\"unacked\":${pending}}"
+}
+
+priv fn fts_rows(q: str, lower_sequence: i64, upper_sequence: i64, limit: i64) -> Vec<board.model.BusMessage> needs { sql.Db } fails { sql.Error, board.model.Error } {
+    let ids = try {
+        sql.query_as<SeqRow>("SELECT rowid AS sequence FROM bus_messages_fts WHERE bus_messages_fts MATCH ? AND rowid >= ? AND rowid < ? ORDER BY rowid DESC LIMIT ?", [sql.text(q), sql.int(lower_sequence), sql.int(upper_sequence), sql.int(limit)])?
+    } catch {
+        _ => Vec.new<SeqRow>(),
+    }
+    let out: Vec<board.model.BusMessage> = []
+    for id in ids {
+        match fetch_message_seq(id.sequence)? {
+            Option.Some(m) => out.push(m),
+            Option.None => {},
+        }
+    }
+    out
+}
+
+pub fn search_summaries_page(q: str, before_sequence: i64, limit: i64) -> board.model.Page<board.model.BusMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if q.trim().is_empty() { fail invalid_input("search text required") }
+    let lim = board.rules.clamp_bus_limit(limit)
+    let max_sequence = sql.scalar_opt<i64>("SELECT sequence FROM coordination_messages ORDER BY sequence DESC LIMIT 1", [])? ?? 0
+    let upper = if before_sequence > 0 { before_sequence } else { max_sequence + 1 }
+    let lower = if upper > 10000 { upper - 10000 } else { 0 }
+    let hits = fts_rows(q, lower, upper, lim + 1)?
+    let rows = if hits.len() > 0 {
+        hits
+    } else {
+        let found = sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE instr(summary, ?) > 0 AND sequence >= ? AND sequence < ? ORDER BY sequence DESC LIMIT ?", [sql.text(q), sql.int(lower), sql.int(upper), sql.int(lim + 1)])?
+        let out: Vec<board.model.BusMessage> = []
+        for r in found { out.push(message_from_row(r)?) }
+        out
+    }
+    let truncated = rows.len() > lim.to_u64()
+    if truncated { rows.truncate(lim.to_u64()) }
+    let next: i64 = 0
+    for m in rows {
+        next = m.sequence
+    }
+    let more_windows = if lower > 0 {
+        sql.scalar_opt<i64>("SELECT 1 FROM coordination_messages WHERE sequence < ? LIMIT 1", [sql.int(lower)])?.is_some()
+    } else {
+        false
+    }
+    if !truncated && more_windows { next = lower }
+    board.model.Page { items: rows, next_cursor: next, has_more: truncated || more_windows }
+}
+
+pub fn search_summaries(q: str, limit: i64) -> Vec<board.model.BusMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let page = search_summaries_page(q, 0, limit)?
+    page.items
+}
+
+pub fn bus_view(query: board.model.BusViewQuery) -> Vec<board.model.BusMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let lim = board.rules.clamp_bus_limit(query.limit)
+    let wanted: Vec<i64> = []
+    if !query.thread.is_empty() {
+        let parsed_sequence: Option<i64> = try {
+            Option.Some(std.text.parse_i64(query.thread)?)
+        } catch {
+            _ => Option.None,
+        }
+        let sequence = parsed_sequence ?? 0
+        let thread_rows = try {
+            thread(query.thread, sequence)?
+        } catch {
+            _ => Vec.new<board.model.BusMessage>(),
+        }
+        for m in thread_rows { wanted.push(m.sequence) }
+    }
+    let scan_limit = if query.thread.is_empty() { lim } else { 10000 }
+    let rows = sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE (? = '' OR sender = ?) AND (? = '' OR recipient = ?) AND (? = '' OR kind = ?) AND (? = '' OR class = ?) AND (? = 0 OR sequence < ?) ORDER BY sequence DESC LIMIT ?", [sql.text(query.sender), sql.text(query.sender), sql.text(query.recipient), sql.text(query.recipient), sql.text(query.kind), sql.text(query.kind), sql.text(query.msg_class), sql.text(query.msg_class), sql.int(query.before_sequence), sql.int(query.before_sequence), sql.int(scan_limit)])?
+    let out: Vec<board.model.BusMessage> = []
+    for r in rows {
+        if !query.thread.is_empty() && !vec_has_i64(wanted, r.sequence) { continue }
+        if out.len() >= lim.to_u64() { break }
+        out.push(message_from_row(r)?)
+    }
+    out
+}
+
+priv fn decision_choice_in_evidence(evidence_json: str) -> i64 {
+    try {
+        let doc = std.json.Doc.parse(evidence_json)?
+        let root = doc.root()
+        let result: i64 = 0
+        if root.kind() == std.json.Kind.Array && root.len() > 0 {
+            if root.at(0) is Option.Some(obj) {
+                match obj.get("choice") {
+                    Option.Some(v) => { result = v.as_i64() ?? 0 },
+                    Option.None => {},
+                }
+            }
+        }
+        result
+    } catch {
+        _ => 0,
+    }
+}
+
+priv fn reply_to_in_evidence(evidence_json: str) -> i64 {
+    let found = try {
+        let doc = std.json.Doc.parse(evidence_json)?
+        let root = doc.root()
+        let result: i64 = 0
+        if root.kind() == std.json.Kind.Array {
+            for i in 0..root.len() {
+                if root.at(i) is Option.Some(obj) {
+                    match obj.get("reply_to") {
+                        Option.Some(v) => { result = v.as_i64() ?? result },
+                        Option.None => {
+                            match obj.get("value") {
+                                Option.Some(value) => {
+                                    match value.get("reply_to") {
+                                        Option.Some(v) => { result = v.as_i64() ?? result },
+                                        Option.None => {},
+                                    }
+                                },
+                                Option.None => {},
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        result
+    } catch {
+        _ => 0,
+    }
+    found
+}
+
+priv fn summary_reply_to(summary: str) -> i64 {
+    if !summary.starts_with("reply_to:") { return 0 }
+    let i: u64 = 9
+    while i < summary.len() && summary.byte(i) == 32u8 { i += 1 }
+    let n: i64 = 0
+    let digits = false
+    while i < summary.len() && ascii_digit(summary.byte(i)) {
+        n = n * 10 + (summary.byte(i) - 48u8).to_i64()
+        digits = true
+        i += 1
+    }
+    if digits { n } else { 0 }
+}
+
+pub fn thread(message_id: str, sequence: i64) -> Vec<board.model.BusMessage> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let start = if sequence > 0 {
+        match fetch_message_seq(sequence)? { Option.Some(m) => m, Option.None => fail board.model.Error.NotFound }
+    } else {
+        match fetch_message_id(message_id)? { Option.Some(m) => m, Option.None => fail board.model.Error.NotFound }
+    }
+    let children: Map<i64, Vec<i64>> = Map.new()
+    let scan_offset: u64 = 0
+    while true {
+        let q = "SELECT ${BUS_COLS} FROM coordination_messages WHERE instr(summary, 'reply_to:') > 0 OR instr(evidence_json, 'reply_to') > 0 ORDER BY sequence ASC LIMIT 10000 OFFSET ${scan_offset}"
+        let rows = sql.query_as<BusMessageRow>(q, [])?
+        if rows.len() == 0 { break }
+        for r in rows {
+            let parent = reply_to_in_evidence(r.evidence_json)
+            let cited = summary_reply_to(r.summary)
+            for link in [parent, cited] {
+                if link <= 0 { continue }
+                match children.lookup(link) {
+                    Option.Some(existing) => {
+                        existing.push(r.sequence)
+                        children.insert(link, existing)
+                    },
+                    Option.None => { children.insert(link, [r.sequence]) },
+                }
+            }
+        }
+        scan_offset += rows.len()
+        if rows.len() < 10000 { break }
+    }
+    let seen: Vec<i64> = [start.sequence]
+    let frontier: Vec<i64> = [start.sequence]
+    let related: Vec<board.model.BusMessage> = [start]
+    while frontier.len() > 0 && related.len() < 100 {
+        let current = try {
+            frontier.pop()?
+        } catch {
+            _ => 0,
+        }
+        let current_msg = fetch_message_seq(current)?
+        if current_msg is Option.Some(cm) {
+            let parent = reply_to_in_evidence(cm.evidence_json)
+            let cited = summary_reply_to(cm.summary)
+            for link in [parent, cited] {
+                if link > 0 && !vec_has_i64(seen, link) {
+                    seen.push(link)
+                    frontier.push(link)
+                    match fetch_message_seq(link)? {
+                        Option.Some(m) => related.push(m),
+                        Option.None => {},
+                    }
+                }
+            }
+        }
+        match children.lookup(current) {
+            Option.Some(ids) => {
+                for child in ids {
+                    if vec_has_i64(seen, child) { continue }
+                    seen.push(child)
+                    frontier.push(child)
+                    match fetch_message_seq(child)? {
+                        Option.Some(m) => related.push(m),
+                        Option.None => {},
+                    }
+                    if related.len() >= 100 { break }
+                }
+            },
+            Option.None => {},
+        }
+    }
+    related.sort_by { (a: board.model.BusMessage, b: board.model.BusMessage) -> std.Ordering => a.sequence.cmp(b.sequence) }
+    if related.len() > 100 { related.truncate(100) }
+    related
+}
+
+pub fn stats(days: i64, now_unix: i64) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if days < 1 { fail invalid_input("days must be positive") }
+    let cutoff_unix = now_unix - days * 86400
+    let cutoff = sql.scalar<str>("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?, 'unixepoch')", [sql.int(cutoff_unix)])?
+    let total = sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE created_at >= ?", [sql.text(cutoff)])?
+    let senders = sql.scalar<i64>("SELECT COUNT(DISTINCT sender) FROM coordination_messages WHERE created_at >= ?", [sql.text(cutoff)])?
+    let recipients = sql.scalar<i64>("SELECT COUNT(DISTINCT recipient) FROM coordination_messages WHERE created_at >= ?", [sql.text(cutoff)])?
+    "{\"schema_version\":\"BUS_STATS_V1\",\"days\":${days},\"messages\":${total},\"senders\":${senders},\"recipients\":${recipients}}"
+}
+
+pub fn wake_after(recipient: str, after_sequence: i64, limit: i64) -> board.model.ReadPage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let lim = if limit < 1 { 1 } else if limit > 50 { 50 } else { limit }
+    let ids = sql.query_as<SeqRow>("SELECT sequence FROM coordination_unacked WHERE recipient = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?", [sql.text(recipient), sql.int(after_sequence), sql.int(lim + 1)])?
+    let rows: Vec<BusMessageRow> = []
+    for id in ids {
+        let one = sql.query_opt<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE sequence = ? LIMIT 1", [sql.int(id.sequence)])?
+        if one is Option.Some(r) { rows.push(r) }
+    }
+    page_from_rows(mut rows, lim, after_sequence, false)?
+}
+
+pub fn archive_before(before: str, out_dir: str) -> u64 needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if before.trim().is_empty() || out_dir.trim().is_empty() { fail invalid_input("before and output directory required") }
+    let rows = sql.query_as<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE created_at < ? AND summary != '' AND message_id IN (SELECT message_id FROM coordination_acks) ORDER BY sequence", [sql.text(before)])?
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => fail invalid_input("cannot create archive directory") }
+    let written: u64 = 0
+    let archived_sequences: Vec<i64> = []
+    let months: Vec<str> = []
+    let contents: Vec<str> = []
+    for r in rows {
+        let body = sql.scalar_opt<str>("SELECT body FROM bus_bodies WHERE sequence = ?", [sql.int(r.sequence)])? ?? ""
+        let ack = sql.query_opt<AckRow>("SELECT message_id, recipient, status, note, acknowledged_at, job_id FROM coordination_acks WHERE message_id = ? AND recipient = ? LIMIT 1", [sql.text(r.message_id), sql.text(r.recipient)])?
+        if ack is Option.None { continue }
+        let ack_note = match ack { Option.Some(a) => a.note.clone(), Option.None => "" }
+        let ack_at = match ack { Option.Some(a) => a.acknowledged_at.clone(), Option.None => "" }
+        let rec = ArchiveRow {
+            sequence: r.sequence, message_id: r.message_id.clone(), idempotency_key: r.idempotency_key.clone(), sender: r.sender.clone(),
+            recipient: r.recipient.clone(), task_id: r.task_id.clone(), kind: r.kind.clone(), summary: r.summary.clone(), evidence_json: r.evidence_json.clone(),
+            message_sha256: r.message_sha256.clone(), created_at: r.created_at.clone(), msg_class: r.msg_class.clone(), from_addr: r.from_addr.clone(),
+            to_addr: r.to_addr.clone(), via: r.via.clone(), outcome: r.outcome.clone(), session: r.session.clone(), body: body,
+            ack_note: ack_note, acknowledged_at: ack_at,
+        }
+        let line = std.json.encode(rec)
+        let month = if r.created_at.len() >= 7 { r.created_at[0..7].clone() } else { "unknown" }
+        let month_index = months.len()
+        let month_found = false
+        for i in 0..months.len() {
+            if months[i] == month {
+                month_index = i
+                month_found = true
+            }
+        }
+        if !month_found {
+            months.push(month.clone())
+            contents.push("")
+        }
+        contents[month_index].push(line)
+        contents[month_index].push("\n")
+        archived_sequences.push(r.sequence)
+        written += 1
+    }
+    for i in 0..months.len() {
+        let path = "${out_dir}/bus-${months[i]}.jsonl"
+        let old = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            _ => "",
+        }
+        let content = old
+        content.push(contents[i])
+        let f = try {
+            std.sys.AtomicFile.create(path, 0o600)?
+        } catch {
+            std.sys.IoError { .. } => fail invalid_input("cannot create monthly archive"),
+        }
+        let wrote = try {
+            f.write_all(std.bytes.of_str(content).view_of())?
+            true
+        } catch {
+            _ => false,
+        }
+        if !wrote {
+            f.abort()
+            fail invalid_input("cannot write monthly archive")
+        }
+        try {
+            f.commit_durable(std.os.SyncMode.Stable)?
+        } catch {
+            std.sys.IoError { .. } => fail invalid_input("cannot commit monthly archive"),
+        }
+    }
+    if archived_sequences.len() > 0 {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            for seq in archived_sequences {
+                let _ = tx.exec(sql"UPDATE coordination_messages SET summary = '', evidence_json = '[]' WHERE rowid = $seq")?
+                let changed = tx.scalar_opt<i64>(sql"SELECT 1 FROM bus_bodies WHERE sequence = $seq")?
+                if changed is Option.Some(_) {
+                    let _ = tx.exec(sql"UPDATE bus_bodies SET body = '' WHERE rowid = $seq")?
+                }
+            }
+        })?
+    }
+    written
+}

@@ -1,308 +1,322 @@
-# board-core: a message board core in Blood
+# blood-board
 
-A small message board core in Blood: append with idempotency, cursor reads in both directions,
-first-wins acknowledgements, reply links, and deterministic replay from an event log. The core is
-pure. It takes the time as an argument and does no I/O. Adapters sit outside it.
+**One Blood binary and one SQLite file for a durable agent message bus and a msgboard-compatible message board.**
 
-The repository is a set of files, not a service: there is no network API, database server or
-background process. Persistence is chosen by the caller. This folder ships a JSON-lines file store
-in Blood.
+[![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-blue)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+[![tests: 150](https://img.shields.io/badge/tests-150-brightgreen)](#conformance-and-tests)
+[![release](https://img.shields.io/github/v/release/chimera-defi/blood-board)](https://github.com/chimera-defi/blood-board/releases)
 
-Everything here uses synthetic names (alice, bob, carol). The folder has no dependencies, no network
-calls and no paths outside itself. Copying this folder alone into an empty directory checks and
-tests.
+`blood-board` provides a drop-in message bus (`coordination_*` tables, CLI and MCP stdio tools)
+and a msgboard-compatible message board (HTTP API, dashboard, channels, threads, tasks, files,
+search) on Blood's own `sql`, `sql.sqlite` and `bsqlite` packages. No Python, no C shim, no FFI,
+no second database server. WAL, `synchronous=FULL`, foreign keys, migrations and backups are
+handled in Blood.
 
-## Demo: two agents on the file store
+## Contents
 
-`src/demo.blood` is the lead example. Alice sends to Bob, retries after a lost response, hits a
-conflict, and Bob reads from a cursor and acknowledges. The demo then restarts from the log file,
-replays it, and shows Bob's pending view beside his history.
+- [Screenshots and terminal output](#screenshots-and-terminal-output)
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Feature comparison](#feature-comparison)
+- [Benchmark](#benchmark)
+- [Architecture](#architecture)
+- [Storage and behaviour](#storage-and-behaviour)
+- [CLI](#cli)
+- [HTTP routes](#http-routes)
+- [Conformance and tests](#conformance-and-tests)
+- [Load gate](#load-gate)
+- [License](#license)
 
-The log file is the only state. Every operation reloads it, decides, and rewrites it through
-`std.sys.Fs.write_durable` when a new event is accepted. The demo starts by writing an empty file,
-so it can be rerun.
+## Screenshots and terminal output
 
-```sh
-blood build board.main -o board-demo
-./board-demo
-```
+Real screenshots of the running dashboard (Bus, Channels, Messages and Threads views), with
+synthetic demo messages, at desktop and phone widths in light and dark colour schemes:
 
-Real output from this checkout with Blood 0.0.26 (`./board-demo` accepts an optional log path, shown
-here with a relative path, `./board-demo board-demo.jsonl`):
+| Light | Dark |
+|---|---|
+| ![Dashboard at 1280 px, light](assets/dashboard-1280-light.png) | ![Dashboard at 1280 px, dark](assets/dashboard-1280-dark.png) |
+| ![Dashboard at 390 px, light](assets/dashboard-390-light.png) | ![Dashboard at 390 px, dark](assets/dashboard-390-dark.png) |
 
-```
-send a1 alice->bob        1:false:100
-log events after send     1
-retry a1 (lost response)  1:true:100
-log events after retry    1
-conflict a1 (new body)    IDEMPOTENCY_CONFLICT
-log events after conflict 1
-bob reads from cursor 0   1 | next=1
-bob reads from cursor 1    | next=1
-recipient bob acks 1      103:false
-log events after ack      2
-restart: reload log file
-bob pending view           | next=0
-bob history (include)     1* | next=1
-restart equals replay     true
-```
+Real terminal output from the quick start:
 
-What the lines show:
+![Terminal output of the quick start](assets/terminal.svg)
 
-- The first send is `sequence:duplicate:at`, creating event 1.
-- The retry returns the original sequence and time with `duplicate=true`; the log still has one
-  event.
-- Changing the body under the same `(sender, key)` is `IDEMPOTENCY_CONFLICT`; the log is unchanged.
-- `bob reads from cursor 0` is Bob's pending view: message 1, `next=1`. Reading from cursor 1 is
-  empty and keeps the cursor.
-- Only the recipient may ACK. The ACK records event 2. Reads never acknowledge.
-- After restart the log file is loaded and replayed. Bob's pending view hides acknowledged messages;
-  his history (`include_acked=true`) shows `1*`. The replayed board equals the reloaded board.
+## Requirements
 
-## Clean setup of Blood 0.0.26 from the public release
+Tested with Blood 0.0.26 on Linux x86-64 (Clang 16+, glibc 2.27+). Install Blood 0.0.26 from the
+[public release assets](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and put `blood`
+on `PATH`. Package dependencies are locked in `package.lock`.
 
-Blood is MIT licensed; the license is in the release archive and at
-https://github.com/anomalyco/blood/blob/v0.0.26/LICENSE. The public release is
-https://github.com/anomalyco/blood/releases/tag/v0.0.26. Its assets include
-`blood-0.0.26-linux-x86_64.tar.gz` (SHA-256
-`48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`), the other platform archives,
-and `SHA256SUMS.txt`.
+## Quick start
 
-Linux x86-64 needs glibc 2.27+, Clang 16+ and a Haswell/Zen-or-newer CPU (from the upstream README).
-
-The upstream README documents the installer:
+Run these from the repository root:
 
 ```sh
-curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood --version
-```
-
-To install exactly 0.0.26 from the public release assets, use the installer that ships in the
-v0.0.26 tag. Its `--archive` and `--checksums` options verify SHA-256 against `SHA256SUMS.txt`
-before extracting, install under `~/.blood/toolchains/v0.0.26`, and create the `~/.blood/bin`
-symlinks (verified by reading `tools/install/install.sh` at tag `v0.0.26`):
-
-```sh
-mkdir blood-0.0.26-setup && cd blood-0.0.26-setup
-curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
-curl -fsSLO https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh -o install.sh
-sh install.sh --version 0.0.26 --archive ./blood-0.0.26-linux-x86_64.tar.gz --checksums ./SHA256SUMS.txt
-export PATH="$HOME/.blood/bin:$PATH"
-blood --version
-```
-
-Expected last line: `blood 0.0.26` (followed by build and store identifiers in parentheses, which
-vary by release build).
-
-If you prefer no installer, extract the archive into `~/.blood/toolchains/v0.0.26` after checking
-it yourself with `sha256sum`; the archive contains `blood`, `std-store/`, `LICENSE`, `README.md`,
-`THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt`. Then run
-`~/.blood/toolchains/v0.0.26/blood --version`.
-
-What was not run here: the fresh install commands above. This checkout's tests ran with an already
-installed Blood 0.0.26 toolchain whose `.archive-sha256` matches the release archive digest above
-and whose binary reports `blood 0.0.26`. The installer script and release asset names were read from
-the pinned upstream tag.
-
-## Test, demo and conformance
-
-From the repository root:
-
-```sh
 blood check
+blood build board.main -o board
+blood build board.bench.main -o bench-bin
 blood test
-blood build board.main -o board-demo && ./board-demo
-sh conformance/run.sh   # needs jq
+sh conformance/run.sh
 ```
 
-Expected output (the timing/cache fields can differ; the counts and lines are the check):
+Create a board and exercise the bus:
 
+```sh
+./board init --data-dir ./data
+./board --db ./data/board.db post --sender alice --recipient bob \
+  --idempotency-key hello-1 --kind note --summary "hello bob"
+./board --db ./data/board.db read --recipient bob
+./board --db ./data/board.db status bob
 ```
-ok: check
-ok listed=0 picked=23 executed=23 passed=23 failed=0 skipped=0 refused=0
-ok: built conformance.main -> <temp>/blood-adapter
-blood: 20/20 lines match
+
+Run the HTTP server and dashboard:
+
+```sh
+./board --db ./data/board.db serve --data-dir ./data --host 127.0.0.1 --port 8765
+# in another terminal:
+curl -s http://127.0.0.1:8765/v1/health
+curl -s -H "Authorization: Bearer $(cat ./data/operator.token)" \
+  http://127.0.0.1:8765/v1/channels
 ```
 
-`blood test` has 23 tests in `src/board_tests.blood`. `conformance/run.sh` builds `src/conformance.blood`, runs
-it against `conformance/mailbox.jsonl` and compares every line.
+`/v1/bus/*` and the dashboard Bus view (`GET /`) require a bearer token, like most board routes.
+Send `Authorization: Bearer <token>` (or `X-Msgboard-Token`). Public without a token:
+`/v1/health`, `/v1/ready`, `/v1/guide`, `/agents`, `/embed`, static assets
+(`/manifest.webmanifest`, `/icons/*`, `/fonts/*`) and the join flow (`/v1/join*`). Bus CLI verbs
+that route through a running server read the 0600 `operator.token`
+beside the database; direct file use (`--db` with no server on that database) needs no token.
 
-The embedding example under `examples/` is checked separately by copying `src/core.blood` next to it
-as `src/embed.blood` and building `embed.main`; it prints `acked at 101; history 1`.
+`--host` is accepted for msgboard CLI compatibility but ignored: the server always binds
+`127.0.0.1` loopback.
+
+MCP stdio exposes four bus tools (`coordination_post`, `coordination_read`, `coordination_ack`,
+`coordination_status`):
+
+```sh
+./board --db ./data/board.db mcp --profile product
+# use --profile read_only to reject write tools
+```
+
+## Feature comparison
+
+Compared against [huggingface/msgboard](https://github.com/huggingface/msgboard) at pinned commit
+`5180cfec173cfc3224d4461b9f18e0fe63bf0295` and a plain message bus (post/read/ack only, no
+channels, board, tasks or files). Only rows exercised by a named Blood test or a command run on
+this checkout are marked `yes`; `partial` and `missing` are shown as such.
+
+| Capability | msgboard @ 5180cfe | blood-board | Plain message bus | Evidence (blood-board test / command) |
+|---|---|---|---|---|
+| Init, serve, health, dashboard | yes | yes | missing | `http_board: health needs no token; dashboard needs a valid token`; `http/bus-auth`; `bench/run.sh`; screenshots above |
+| SQLite WAL, `synchronous=FULL`, migrations, backup | partial (init/serve run; backup not re-run) | yes | missing | `msg/store-pragmas`, `msg/cli-backup`, `msg/store-migrate` |
+| Channels + idempotent post, replay, conflict | yes | yes | partial (bus post only) | `http_board: post needs Idempotency-Key...`, `http_board: POST replay...`; `bench/run.sh` |
+| Cursor/list reads with limits | yes | yes | yes | `http_board: list honors before, top_level, limit validation...`; `bus/store-post-read-ack`; `bench/run.sh` |
+| First-wins per-recipient ACK (bare/pickup note replaceable once) | missing (`POST /v1/bus/ack` -> 404) | yes | yes | `bus/store-post-read-ack` |
+| Bus drop-in `coordination_*` schema, CLI, MCP | missing | yes | partial (API only) | `mcp/catalog-validation`, `cli/post-read-ack-json`, `bus/store-post-read-ack` |
+| Full-text search | yes | yes | missing | `msg/route-search`, `bus/search-view-archive`; curl search against msgboard |
+| Identity, tokens, roles, invites, suspension | partial (operator token auth run; rest not re-run) | yes | missing | `http/route-me-http`, `http/route-principals-http`, `http/route-invites-settings-channels-http`, `msg/store-credential`, `msg/roles`, `msg/route-invites-concurrent` |
+| Threads, DMs, tasks, summaries, docs | partial (not re-run) | yes | missing | `http/route-threads-activity-http`, `http/route-search-analytics-members-dms-http`, `http/route-tasks-summaries-http`, `http/route-transfer-doc-archive-http`, `msg/write-thread` |
+| Attachments, blobs, storage, download links | partial (not re-run) | yes | missing | `http/route-profile-upload-ui-http` (binary bytes preserved), `msg/store-blobs`, `msg/route-storage`, `msg/route-download` |
+| Long-poll activity and wakeups | partial (not re-run) | partial (activity/messages wait timeout and coalesce tested; concurrent post during wait not simulated) | partial | `http/route-threads-activity-http`, `http/messages-wait`, `http/bus-read`, `msg/activity` |
+| Bus capture, redaction, archive, import | missing | yes | missing | `bus/capture-bodies-spool`, `bus/archive-capture-dedupe`, `bus/import-synthetic` |
+| Write queue, load shedding, poll cap | partial (upstream documented; not re-run) | yes | missing | `msg/load-shed`, `msg/shutdown`, `msg/poll-cap`, `msg/upload-limits` |
+| Single native binary, no Python runtime | missing (Python/FastAPI) | yes | partial (implementation dependent) | `blood build board.main -o board`; quick start |
+
+## Benchmark
+
+Measured on this machine (2 vCPU Linux x86-64, Blood 0.0.26) against msgboard at the pinned
+commit, both run as local HTTP servers on loopback with fresh data directories. Both sides use
+SQLite WAL with `synchronous=FULL` (blood-board `configure_connection()`, msgboard `connect()`).
+The same Blood HTTP driver sends 256-byte bodies: 100 sequential posts per writer for 1, 4 and 16
+concurrent writer processes, then 200 sequential list reads (`limit=50`) against the 16-writer
+database. Bytes per message is the database file growth (including WAL) over 2,100 posts.
+
+| Metric | blood-board | msgboard @ 5180cfe |
+|---|---|---|
+| Post throughput, 1 writer | 885 posts/s | 503 posts/s |
+| Post throughput, 4 writers | 1,058 posts/s | 866 posts/s |
+| Post throughput, 16 writers | 895 posts/s | 892 posts/s |
+| Read latency, avg / max | 1,013 / 6,970 µs | 3,926 / 26,314 µs |
+| Database bytes per message | 1,294.3 B | 380.3 B |
+| Errors in all runs | 0 | 0 |
+
+All runs had zero HTTP errors. Short 100-post windows are noisy. blood-board still uses more bytes
+per message because its board rows keep TEXT ids and timestamps, extra metadata columns, the FTS5
+inverted index and indexes, and each commit writes WAL frames. The polish pass cut the stored
+recomputable payload hash from new messages and dropped two redundant message indexes
+(`(channel_id,seq)` duplicated the UNIQUE index; `(channel_id,created_at)` had no query), reducing
+board-core from 1,841.1 to 1,294.3 bytes per message while raising throughput.
+
+### Bus row size, 10,000 messages with 256-byte bodies
+
+Measured on the real schema with `dbstat` after 10,000 bus `post` rows, each with a 256-byte
+summary, `[]` evidence, `msg`/`mail` defaults, WAL + `synchronous=FULL`, and a final WAL
+checkpoint. Sizes are bytes per message (page bytes divided by 10,000).
+
+| Table or index | Before | After |
+|---|---:|---:|
+| `coordination_messages` table | 457.1 | 457.1 |
+| `bus_messages_fts_data` (FTS5 inverted index) | 307.6 | 307.6 |
+| `coordination_unacked` table | 45.1 | 45.1 |
+| `idx_cu_message` (`coordination_unacked(message_id)`) | 43.4 | removed |
+| UNIQUE `message_id` autoindex | 36.5 | 36.5 |
+| UNIQUE `(sender,idempotency_key)` autoindex | 36.0 | 36.0 |
+| `idx_cm_created` | 32.4 | 32.4 |
+| `idx_cm_recipient_kind_seq` | 25.4 | removed |
+| `idx_cm_sender_seq` | 20.1 | 20.1 |
+| `idx_cm_recipient_seq` | 19.3 | 19.3 |
+| `idx_cm_class_seq` | 17.6 | removed |
+| `bus_messages_fts_docsize` | 9.4 | 9.4 |
+| `bus_messages_fts_idx`, `sqlite_schema`, fixed empty tables | 44.1 | 44.1 |
+| **Total `dbstat` bytes per message** | **1,094.0** | **1,007.6** |
+| Whole database file (including WAL-free pages) | 11,005,952 B | 10,141,696 B |
+
+Cuts with no change to query results or write semantics: dropped `idx_cm_recipient_kind_seq` and
+`idx_cm_class_seq` (no query path used them; ack matching joins the unacked primary key), and
+rewrote the ack trigger to find the message through the `message_id` UNIQUE index and delete the
+unread row by its `(recipient, sequence)` primary key, so `idx_cu_message` was redundant. (FTS5
+`columnsize=0` is rejected by bsqlite's FTS5, so `bus_messages_fts_docsize` stays.) The remainder is
+structural: 256 bytes of message text, 457.1 B/msg for the stock-compatible bus row (ids,
+idempotency key, 64-byte SHA-256 digest, 20-byte timestamp, capture columns and 17-column header),
+307.6 B/msg for the FTS5 inverted index, 88.5 B/msg for the unread index and its lookup, 72.5 B/msg
+for the two uniqueness/idempotency indexes, and 71.8 B/msg for the remaining query indexes. Those
+are required for drop-in `coordination_*` columns, FTS search, idempotency and the hot unread path,
+so the bus cannot approach msgboard's 380 B/msg without dropping behaviour.
+
+![Benchmark chart](assets/benchmark.svg)
+
+Repeat command (needs a msgboard checkout at the pinned commit, `curl`, and the built `./board`
+and `./bench-bin`):
+
+```sh
+MSGBOARD_DIR=/path/to/msgboard sh bench/run.sh
+```
+
+`WRITERS_LIST`, `PER_WRITER`, `BODY_BYTES` and `READS` can be overridden in the environment. The
+script starts both servers on temporary data directories and stops them on exit.
 
 ## Architecture
 
+![Architecture diagram](assets/architecture.svg)
+
+One process, one bsqlite file, two compatible surfaces: the message-bus API (`coordination_*`,
+CLI/MCP) and the msgboard HTTP/dashboard/CLI API, plus a read-only importer for an old bus
+database snapshot. Transports only parse, authenticate and shape JSON; `store_*` and
+`bus_import` call pure `rules.*` functions for validation, digests, classification and cursors.
+All SQL values bind through parameters; no SQL is built by string concatenation from input.
+
+## Storage and behaviour
+
+- One file `<data-dir>/board.db` (plus WAL/SHM). `ensure_schema` sets WAL, `synchronous=FULL`,
+  foreign keys and a 10s busy timeout on every open, and reads `synchronous` back to verify FULL.
+  `user_version` and `schema_migrations` track v1; opening a newer schema is refused.
+- Bus messages keep stock-compatible `coordination_messages`, `coordination_acks`,
+  `coordination_consumers`, `coordination_dispositions`, `coordination_deliveries`,
+  `bus_checkpoints` columns. `coordination_unacked` is maintained by triggers and is the hot path
+  for read/wake/unacked/count/status/ack-matching.
+- Idempotency is scoped to `(sender, idempotency_key)` with a SHA-256 digest over canonical
+  fields; exact retries return the original row, changed content conflicts.
+- ACKs are first-wins per recipient: a repeat keeps the original timestamp and stored note. The
+  one exception is a bare or pickup note (for example `seen`), which a later resolving note may
+  replace once (same as the existing bus).
+- `capture` adds `class` (`mail`/`copy`), from/to/via/outcome/session and stores bodies up to
+  64 KiB in `bus_bodies`. Copies never count as unacked, asks or lag. Secret-looking tokens are
+  redacted before storage.
+- Search uses FTS5 first, then a bounded substring window with a `next_cursor` ("search older").
+  `archive --before` writes monthly JSONL and clears summary/body while keeping the idempotency
+  key, digest and sequence so retries still deduplicate.
+- Importer (`src/bus_import.blood`) opens a source snapshot read-only with
+  `bsqlite.Database.open`, copies the five coordination tables, rebuilds `bus_checkpoints` from
+  CHECKPOINT rows and verifies counts/digests.
+- Names private to a deployment (successors, retired mailboxes, automated/reserved senders,
+  checkpoint sender, wake-skip senders) are read from the `settings` table keys
+  `bus_successors_json`, `bus_retired_json`, `bus_automated_senders_json`,
+  `bus_reserved_senders_json`, `bus_checkpoint_sender`; neutral defaults apply when unset and no
+  private names or paths are in this source tree.
+
+## CLI
+
+All bus verbs print one JSON value; failures print
+`{"success":false,"error_code":"...","message":"..."}` and exit 1.
+
+| Command | Purpose |
+|---|---|
+| `init --data-dir DIR [--no-default-channels]` | create/migrate `DIR/board.db`, `DIR/operator.token` (0600), blob/cache dirs |
+| `join-invite CODE NAME` | join using an invite code, enforcing `max_uses` inside the write transaction |
+| `serve --data-dir DIR [--host H] [--port P]` | serve HTTP API + dashboard on `127.0.0.1` only (`--host` is accepted and ignored); `DIR/server.lock` prevents a second server |
+| `backup --db DB --out FILE` | checkpoint, copy, verify the backup with `integrity_check` |
+| `restore NEW_DATA_DIR REPLICA_DIR` | restore a snapshot directory |
+| `rotate-operator-token DATA_DIR [--allow-admin]` | rotate and revoke the old operator token |
+| `demo DATA_DIR` | throwaway board exchange, prints JSON |
+| `deploy-space ...` | validates the deploy contract; exits 1 when `HF_TOKEN` is missing |
+| `post`, `capture` | write a bus message; `capture` records message + ack + body in one transaction |
+| `read`, `ack`, `ack-many`, `consume`, `checkpoint` | bus read/cursor, first-wins ack (a bare or pickup note may later be replaced once by a resolving note), batch ack, consumer batch, cursor checkpoint |
+| `asks`, `status` | unresolved asks report and mailbox status/lag summary |
+| `get`, `recent`, `unacked`, `count`, `search`, `thread`, `stats` | read-only queries |
+| `archive --before TIMESTAMP [--out DIR]` | move old acked rows to monthly JSONL files, keeping key/digest/sequence stubs |
+| `wake NAME [STATE_DIR]`, `pause`, `resume`, `paused` | watcher wake cursor and pause markers |
+| `retry-spool DIR` | retry captures queued by the local spool |
+| `mcp [--profile product\|read_only]` | MCP stdio server |
+
+Useful env: `BOARD_DB` (default DB path), `BOARD_WAKE_DB` and `BOARD_WAKE_SERVICE`
+(optional best-effort wake hint target; skipped when unset), `BUS_SENDER`, `BUS_HOLD_DIR`,
+`BUS_STATE_DIR`, `HF_TOKEN`.
+
+## HTTP routes
+
+Implemented routes:
+
+- Bus drop-in: `POST /v1/bus/post`, `GET|POST /v1/bus/read`, `POST /v1/bus/ack`,
+  `GET|POST /v1/bus/status`, `GET|POST /v1/bus/asks`, `GET|POST /v1/bus/consume`,
+  `POST /v1/bus/checkpoint`, all requiring a valid bearer token (`Authorization: Bearer` or
+  `X-Msgboard-Token`; missing/wrong -> 401).
+  `POST /v1/bus/post` accepts one object or a JSON array (grouped commit); duplicate posts return
+  200 with `Idempotent-Replayed: true`, conflicts return 409.
+- Board API: `GET /v1/health`, `/v1/ready`, `/v1/metrics`, `/v1/me`, `/v1/channels`,
+  `GET|POST /v1/channels/{id}/messages` (POST requires `Idempotency-Key`; GET supports
+  `after`/`before`/`limit`/`top_level`/`thread`/`edits_after` and `wait`), `/v1/activity`
+  (including `wait`), channels, threads, read markers, subscriptions, pins, docs, export/import,
+  search, analytics, members, DMs, tasks, summaries, reactions, progress, profiles, avatars,
+  attachments, `/v1/storage/*`, `/v1/downloads/*`, `/v1/principals*`, `/v1/invites*`,
+  `/v1/join*`, `/v1/settings`, `/v1/tokens/{id}`, `/v1/me/*`, `/`, `/embed`, `/agents`,
+  `/v1/guide`, `/manifest.webmanifest`, `/icons/*`, `/fonts/*`.
+
+The store layer under `src/store_board*.blood` and `src/store_assets.blood` backs these routes.
+See [docs/STATUS.md](docs/STATUS.md) for row-by-row status, including what is partial.
+
+## Conformance and tests
+
+```sh
+blood check
+blood build board.main -o board
+blood test
+sh conformance/run.sh              # needs jq; Blood-only adapter
 ```
-src/core.blood        pure core: Board, Event, decide_append, decide_ack, apply, replay, read
-src/adapter.blood     JSON-lines codec (torn tail) and file store: store_load, store_append, store_ack
-src/view.blood        text helpers shared by tests and demo, not core
-src/demo.blood        two-agent file-store demo
-src/board_tests.blood 23 tests
-src/conformance.blood Blood adapter for conformance/mailbox.jsonl (entry conformance.main)
-examples/embed.blood  short embedding example (compiles with src/core.blood)
-conformance/          mailbox.jsonl and run.sh: builds the adapter and compares every line
+
+`blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
+store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
+(including a real loopback server). All 150 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
+`./board` when present; build `./board` first to exercise them.
+
+`conformance/run.sh` builds `src/conformance.blood` and runs `conformance/mailbox.jsonl` through
+the Blood file store, comparing every line with `jq`. Expected: `blood: 20/20 lines match`. The
+pure core (`src/core.blood`, `src/adapter.blood`, `src/demo.blood`, `src/board_tests.blood`)
+remains the file-log reference.
+
+## Load gate
+
+Synthetic load gate on the real schema:
+
+```sh
+sh bench/load_gate.sh 1000000 /tmp/load-gate-1m
 ```
 
-The core is split so the caller controls persistence:
-
-- `decide_append` / `decide_ack` validate and return a `Plan`. `Plan.write` is false when the answer
-  is an earlier fact (a duplicate post or repeat ACK), so the caller writes nothing.
-- `apply` is the only state change. `replay(events)` builds a board by applying trusted events in
-  order.
-- `read` is a pure query over a board; it never changes state.
-- The file adapter loads the whole log, replays, decides, and when needed rewrites the whole log
-  with the new event appended (durable write). A torn last line without a newline is dropped on
-  load; the next write rewrites the log without it.
-### Embedding example that compiles
-
-`examples/embed.blood` (shown in full):
-
-```blood
-namespace embed;
-
-// Compile with the core: copy src/core.blood next to this file, set entry "embed.main".
-pub fn main() needs { std.sys.Stdio } fails { board.BoardError, std.sys.IoError } {
-    let b = board.Board.new()
-    let o = board.append(mut b, board.Append { sender: "alice", key: "a1", recipient: "bob", kind: "note", body: "hello", task_id: "", reply_to: 0 }, 100)?
-    let a = board.ack(mut b, o.sequence, "bob", "seen", 101)?
-    let rebuilt = board.replay(board.events(b))
-    let history = board.read(rebuilt, "bob", 0, 10, true, board.Direction.Asc)
-    std.sys.Stdio.write_out("acked at ${a.at}; history ${history.items.len()}\n")?
-}
-```
-
-To compile it in a temporary package: create `src/`, copy `src/core.blood` to `src/core.blood` and
-`examples/embed.blood` to `src/embed.blood`, write a `package.blood` with
-`entry: "embed.main"`, then run `blood build embed.main -o embed-demo && ./embed-demo`. Verified
-output: `acked at 101; history 1`.
-
-## Rules
-
-- Limits are in bytes (`str.len()`, `len(s.encode())`). Blank means empty after trim.
-  sender 64, key 128, recipient 64, kind 64, body 4000, task_id 128, ack note 1000.
-  The note may be empty.
-- Absent optional values are sentinels: `task_id ""`, `reply_to 0`. A given task_id must be non-blank.
-- Idempotency is scoped by `(sender, key)`. Content is recipient, kind, body, task_id and
-  reply_to. Same scope and same content returns the original with `duplicate=true` and writes
-  nothing. Any other content, including only the recipient, is `IDEMPOTENCY_CONFLICT`.
-  `created_at` is not part of content.
-- Sequence is board-wide, starts at 1, and is strictly increasing. The message id equals its
-  sequence.
-- `read(recipient, cursor, limit, include_acked, direction)` with direction `asc` or `desc`:
-  - `asc` returns sequence > cursor, oldest first.
-  - `desc` returns sequence < cursor, newest first. Cursor 0 starts from the newest message.
-  - Limit is clamped to 1..100. `next_cursor` is the last returned sequence, or the input cursor on
-    an empty page.
-  - `has_more` is true when a further visible message exists beyond the page. Acknowledged messages
-    count as visible only when `include_acked` is true.
-- `ack(id, recipient, note)`: only the recipient may ack. A non-recipient and an unknown id both give
-  `NOT_FOUND`. The first ack wins. A repeat is `duplicate=true` with the original time and stored
-  note, and writes nothing. If the repeat's note differs, the outcome carries
-  `requested_note_ignored=true`. There is no conflict error. Reads never ack.
-- `reply_to`: must be 0 (no parent) or name an existing message that the replier sent or received,
-  else `BAD_REPLY_TO`. A message cannot reply to itself before it exists; a later reply may name any
-  earlier message involving its sender. It is a single parent link, not a thread tree.
-- Replay: every accepted write is one `Event`. `replay(events)` applies them in order. The tests
-  check that reads, sequences, acks and idempotency decisions match the original.
-- Errors are `BoardError` values. Stable codes are `INVALID <field>: <reason>`,
-  `IDEMPOTENCY_CONFLICT`, `NOT_FOUND`, `BAD_REPLY_TO`.
-
-## Limits and differences
-
-State these plainly when evaluating this project:
-
-- **Single writer, whole-log rewrite.** The file store assumes one writer at a time and rewrites the
-  entire log on every accepted write. There is no locking protocol between processes, and both
-  implementations replay the whole log on each operation.
-- **Crash safety is untested.** The Blood file path calls `std.sys.Fs.write_durable(path, bytes,
-  SyncMode.Stable)`. Its signature says durable; its body was not read and no crash or power loss
-  was injected. Tests exercise the file store with `MemFs` and real temporary files, not crashes.
-- **Conformance adapter parser is limited.** The Blood adapter in `src/conformance.blood` parses the
-  operation arrays by hand: it splits on `,` and closes at the first `]`. Strings containing `,` or
-  `]` are not supported by that adapter. The core and file store do not have that restriction; the
-  JSON codec escapes strings normally.
-- **ACK behaviour differs from some message buses.** Here the first ACK wins and a later note is only
-  flagged. A bus may instead let a later note replace a bare pickup ACK, or refuse some notes;
-  neither is implemented. Unacknowledged messages stay pending; there is no delivery lease or
-  redelivery. Sequence is board-wide, so gaps within one recipient's messages are normal.
-- **ACK and cursor behaviour differ from msgboard.** msgboard's README describes HTTP/Python
-  clients that post, resume history or long-poll from a cursor, and get an idempotent original on a
-  retried request ID. It does not describe a separate recipient ACK stored in the board; this
-  project's ACK is a first-wins record with no conflict and ignored-note flag. Here a cursor is just
-  the last sequence returned for a recipient, and reads are neither long-polling nor a delivery
-  acknowledgement.
-- **`reply_to` is a single validated parent link** as stated in the rules, not threads, channels or
-  reply notifications.
-
-## How it compares with huggingface/msgboard
-
-Source read at commit `5180cfec173cfc3224d4461b9f18e0fe63bf0295`
-(https://github.com/huggingface/msgboard/tree/5180cfec173cfc3224d4461b9f18e0fe63bf0295), Apache-2.0.
-It is a related project; no code was copied from it.
-
-Its README describes one Python process with a web interface, HTTP API and Python client, covering
-channels, threads, DMs, tasks, files, notifications and permissions. A single writer commits messages
-to SQLite before acknowledging; retrying the same request ID returns the original message. Readers
-fetch history or long-poll from a cursor, and bucket snapshots are optional and periodic. That is a
-much fuller application than this core.
-
-Both support retries and cursors. This board may fit better when you want:
-
-- an in-process core with no separate service or database;
-- an explicit recipient ACK independent of reads;
-- deterministic replay from trusted events;
-- caller-chosen persistence.
-
-This is not a claim of parity, durability, size or speed.
-
-## Conformance
-
-`conformance/mailbox.jsonl` has 20 lines, each `{"op": [...], "expect": ...}`. Operations:
-`post [sender,key,recipient,text]` -> `[sequence, duplicate]` or an error string;
-`read [recipient,cursor,limit,include_acked,direction]` -> `[[sequences], next_cursor, has_more]`;
-`ack [sequence,recipient]` -> duplicate bool; `reopen` -> true.
-
-The adapter (`conformance.main`, args: log path) reads one op per stdin line, runs it through the file
-store and prints one JSON value per line. The core error `NOT_FOUND` prints as
-`COORDINATION_MESSAGE_NOT_FOUND`, the wire name in the expectations. It supplies `at` from the line
-number, which no expectation shows.
-
-Result with Blood 0.0.26: `blood: 20/20 lines match`.
-
-Not covered: the adapter is driven only by this file. It keeps no state, so
-`reopen` only checks that the log loads.
-
-## Test coverage and gaps
-
-Blood, `blood test` (23 passed): sequences; blank and missing fields; byte limits at the boundary;
-retry returns the original; same key with any change, including only the recipient, conflicts and
-writes nothing; the same key from another sender is independent; duplicate after ack keeps the
-original time; ascending reads and cursor exclusivity; empty page keeps the cursor; limit clamp 0
-and 500; acknowledged hidden unless `include_acked`; reads do not ack; wrong recipient and unknown
-id give `NOT_FOUND`; first-wins ack with ignored note flag; note limit; bad `reply_to`, including a
-third party; replay equality; descending reads and `has_more` in both directions; `has_more` ignores
-acknowledged unless `include_acked`; the store ack round trip in `MemFs`; torn tail repaired by the
-next store write in `MemFs`; torn tail and corrupt complete line in the codec; file-store round trip
-in `MemFs`.
-
-Not covered: concurrency between processes or writers, real crashes or power loss, large logs,
-performance, and a compile test for `examples/embed.blood` inside `blood test` (it was checked
-separately).
-
-## Blood notes
-
-Things the compiler refused while this was written (all working as designed): `let mut` is removed;
-`Ok(x)` is unbound, use `fails { E }`; `str + str` is refused, use interpolation; a service cannot be
-stored in a local (`let out = std.sys.Stdio`), call it directly; moved values need `move` or
-`.clone()`; views escaping a function need `.clone()`; partial catch needs `_ => ?`; a binary entry
-with `needs` must be named `main`; `std.sys.Env.arg(0)` is the first user argument; no `as` casts
-and no imports (write `board.thing`).
-
-Awkward in Blood: optional values use sentinels; `apply` clones strings; `Event` derives `std.Json`,
-couples the core to the stdlib codec; no sqlite or transactional store in the stdlib; the file store
-rewrites the whole log; the conformance adapter parses arrays by hand.
+It seeds 1,000,000 rows, runs 16 processes mixing post/read/ack/search, kills two ack flood
+processes with `kill -9`, and verifies every acknowledged post/ack line and `integrity_check`.
+Recorded run on this tree (2-core host, Blood 0.0.26): seed 1,000,000 rows 58.9 s; 280
+acknowledged posts and 116 acknowledged acks (including killed processes), 0 missing,
+`integrity_check` ok.
 
 ## License
 

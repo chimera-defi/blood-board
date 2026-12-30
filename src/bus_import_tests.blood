@@ -1,0 +1,96 @@
+namespace board.bus_import_tests;
+
+test "bus/import-synthetic: plan copies five tables, checkpoints, unread index and verifies digests" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bus-import")?
+        defer std.r#test.TempDir.close(move t)?
+        let src = t.join("state.sqlite")?
+        provide { sql.sqlite.Open(src, trusted: true, busy_ms: 30000) } {
+            let _ = sql.exec("CREATE TABLE coordination_messages(sequence INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT UNIQUE NOT NULL, idempotency_key TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL, task_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, summary TEXT NOT NULL, evidence_json TEXT NOT NULL, message_sha256 TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(sender, idempotency_key))", [])?
+            let _ = sql.exec("CREATE TABLE coordination_acks(message_id TEXT NOT NULL REFERENCES coordination_messages(message_id), recipient TEXT NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', acknowledged_at TEXT NOT NULL, job_id TEXT, PRIMARY KEY(message_id, recipient))", [])?
+            let _ = sql.exec("CREATE TABLE coordination_consumers(recipient TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)", [])?
+            let _ = sql.exec("CREATE TABLE coordination_dispositions(message_id TEXT NOT NULL REFERENCES coordination_messages(message_id), recipient TEXT NOT NULL, disposition TEXT NOT NULL, reason_code TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY(message_id, recipient))", [])?
+            let _ = sql.exec("CREATE TABLE coordination_deliveries(message_id TEXT NOT NULL REFERENCES coordination_messages(message_id), recipient TEXT NOT NULL, attempt INTEGER NOT NULL, provider TEXT NOT NULL, route TEXT NOT NULL, stage TEXT NOT NULL, claim_token TEXT NOT NULL DEFAULT '', claimed_until TEXT NOT NULL DEFAULT '', evidence_json TEXT NOT NULL DEFAULT '{}', assignment_id TEXT NOT NULL DEFAULT '', assignment_epoch INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, PRIMARY KEY(message_id, recipient, attempt))", [])?
+            let evidence = "[]"
+            let digest = board.rules.message_sha256("k1", "alice", "bob", "", "question", "imported hello", evidence)?
+            let _ = sql.exec("INSERT INTO coordination_messages(sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at) VALUES(1, 'msg-1', 'k1', 'alice', 'bob', '', 'question', 'imported hello', '[]', ?, '2026-01-01T00:00:00Z')", [sql.text(digest)])?
+            let cp_evidence = "[{\"revision\":1,\"prev_digest\":\"\",\"digest\":\"d1\"}]"
+            let cp_digest = board.rules.message_sha256("cp-k1", "camp-bot", "bob", "camp", "CHECKPOINT", "checkpoint body", cp_evidence)?
+            let _ = sql.exec("INSERT INTO coordination_messages(sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at) VALUES(2, 'msg-2', 'cp-k1', 'camp-bot', 'bob', 'camp', 'CHECKPOINT', 'checkpoint body', ?, ?, '2026-01-01T00:00:01Z')", [sql.text(cp_evidence), sql.text(cp_digest)])?
+            let _ = sql.exec("INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES('msg-1', 'bob', 'ACKNOWLEDGED', 'done', '2026-01-01T00:00:02Z', 'job-1')", [])?
+            let _ = sql.exec("INSERT INTO coordination_consumers(recipient, cursor, updated_at) VALUES('bob', 1, '2026-01-01T00:00:03Z')", [])?
+            let _ = sql.exec("INSERT INTO coordination_dispositions(message_id, recipient, disposition, reason_code, detail, job_id, created_at) VALUES('msg-1', 'bob', 'CONSUMED', 'test', '', 'job-1', '2026-01-01T00:00:04Z')", [])?
+            let _ = sql.exec("INSERT INTO coordination_deliveries(message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at) VALUES('msg-1', 'bob', 1, 'test', 'route', 'ACKED', 'token', '', '{}', '', 0, '2026-01-01T00:00:05Z')", [])?
+        }
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('bus_checkpoint_sender', 'camp-bot', '2026-01-01T00:00:00Z')", [])?
+            let before_bytes = std.sys.Fs.read(src)?
+            let before_hash = std.enc.hex_str(std.crypto.sha256(before_bytes))
+            let plan = board.bus_import.plan_import(src)?
+            assert plan.messages == 2
+            assert plan.acks == 1
+            assert plan.consumers == 1
+            assert plan.dispositions == 1
+            assert plan.deliveries == 1
+            assert plan.digest_mismatches == 0
+            assert plan.malformed_evidence == 0
+            assert plan.max_sequence == 2
+            assert plan.blockers.len() == 0
+            let dry = board.bus_import.execute_import(src, true)?
+            assert dry.dry_run
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages", [])? == 0
+            let done = board.bus_import.execute_import(src, false)?
+            assert !done.dry_run
+            let after_bytes = std.sys.Fs.read(src)?
+            let after_hash = std.enc.hex_str(std.crypto.sha256(after_bytes))
+            assert before_hash == after_hash
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages", [])? == 2
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_acks", [])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_consumers", [])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_dispositions", [])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_deliveries", [])? == 1
+            assert sql.scalar<i64>("SELECT sequence FROM coordination_messages WHERE message_id = 'msg-1'", [])? == 1
+            assert sql.scalar<str>("SELECT created_at FROM coordination_messages WHERE message_id = 'msg-1'", [])? == "2026-01-01T00:00:00Z"
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM bus_checkpoints WHERE campaign = 'camp' AND revision = 1 AND message_sequence = 2", [])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'msg-1'", [])? == 0
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'msg-2'", [])? == 1
+            let verified = board.bus_import.verify_import(src)?
+            assert verified.blockers.len() == 0
+            let good_digest = sql.scalar<str>("SELECT message_sha256 FROM coordination_messages WHERE message_id = 'msg-1'", [])?
+            let _ = sql.exec("UPDATE coordination_messages SET message_sha256 = 'bad' WHERE rowid = 1", [])?
+            let bad_verify = board.bus_import.verify_import(src)?
+            assert bad_verify.digest_mismatches == 1
+            assert bad_verify.blockers.len() > 0
+            let _ = sql.exec("UPDATE coordination_messages SET message_sha256 = ? WHERE rowid = 1", [sql.text(good_digest)])?
+            let post = board.store_bus.post(board.model.PostInput { sender: "alice", key: "after-import", recipient: "bob", task_id: "", kind: "note", summary: "next", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:06Z" })?
+            assert post.sequence == 3
+        }
+    }
+}
+
+test "bus/import-checkpoint-sender-bound: quoted checkpoint sender matches literally" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bus-import-cp")?
+        defer std.r#test.TempDir.close(move t)?
+        let src = t.join("state.sqlite")?
+        provide { sql.sqlite.Open(src, trusted: true, busy_ms: 30000) } {
+            let _ = sql.exec("CREATE TABLE coordination_messages(sequence INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT UNIQUE NOT NULL, idempotency_key TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL, task_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, summary TEXT NOT NULL, evidence_json TEXT NOT NULL, message_sha256 TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(sender, idempotency_key))", [])?
+            let _ = sql.exec("CREATE TABLE coordination_acks(message_id TEXT NOT NULL, recipient TEXT NOT NULL, status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', acknowledged_at TEXT NOT NULL, job_id TEXT, PRIMARY KEY(message_id, recipient))", [])?
+            let _ = sql.exec("CREATE TABLE coordination_consumers(recipient TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL)", [])?
+            let _ = sql.exec("CREATE TABLE coordination_dispositions(message_id TEXT NOT NULL, recipient TEXT NOT NULL, disposition TEXT NOT NULL, reason_code TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY(message_id, recipient))", [])?
+            let _ = sql.exec("CREATE TABLE coordination_deliveries(message_id TEXT NOT NULL, recipient TEXT NOT NULL, attempt INTEGER NOT NULL, provider TEXT NOT NULL, route TEXT NOT NULL, stage TEXT NOT NULL, claim_token TEXT NOT NULL DEFAULT '', claimed_until TEXT NOT NULL DEFAULT '', evidence_json TEXT NOT NULL DEFAULT '{}', assignment_id TEXT NOT NULL DEFAULT '', assignment_epoch INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, PRIMARY KEY(message_id, recipient, attempt))", [])?
+            let ev = "[{\"revision\":1,\"prev_digest\":\"\",\"digest\":\"d1\"}]"
+            let _ = sql.exec("INSERT INTO coordination_messages(sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at) VALUES(1, 'm1', 'k1', 'o''brien', 'actor-real', 'camp-real', 'CHECKPOINT', 'cp', ?, 'x', '2026-01-01T00:00:00Z')", [sql.text(ev)])?
+            let _ = sql.exec("INSERT INTO coordination_messages(sequence, message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at) VALUES(2, 'm2', 'k2', 'other', 'actor-other', 'camp-other', 'CHECKPOINT', 'cp', ?, 'x', '2026-01-01T00:00:01Z')", [sql.text(ev)])?
+        }
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('bus_checkpoint_sender', ?, '2026-01-01T00:00:00Z')", [sql.text("o'brien")])?
+            let done = board.bus_import.execute_import(src, false)?
+            assert !done.dry_run
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM bus_checkpoints", [])? == 1
+            assert sql.scalar<str>("SELECT campaign FROM bus_checkpoints", [])? == "camp-real"
+        }
+    }
+}

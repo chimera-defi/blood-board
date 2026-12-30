@@ -1,0 +1,94 @@
+namespace board.bench;
+
+// Repeatable HTTP benchmark driver for board-core and msgboard.
+// Usage:
+//   bench post PORT PATH TOKEN PREFIX WRITER COUNT BODY_BYTES
+//   bench read PORT PATH TOKEN COUNT
+// Each request opens one loopback connection; the same driver runs against both servers.
+
+priv fn parse_u64(text: str) -> u64 fails { board.model.Error } {
+    try { std.num.parse_u64(text)? } catch {
+        _ => fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "expected a non-negative integer" },
+    }
+}
+
+priv fn payload(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        b.push_str("x")
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn http_req(port: u16, method: str, path: str, token: str, idem: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    defer { std.sys.Net.close(move cli) ?? () }
+    let auth = if token.is_empty() { "" } else { "Authorization: Bearer ${token}\r\n" }
+    let key = if idem.is_empty() { "" } else { "Idempotency-Key: ${idem}\r\n" }
+    let req = "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\n${auth}${key}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(cli, std.bytes.of_str(req))?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cli, mut rx, 4096)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(rx.view_of()) ?? ""
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let cmd = a[0].clone()
+        let need = if cmd == "read" { 5u64 } else { 8u64 }
+        if a.len() < need {
+            let _ = try { std.sys.Stdio.write_out("usage: bench post PORT PATH TOKEN PREFIX WRITER COUNT BODY_BYTES | bench read PORT PATH TOKEN COUNT\n")?; true } catch { _ => false }
+            return 1
+        }
+        let port = (parse_u64(a[1]) ?? 0u64).to_u16()
+        let path = a[2].clone()
+        let token = a[3].clone()
+        let t0 = std.perf.now_ns()
+        if cmd == "post" {
+            let prefix = a[4].clone()
+            let writer = a[5].clone()
+            let count = parse_u64(a[6]) ?? 0u64
+            let blen = parse_u64(a[7]) ?? 0u64
+            let body = "{\"body\":\"${payload(blen)}\"}"
+            let ok: u64 = 0
+            let err: u64 = 0
+            let i: u64 = 0
+            while i < count {
+                let key = "${prefix}-${writer}-${i}"
+                let r = try { http_req(port, "POST", path.clone(), token.clone(), key, body.clone())? } catch { _ => "" }
+                if r.starts_with("HTTP/1.1 201") || r.starts_with("HTTP/1.1 200") { ok += 1 } else { err += 1 }
+                i += 1
+            }
+            let t1 = std.perf.now_ns()
+            let ms = (t1 - t0) / 1_000_000u64
+            let _ = try { std.sys.Stdio.write_out("POST writer=${writer} ok=${ok} err=${err} ms=${ms}\n")?; true } catch { _ => false }
+        } else if cmd == "read" {
+            let count = parse_u64(a[4]) ?? 0u64
+            let ok: u64 = 0
+            let err: u64 = 0
+            let max_ns: u64 = 0
+            let i: u64 = 0
+            while i < count {
+                let q = if path.contains("?") { "${path}&limit=50" } else { "${path}?limit=50" }
+                let s0 = std.perf.now_ns()
+                let r = try { http_req(port, "GET", q, token.clone(), "", "")? } catch { _ => "" }
+                let s1 = std.perf.now_ns()
+                let d = s1 - s0
+                if d > max_ns { max_ns = d }
+                if r.starts_with("HTTP/1.1 200") { ok += 1 } else { err += 1 }
+                i += 1
+            }
+            let t1 = std.perf.now_ns()
+            let ms = (t1 - t0) / 1_000_000u64
+            let avg_us = if ok > 0 { (t1 - t0) / ok / 1000u64 } else { 0u64 }
+            let _ = try { std.sys.Stdio.write_out("READ ok=${ok} err=${err} ms=${ms} avg_us=${avg_us} max_us=${max_ns / 1000u64}\n")?; true } catch { _ => false }
+        }
+        0u8
+    }
+}

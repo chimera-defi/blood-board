@@ -1,0 +1,385 @@
+namespace board.http_tests;
+
+priv fn post_req(body: str, tok: str) -> board.model.Request {
+    let hdrs = if tok.is_empty() { "{}".clone() } else { "{\"Authorization\":\"Bearer ${tok}\"}".clone() }
+    board.model.Request { method: "POST".clone(), path: "/v1/bus/post".clone(), query: "".clone(), headers_json: hdrs, body: body.clone(), token: "".clone() }
+}
+
+priv fn raw_ask(port: u16, method: str, path: str, body: str, tok: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    defer { std.sys.Net.close(move cli) ?? () }
+    let auth = if tok.is_empty() { "" } else { "Authorization: Bearer ${tok}\r\n" }
+    let req = "${method} ${path} HTTP/1.1\r\nHost: x\r\n${auth}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    std.sys.Net.send(cli, std.bytes.of_str(req))?
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(cli, mut rx, 4096)?
+        if n == 0u64 { break }
+    }
+    std.bytes.to_str(rx.view_of()) ?? ""
+}
+
+test "http/bus-post: post, duplicate replay header, conflict, batch group commit" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let body = "{\"sender\":\"alice\",\"key\":\"k1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"hello\",\"evidence\":[]}"
+            let r1 = board.http.handle(post_req(body.clone(), tok.clone()), "", "2026-01-01T00:00:00Z")?
+            assert r1.status == 201
+            assert r1.body.contains("\"sequence\":1")
+            assert r1.body.contains("\"duplicate\":false")
+            let r2 = board.http.handle(post_req(body, tok.clone()), "", "2026-01-01T00:00:01Z")?
+            assert r2.status == 200
+            assert r2.body.contains("\"duplicate\":true")
+            assert r2.headers_json.contains("Idempotent-Replayed")
+            let conflict = board.http.handle(post_req("{\"sender\":\"alice\",\"key\":\"k1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"changed\",\"evidence\":[]}", tok.clone()), "", "2026-01-01T00:00:02Z")?
+            assert conflict.status == 409
+            let batch = "[{\"sender\":\"alice\",\"key\":\"b1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"one\",\"evidence\":[]},{\"sender\":\"alice\",\"key\":\"b2\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"two\",\"evidence\":[]}]"
+            let rb = board.http.handle(post_req(batch, tok), "", "2026-01-01T00:00:03Z")?
+            assert rb.status == 200
+            assert rb.body.contains("\"sequence\":2") && rb.body.contains("\"sequence\":3")
+        }
+    }
+}
+
+test "http/bus-read: cursor, ack visibility, long-poll timeout and validation" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "r1", recipient: "bob", task_id: "", kind: "note", summary: "first", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "r2", recipient: "bob", task_id: "", kind: "note", summary: "second", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:01Z" })?
+            let page = board.http.route_bus_read("recipient=bob&after=0&limit=10", "", "2026-01-01T00:00:02Z")?
+            assert page.status == 200
+            assert page.body.contains("\"sequence\":1") && page.body.contains("\"sequence\":2")
+            assert page.body.contains("\"has_more\":false")
+            let desc = board.http.route_bus_read("recipient=bob&order=desc&limit=1", "", "2026-01-01T00:00:02Z")?
+            assert desc.body.contains("\"sequence\":2")
+            assert desc.body.contains("\"has_more\":true")
+            let missing = board.http.route_bus_read("", "", "2026-01-01T00:00:02Z")?
+            assert missing.status == 400
+            let empty_wait = board.http.route_bus_read("recipient=bob&wait=0&after=2", "", "2026-01-01T00:00:02Z")?
+            assert empty_wait.status == 200
+            assert empty_wait.body.contains("\"messages\":[]")
+            let long_wait = board.http.route_bus_read("recipient=bob&wait=1&after=2", "", "2026-01-01T00:00:02Z")?
+            assert long_wait.status == 200
+            assert long_wait.body.contains("\"messages\":[]")
+        }
+    }
+}
+
+test "http/bus-ack: first wins, duplicate note ignored, wrong status refused" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let p = board.store_bus.post(board.model.PostInput { sender: "alice", key: "a1", recipient: "bob", task_id: "", kind: "question", summary: "q", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let body = "{\"message_id\":\"${p.message_id}\",\"recipient\":\"bob\",\"status\":\"ACKNOWLEDGED\",\"note\":\"done\"}"
+            let r1 = board.http.route_bus_ack(body.clone(), "", "2026-01-01T00:00:01Z")?
+            assert r1.status == 200 && r1.body.contains("\"acknowledged\":true") && r1.body.contains("\"duplicate\":false")
+            let r2 = board.http.route_bus_ack(body, "", "2026-01-01T00:00:02Z")?
+            assert r2.body.contains("\"duplicate\":true")
+            let bad = board.http.route_bus_ack("{\"message_id\":\"${p.message_id}\",\"recipient\":\"bob\",\"status\":\"BAD\"}", "", "2026-01-01T00:00:03Z")?
+            assert bad.status == 400
+            let batch = board.http.route_bus_ack("{\"message_ids\":[\"${p.message_id}\"],\"recipient\":\"bob\",\"note\":\"done\"}", "", "2026-01-01T00:00:04Z")?
+            assert batch.status == 200 && batch.body.contains("\"duplicates\":1")
+        }
+    }
+}
+
+test "http/bus-status-asks: status body and asks pagination" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "q1", recipient: "bob", task_id: "", kind: "question", summary: "ask me", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let st = board.http.route_bus_status("recipient=bob", "", "2026-01-01T00:00:01Z")?
+            assert st.status == 200
+            assert st.body.contains("AGENT_COORDINATION_STATUS_V1")
+            assert st.body.contains("\"unacked\":1")
+            let asks = board.http.route_bus_asks("recipient=bob&limit=10", "", "2026-01-01T00:00:02Z")?
+            assert asks.status == 200
+            assert asks.body.contains("AGENT_COORDINATION_ASKS_V1")
+            assert asks.body.contains("\"unresolved\":1")
+            assert asks.body.contains("\"count\":1")
+        }
+    }
+}
+
+test "http/bus-consume-checkpoint: batch consume, cursor checkpoint, empty after" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "c1", recipient: "bob", task_id: "", kind: "note", summary: "one", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "c2", recipient: "bob", task_id: "", kind: "note", summary: "two", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:01Z" })?
+            let c1 = board.http.route_bus_consume("recipient=bob&limit=10", "", "2026-01-01T00:00:02Z")?
+            assert c1.status == 200 && c1.body.contains("\"cursor\":0") && c1.body.contains("\"next_sequence\":2")
+            let cp = board.http.route_bus_checkpoint("{\"recipient\":\"bob\",\"sequence\":2}", "", "2026-01-01T00:00:03Z")?
+            assert cp.status == 200 && cp.body.contains("\"checkpointed\":true")
+            let c2 = board.http.route_bus_consume("recipient=bob&limit=10", "", "2026-01-01T00:00:04Z")?
+            assert c2.body.contains("\"messages\":[]") && c2.body.contains("\"cursor\":2")
+            let cpw = board.http.route_bus_checkpoint("{\"campaign\":\"camp\",\"actor\":\"tester\",\"expected_revision\":0,\"body\":\"first\"}", "", "2026-01-01T00:00:05Z")?
+            assert cpw.status == 200 && cpw.body.contains("\"revision\":1")
+        }
+    }
+}
+
+test "http/mixed: msgboard routes served on handle, metrics, guide, manifest, idempotency validator" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let ch = board.store_board.create_channel(a, "general", "", "public", "normal", "2026-01-01T00:00:00Z")?
+            let authh = "{\"Authorization\":\"Bearer ${tok}\",\"Idempotency-Key\":\"mk1\"}"
+            let rpost = board.http.handle(board.model.Request { method: "POST".clone(), path: "/v1/channels/${ch.id}/messages".clone(), query: "".clone(), headers_json: authh.clone(), body: "{\"body\":\"hello\"}".clone(), token: "".clone() }, "", "2026-01-01T00:00:01Z")?
+            assert rpost.status == 201 && rpost.body.contains("\"body\":\"hello\"")
+            let rreplay = board.http.handle(board.model.Request { method: "POST".clone(), path: "/v1/channels/${ch.id}/messages".clone(), query: "".clone(), headers_json: authh, body: "{\"body\":\"hello\"}".clone(), token: "".clone() }, "", "2026-01-01T00:00:02Z")?
+            assert rreplay.status == 200 && rreplay.headers_json.contains("Idempotent-Replayed")
+            let rget = board.http.handle(board.model.Request { method: "GET".clone(), path: "/v1/channels/${ch.id}/messages".clone(), query: "limit=10".clone(), headers_json: "{\"Authorization\":\"Bearer ${tok}\"}".clone(), body: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:03Z")?
+            assert rget.status == 200 && rget.body.contains("hello")
+            let authonly = "{\"Authorization\":\"Bearer ${tok}\"}"
+            let dash = board.http.handle(board.model.Request { method: "GET".clone(), path: "/".clone(), query: "".clone(), headers_json: authonly.clone(), body: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:03Z")?
+            assert dash.status == 200 && dash.body.contains("id=\"bus\"")
+            let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "d1", recipient: "bob", task_id: "", kind: "note", summary: "dash needle", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:04Z" })?
+            let dash2 = board.http.handle(board.model.Request { method: "GET".clone(), path: "/".clone(), query: "sender=alice".clone(), headers_json: authonly.clone(), body: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:05Z")?
+            assert dash2.body.contains("dash needle")
+            let dash_no = board.http.handle(board.model.Request { method: "GET".clone(), path: "/".clone(), query: "".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:05Z")?
+            assert dash_no.status == 401
+            let metrics = board.http.handle(board.model.Request { method: "GET".clone(), path: "/v1/metrics".clone(), query: "".clone(), headers_json: "{\"Authorization\":\"Bearer ${tok}\"}".clone(), body: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:06Z")?
+            assert metrics.status == 200
+            let guide = board.http.handle(board.model.Request { method: "GET".clone(), path: "/agents".clone(), query: "".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:06Z")?
+            assert guide.status == 200 && guide.body.contains("Blood board")
+            let manifest = board.http.handle(board.model.Request { method: "GET".clone(), path: "/manifest.webmanifest".clone(), query: "".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:06Z")?
+            assert manifest.body.contains("start_url")
+            match board.http.validate_idempotency("POST", "") { board.model.Verdict.Invalid { .. } => {}, _ => assert false }
+        }
+    }
+}
+
+test "http/real-server: binds 127.0.0.1 and serves every bus route then stops" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-server")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let tok = board.store_board.create_token(admin.id, "2026-01-01T00:00:00Z")?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let post_body = "{\"sender\":\"alice\",\"key\":\"s1\",\"recipient\":\"bob\",\"kind\":\"question\",\"summary\":\"over http\",\"evidence\":[]}"
+                    let r0 = raw_ask(port, "POST", "/v1/bus/post", post_body.clone(), "")?
+                    assert r0.contains("401")
+                    let rbad = raw_ask(port, "POST", "/v1/bus/post", post_body.clone(), "fbt_wrong")?
+                    assert rbad.contains("401")
+                    let r1 = raw_ask(port, "POST", "/v1/bus/post", post_body, tok.clone())?
+                    assert r1.contains("201") && r1.contains("\"sequence\":1")
+                    let post_idx = r1.find("\"message_id\":\"") ?? 0u64
+                    let after = r1[post_idx + 14..r1.len()].clone()
+                    let mid = std.text.split(after, "\"")[0].clone()
+                    let r2 = raw_ask(port, "GET", "/v1/bus/read?recipient=bob&after=0&limit=10", "", tok.clone())?
+                    assert r2.contains("200") && r2.contains("over http")
+                    let ack_body = "{\"message_id\":\"${mid}\",\"recipient\":\"bob\",\"note\":\"done\"}"
+                    let r3 = raw_ask(port, "POST", "/v1/bus/ack", ack_body, tok.clone())?
+                    assert r3.contains("200") && r3.contains("\"acknowledged\":true")
+                    let r4 = raw_ask(port, "GET", "/v1/bus/status?recipient=bob", "", tok.clone())?
+                    assert r4.contains("200") && r4.contains("AGENT_COORDINATION_STATUS_V1")
+                    let r5 = raw_ask(port, "GET", "/v1/bus/asks?recipient=bob&include_resolved=true", "", tok.clone())?
+                    assert r5.contains("200") && r5.contains("AGENT_COORDINATION_ASKS_V1")
+                    let r6 = raw_ask(port, "POST", "/v1/bus/checkpoint", "{\"recipient\":\"bob\",\"sequence\":1}", tok.clone())?
+                    assert r6.contains("200") && r6.contains("\"checkpointed\":true")
+                    let r7 = raw_ask(port, "GET", "/v1/bus/consume?recipient=bob&limit=10", "", tok.clone())?
+                    assert r7.contains("200") && r7.contains("\"cursor\":1")
+                    let r8 = raw_ask(port, "GET", "/v1/health", "", "")?
+                    assert r8.contains("200") && r8.contains("\"status\":\"ok\"")
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
+priv fn check_bus_auth(method: str, full: str, body: str, tok: str) -> () needs { std.sys.Clock, std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let qidx = full.find("?") ?? full.len()
+    let path = full[0..qidx].clone()
+    let query = if qidx < full.len() { full[qidx + 1..full.len()].clone() } else { "" }
+    let req_no = board.model.Request { method: method.clone(), path: path.clone(), query: query.clone(), headers_json: "{}".clone(), body: body.clone(), token: "".clone() }
+    let no = board.http.handle(req_no, "", "2026-01-01T00:00:01Z")?
+    assert no.status == 401
+    let req_bad = board.model.Request { method: method.clone(), path: path.clone(), query: query.clone(), headers_json: "{\"Authorization\":\"Bearer fbt_wrong\"}".clone(), body: body.clone(), token: "".clone() }
+    let bad = board.http.handle(req_bad, "", "2026-01-01T00:00:01Z")?
+    assert bad.status == 401
+    let req_good = board.model.Request { method: method.clone(), path: path.clone(), query: query, headers_json: "{\"Authorization\":\"Bearer ${tok}\"}".clone(), body: body.clone(), token: "".clone() }
+    let good = board.http.handle(req_good, "", "2026-01-01T00:00:02Z")?
+    assert good.status == 200 || good.status == 201
+    if path == "/" { assert good.body.contains("id=\"bus-table\"") }
+}
+
+test "http/bus-auth: every bus route and dashboard Bus view require a valid bearer token" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let p = board.store_bus.post(board.model.PostInput { sender: "alice", key: "auth0", recipient: "bob", task_id: "", kind: "question", summary: "auth seed", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            check_bus_auth("POST", "/v1/bus/post", "{\"sender\":\"alice\",\"key\":\"auth1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"auth post\",\"evidence\":[]}", tok.clone())?
+            check_bus_auth("GET", "/v1/bus/read?recipient=bob&after=0&limit=10", "", tok.clone())?
+            check_bus_auth("POST", "/v1/bus/ack", "{\"message_id\":\"${p.message_id}\",\"recipient\":\"bob\",\"note\":\"ok\"}", tok.clone())?
+            check_bus_auth("GET", "/v1/bus/status?recipient=bob", "", tok.clone())?
+            check_bus_auth("GET", "/v1/bus/asks?recipient=bob", "", tok.clone())?
+            check_bus_auth("GET", "/v1/bus/consume?recipient=bob&limit=10", "", tok.clone())?
+            check_bus_auth("POST", "/v1/bus/checkpoint", "{\"recipient\":\"bob\",\"sequence\":1}", tok.clone())?
+            check_bus_auth("GET", "/", "", tok)?
+        }
+    }
+}
+
+test "msg/load-shed: 1000 queued requests are shed with 503 overloaded and Retry-After" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let st = board.http.server_state_new()
+            let i: u64 = 0
+            while i < board.http.MAX_LOAD_QUEUE {
+                assert board.http.state_enter_queue(st)
+                i += 1
+            }
+            assert !board.http.state_enter_queue(st)
+            let body = "{\"sender\":\"alice\",\"key\":\"ls1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"shed\",\"evidence\":[]}"
+            let r = board.http.handle_with_state(post_req(body, ""), "", "2026-01-01T00:00:00Z", st)?
+            assert r.status == 503
+            assert r.body.contains("overloaded")
+            assert r.headers_json.contains("Retry-After")
+            i = 0
+            while i < board.http.MAX_LOAD_QUEUE {
+                board.http.state_leave_queue(st)
+                i += 1
+            }
+            assert board.http.state_enter_queue(st)
+        }
+    }
+}
+
+test "msg/shutdown: write queue cap 512, shutting_down 503 and long-poll release" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let st = board.http.server_state_new()
+            let i: u64 = 0
+            while i < board.http.MAX_WRITE_QUEUE {
+                assert board.http.state_enter_write(st)
+                i += 1
+            }
+            let body = "{\"sender\":\"alice\",\"key\":\"sh1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"full\",\"evidence\":[]}"
+            let full = board.http.handle_with_state(post_req(body, ""), "", "2026-01-01T00:00:00Z", st)?
+            assert full.status == 503 && full.body.contains("overloaded")
+            i = 0
+            while i < board.http.MAX_WRITE_QUEUE {
+                board.http.state_leave_write(st)
+                i += 1
+            }
+            let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "sh2", recipient: "bob", task_id: "", kind: "note", summary: "poll", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let poll_state = board.http.server_state_new()
+            board.http.state_shutdown(poll_state)
+            let req = board.model.Request { method: "GET".clone(), path: "/v1/bus/read".clone(), query: "recipient=bob&wait=5&after=1".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }
+            let t0 = std.perf.now_ns()
+            let r = board.http.handle_with_state(req, "", "2026-01-01T00:00:01Z", poll_state)?
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            assert r.status == 503 && r.body.contains("shutting_down")
+            assert elapsed_ms < 1000u64
+            let health = board.http.handle_with_state(board.model.Request { method: "GET".clone(), path: "/v1/health".clone(), query: "".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:02Z", poll_state)?
+            assert health.status == 503
+        }
+    }
+}
+
+test "msg/poll-cap: 2000 open polls cap returns 429 too_many_polls for read and activity" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let st = board.http.server_state_new()
+            let i: u64 = 0
+            while i < board.http.MAX_OPEN_POLLS {
+                assert board.http.state_enter_poll(st)
+                i += 1
+            }
+            let read_req = board.model.Request { method: "GET".clone(), path: "/v1/bus/read".clone(), query: "recipient=bob&wait=1&after=9".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }
+            let r = board.http.handle_with_state(read_req, "", "2026-01-01T00:00:00Z", st)?
+            assert r.status == 429 && r.body.contains("too_many_polls")
+            assert r.headers_json.contains("Retry-After")
+            let act_req = board.model.Request { method: "GET".clone(), path: "/v1/activity".clone(), query: "wait=1".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }
+            let a = board.http.handle_with_state(act_req, "", "2026-01-01T00:00:00Z", st)?
+            assert a.status == 429 && a.body.contains("too_many_polls")
+        }
+    }
+}
+
+test "msg/upload-limits: 4 concurrent uploads 429, 50MiB body 413, avatar and storage caps" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let st = board.http.server_state_new()
+            let i: u64 = 0
+            while i < board.http.MAX_CONCURRENT_UPLOADS {
+                assert board.http.state_enter_upload(st)
+                i += 1
+            }
+            let up_req = board.model.Request { method: "PUT".clone(), path: "/v1/storage/h/p".clone(), query: "".clone(), headers_json: "{}".clone(), body: "x".clone(), token: "".clone() }
+            let r = board.http.handle_with_state(up_req, "", "2026-01-01T00:00:00Z", st)?
+            assert r.status == 429
+            let st2 = board.http.server_state_new()
+            let big = std.text.repeat("x", board.model.MAX_ATTACHMENT_BYTES + 1u64)
+            let big_req = board.model.Request { method: "PUT".clone(), path: "/v1/storage/h/p".clone(), query: "".clone(), headers_json: "{}".clone(), body: big, token: "".clone() }
+            let rb = board.http.handle_with_state(big_req, "", "2026-01-01T00:00:00Z", st2)?
+            assert rb.status == 413
+            match board.rules.attachment_allowed(board.model.MAX_ATTACHMENT_BYTES + 1u64, -1, 1) {
+                board.model.Verdict.Invalid { .. } => {},
+                _ => assert false,
+            }
+            assert board.model.MAX_AVATAR_BYTES == 262144u64
+            assert board.model.MAX_STORAGE_BYTES == 2147483648u64
+            assert board.model.MAX_STORAGE_FOLDER_BYTES == 21474836480u64
+        }
+    }
+}
+
+test "http/bus-json-control: posted summary with U+0001 reads back as valid JSON" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let body = "{\"sender\":\"alice\",\"key\":\"ctrl1\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"bad\\u0001byte\",\"evidence\":[]}"
+            let r = board.http.route_bus_post(body, "", "2026-01-01T00:00:00Z")?
+            assert r.status == 201
+            let _ = std.json.Doc.parse(r.body)?
+            let page = board.http.route_bus_read("recipient=bob", "", "2026-01-01T00:00:01Z")?
+            assert page.status == 200
+            let _ = std.json.Doc.parse(page.body)?
+            assert page.body.contains("\\u0001")
+        }
+    }
+}
+
+test "http/query-decode: percent and plus decode recipient and allow equals in a value" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let p = board.store_bus.post(board.model.PostInput { sender: "alice", key: "qd1", recipient: "bob smith", task_id: "", kind: "note", summary: "hello", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let r1 = board.http.route_bus_read("recipient=bob%20smith", "", "2026-01-01T00:00:01Z")?
+            assert r1.status == 200 && r1.body.contains("\"recipient\":\"bob smith\"")
+            let r2 = board.http.route_bus_read("recipient=bob+smith", "", "2026-01-01T00:00:02Z")?
+            assert r2.status == 200 && r2.body.contains("\"recipient\":\"bob smith\"")
+            let a = board.http.route_bus_ack("", "message_id=${p.message_id}&recipient=bob+smith&note=done=yes", "2026-01-01T00:00:03Z")?
+            assert a.status == 200 && a.body.contains("\"stored_note\":\"done=yes\"")
+        }
+    }
+}

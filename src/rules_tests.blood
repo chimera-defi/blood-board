@@ -1,0 +1,457 @@
+namespace board.rules_tests;
+
+priv fn valid(v: board.model.Verdict) -> bool {
+    match v {
+        board.model.Verdict.Valid => true,
+        board.model.Verdict.Invalid { .. } => false,
+    }
+}
+
+priv fn invalid(v: board.model.Verdict) -> bool {
+    !valid(v)
+}
+
+priv fn err_code(v: board.model.Verdict) -> str {
+    match v {
+        board.model.Verdict.Valid => "",
+        board.model.Verdict.Invalid { code, .. } => code.clone(),
+    }
+}
+
+priv fn evidence_items(n: u64) -> str {
+    let s = "["
+    for i in 0..n {
+        if i > 0 { s.push(",") }
+        s.push("{\"i\":${i}}")
+    }
+    s.push("]")
+    s
+}
+
+priv fn cat(c: board.model.BacklogCategory) -> str {
+    match c {
+        board.model.BacklogCategory.Acknowledged => "acknowledged",
+        board.model.BacklogCategory.AdmittedRequests => "admitted_requests",
+        board.model.BacklogCategory.ConsumerDeclined => "consumer_declined",
+        board.model.BacklogCategory.Unreviewed => "unreviewed",
+    }
+}
+
+priv fn action_str(a: board.model.RecipientAction) -> str {
+    match a {
+        board.model.RecipientAction.Keep => "keep",
+        board.model.RecipientAction.Remap { to } => "remap:${to}",
+        board.model.RecipientAction.Retire => "retire",
+    }
+}
+
+test "bus/T02-idempotency: canonical evidence json table" {
+    assert board.rules.canonical_evidence_json("[]")? == "[]"
+    assert board.rules.canonical_evidence_json(" [ { \"b\" : 1 , \"a\" : 2 } ] ")? == "[{\"a\":2,\"b\":1}]"
+    assert board.rules.canonical_evidence_json("[{\"x\":\"é\"}]")? == r#"[{"x":"\u00e9"}]"#
+    assert board.rules.canonical_evidence_json(r#"[{"x":"\u00e9"}]"#)? == r#"[{"x":"\u00e9"}]"#
+    assert board.rules.canonical_evidence_json("[{\"n\":1.5,\"a\":[{\"z\":true,\"a\":null}]}]")? == "[{\"a\":[{\"a\":null,\"z\":true}],\"n\":1.5}]"
+    let bad_scalar = try {
+        let _ = board.rules.canonical_evidence_json("[1]")?
+        false
+    } catch { _ => true }
+    assert bad_scalar
+    let bad_object = try {
+        let _ = board.rules.canonical_evidence_json("{}")?
+        false
+    } catch { _ => true }
+    assert bad_object
+    let bad_json = try {
+        let _ = board.rules.canonical_evidence_json("[{")?
+        false
+    } catch { _ => true }
+    assert bad_json
+    let too_many = try {
+        let _ = board.rules.canonical_evidence_json(evidence_items(17))?
+        false
+    } catch { _ => true }
+    assert too_many
+    assert board.rules.canonical_evidence_json(evidence_items(16))? == evidence_items(16)
+}
+
+test "bus/T02-idempotency: message_sha256 digest table" {
+    let e = r#"[{"b":1,"a":2}]"#
+    let h1 = board.rules.message_sha256("k1", "alice", "bob", "", "note", "hi", e)?
+    let h2 = board.rules.message_sha256("k1", "alice", "bob", "", "note", "hi", r#"[{"a":2,"b":1}]"#)?
+    assert h1 == h2
+    assert h1 == "9766004de205b165bf3c0e580e044f9ee2b5656eb5e586d9209e5bc205d4ecfc"
+    assert h1.len() == 64
+    let hk = board.rules.message_sha256("k2", "alice", "bob", "", "note", "hi", e)?
+    let hs = board.rules.message_sha256("k1", "carol", "bob", "", "note", "hi", e)?
+    let hr = board.rules.message_sha256("k1", "alice", "carol", "", "note", "hi", e)?
+    let ht = board.rules.message_sha256("k1", "alice", "bob", "t1", "note", "hi", e)?
+    let hkind = board.rules.message_sha256("k1", "alice", "bob", "", "report", "hi", e)?
+    let hsum = board.rules.message_sha256("k1", "alice", "bob", "", "note", "hi!", e)?
+    let hev = board.rules.message_sha256("k1", "alice", "bob", "", "note", "hi", r#"[{"a":2}]"#)?
+    assert h1 != hk && h1 != hs && h1 != hr && h1 != ht && h1 != hkind && h1 != hsum && h1 != hev
+    let non_ascii = board.rules.message_sha256("k1", "alice", "bob", "", "note", "é", e)?
+    assert non_ascii == "e4e4d55f49bebb44b5d41054929da72e74330ab9602e54d1493627e4ac1b5ba9"
+    let bad = try {
+        let _ = board.rules.message_sha256("k1", "alice", "bob", "", "note", "hi", "[1]")?
+        false
+    } catch { _ => true }
+    assert bad
+}
+
+test "bus/T02-idempotency: board_payload_hash table" {
+    let a = board.rules.board_payload_hash("c1", "hello", "0", r#"[{"b":2},{"a":1}]"#, "", "")?
+    let b = board.rules.board_payload_hash("c1", "hello", "", r#"[{"a":1},{"b":2}]"#, "", "")?
+    assert a == b
+    assert a == "1772cbc227768b0af2edfa2f35d31c62c14af47be62b003f37f2ce21fe8d3c00"
+    let ws = board.rules.board_payload_hash("c1", "hello ", "", r#"[{"a":1},{"b":2}]"#, "", "")?
+    assert a != ws
+    let ch = board.rules.board_payload_hash("c2", "hello", "", r#"[{"a":1},{"b":2}]"#, "", "")?
+    assert a != ch
+    let id1 = board.rules.board_payload_hash("c1", "hello", "m_123", "[]", "", "")?
+    let id2 = board.rules.board_payload_hash("c1", "hello", "m_123", "[]", "", "")?
+    assert id1 == id2
+    let bad = try {
+        let _ = board.rules.board_payload_hash("c1", "hello", "", "not json", "", "")?
+        false
+    } catch { _ => true }
+    assert bad
+    let badshape = try {
+        let _ = board.rules.board_payload_hash("c1", "hello", "", "{}", "", "")?
+        false
+    } catch { _ => true }
+    assert badshape
+}
+
+test "bus/T02-idempotency: checkpoint_digest table" {
+    let d1 = board.rules.checkpoint_digest("", "c1", "alice", 1, "step")?
+    assert d1 == "6d8bc0e38e92d9e14558ed61871b6d57ee969a562fbd9e0f52852f0c394d81ed"
+    assert d1 == board.rules.checkpoint_digest("", "c1", "alice", 1, "step")?
+    assert d1 != board.rules.checkpoint_digest("", "c1", "alice", 1, "step2")?
+    assert d1 != board.rules.checkpoint_digest("p", "c1", "alice", 1, "step")?
+    assert d1 != board.rules.checkpoint_digest("", "c1", "alice", 2, "step")?
+}
+
+test "bus/T01-append-limits: field validation table" {
+    assert valid(board.rules.validate_bus_fields("alice", "k", "bob", "", "note", "hi", "[]"))
+    assert valid(board.rules.validate_bus_fields(std.text.repeat("a", 64), std.text.repeat("k", 128), std.text.repeat("b", 64), std.text.repeat("t", 128), std.text.repeat("n", 64), std.text.repeat("s", 4000), "[]"))
+    assert invalid(board.rules.validate_bus_fields(" ", "k", "bob", "", "note", "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", " ", "bob", "", "note", "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", "k", " ", "", "note", "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", "k", "bob", "", " ", "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", "k", "bob", "", "note", " ", "[]"))
+    assert invalid(board.rules.validate_bus_fields(std.text.repeat("a", 65), "k", "bob", "", "note", "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", std.text.repeat("k", 129), "bob", "", "note", "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", "k", std.text.repeat("b", 65), "", "note", "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", "k", "bob", std.text.repeat("t", 129), "note", "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", "k", "bob", "", std.text.repeat("n", 65), "hi", "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", "k", "bob", "", "note", std.text.repeat("s", 4001), "[]"))
+    assert invalid(board.rules.validate_bus_fields("alice", "k", "bob", "", "note", "hi", evidence_items(17)))
+    assert valid(board.rules.validate_board_fields("hi", 0))
+    assert valid(board.rules.validate_board_fields(std.text.repeat("a", 65536), 16))
+    assert invalid(board.rules.validate_board_fields("   ", 0))
+    assert invalid(board.rules.validate_board_fields(std.text.repeat("a", 65537), 0))
+    assert invalid(board.rules.validate_board_fields("hi", 17))
+    assert err_code(board.rules.validate_board_fields(" ", 0)) == "INVALID_INPUT"
+}
+
+test "bus/T01-append-limits: reserved senders and recipient resolution table" {
+    let rcfg = r#"["camp-bot","relay-x","queue-bot"]"#
+    assert board.rules.is_reserved_sender_in("camp-bot", rcfg)
+    assert board.rules.is_reserved_sender_in("relay-x", rcfg)
+    assert board.rules.is_reserved_sender_in("queue-bot", rcfg)
+    assert !board.rules.is_reserved_sender_in("alice", rcfg)
+    assert !board.rules.is_reserved_sender_in("Camp-Bot", rcfg)
+    assert !board.rules.is_reserved_sender("camp-bot")
+    assert !board.rules.is_reserved_sender("alice")
+    let succ = r#"{"old":"new"}"#
+    let retired = r#"["gone","old"]"#
+    assert action_str(board.rules.resolve_recipient("bob", succ, retired)?) == "keep"
+    assert action_str(board.rules.resolve_recipient("old", succ, "[]")?) == "remap:new"
+    assert action_str(board.rules.resolve_recipient("gone", succ, retired)?) == "retire"
+    assert action_str(board.rules.resolve_recipient("old", succ, retired)?) == "retire"
+    assert action_str(board.rules.resolve_recipient("nobody", succ, retired)?) == "keep"
+    let bad = try {
+        let _ = board.rules.resolve_recipient("bob", "{", "[]")?
+        false
+    } catch { _ => true }
+    assert bad
+}
+
+test "bus/T05-pickup-upgrade: pickup parser and resolution table" {
+    assert board.rules.pickup_word_tuple("  ")? == ""
+    assert board.rules.pickup_word_tuple("read")? == "read"
+    assert board.rules.pickup_word_tuple("ACK 👍")? == "ack"
+    assert board.rules.pickup_word_tuple("Working on it!")? == "working on it"
+    assert board.rules.pickup_word_tuple("DONE ✅")? == "done"
+    assert board.rules.pickup_word_tuple("  Note,\tREAD; seen  ")? == "note read seen"
+    assert !board.rules.ack_note_resolves("")
+    assert !board.rules.ack_note_resolves("   ")
+    assert !board.rules.ack_note_resolves("read")
+    assert !board.rules.ack_note_resolves("ACK 👍")
+    assert !board.rules.ack_note_resolves("working on it")
+    assert board.rules.ack_note_resolves("fixed and merged")
+    assert board.rules.is_pickup_note("")
+    assert board.rules.is_pickup_note("seen")
+    assert board.rules.is_pickup_note("ok")
+    assert board.rules.is_pickup_note("got it")
+    assert board.rules.is_pickup_note("noted")
+    assert !board.rules.is_pickup_note("done")
+}
+
+test "bus/T06-dismissal-refusal: automated senders from config and refusal table" {
+    let cfg = r#"["bot-a","relay-x"]"#
+    assert board.rules.is_automated_sender_in("bot-a", cfg)
+    assert board.rules.is_automated_sender_in("relay-x", cfg)
+    assert !board.rules.is_automated_sender_in("bot-a-x", cfg)
+    assert !board.rules.is_automated_sender_in("alice", cfg)
+    assert board.rules.is_automated_sender_config("bot-a", cfg)
+    assert board.rules.is_automated_sender_config("relay-x", r#"{"automated_senders":["bot-a","relay-x"]}"#)
+    assert !board.rules.is_automated_sender_config("alice", r#"{"automated_senders":["bot-a"]}"#)
+    assert !board.rules.is_automated_sender("bot-a")
+    assert !board.rules.is_automated_sender("bot-a")
+    assert board.rules.dismissal_refused("wrong mailbox", "chatgpt", "ASK")
+    assert board.rules.dismissal_refused("wrong mailbox", "alice", "JOB_REQUEST")
+    assert board.rules.dismissal_refused("stale", "chatgpt", "ASK")
+    assert board.rules.dismissal_refused("misroute", "alice", "ASK")
+    assert board.rules.dismissal_refused("bounced", "alice", "ASK")
+    assert board.rules.dismissal_refused("not mine", "alice", "ASK")
+    assert board.rules.dismissal_refused("out of scope", "alice", "ASK")
+    assert !board.rules.dismissal_refused("wrong mailbox, forwarded to bob", "chatgpt", "ASK")
+    assert !board.rules.dismissal_refused("stale, done", "chatgpt", "ASK")
+    assert !board.rules.dismissal_refused("stale, fixed", "chatgpt", "ASK")
+    assert !board.rules.dismissal_refused("stale, resolved", "chatgpt", "ASK")
+    assert !board.rules.dismissal_refused_with("wrong mailbox", "bot-a", "ASK", cfg)
+    assert board.rules.dismissal_refused_with("wrong mailbox", "alice", "ASK", cfg)
+    assert board.rules.dismissal_refused_with("wrong mailbox", "alice", "FYI", cfg)
+    assert !board.rules.dismissal_refused("wrong mailbox", "chatgpt", "note")
+    assert !board.rules.dismissal_refused("wrong mailbox", "chatgpt", "receipt")
+    assert !board.rules.dismissal_refused("wrong mailbox", "chatgpt", "task_completed")
+    assert board.rules.dismissal_refused("wrong mailbox", "chatgpt", "alert")
+    assert valid(board.rules.validate_ack_note("", "alice", "ASK"))
+    assert valid(board.rules.validate_ack_note(std.text.repeat("a", 1000), "alice", "ASK"))
+    assert invalid(board.rules.validate_ack_note(std.text.repeat("a", 1001), "alice", "ASK"))
+    assert invalid(board.rules.validate_ack_note("wrong mailbox", "chatgpt", "ASK"))
+    assert valid(board.rules.validate_ack_note("wrong mailbox, forwarded to bob", "chatgpt", "ASK"))
+    assert valid(board.rules.validate_ack_note_with("wrong mailbox", "bot-a", "ASK", cfg))
+    assert invalid(board.rules.validate_ack_note_with("wrong mailbox", "alice", "ASK", cfg))
+}
+
+priv fn hex_str(s: str) -> str fails { std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(s)?
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+test "bus/T05-pickup-upgrade, T06-dismissal-refusal: golden vectors for pickup and dismissal rules" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("conformance/bus_rules_golden.tsv")?
+        let checked = 0u64
+        for line in raw.split("\n") {
+            let l = line.trim()
+            if l.is_empty() || l.starts_with("#") { continue }
+            let f = l.split("\t")
+            if f[0] == "pickup" {
+                let note = hex_str(f[1])?
+                assert board.rules.ack_note_resolves(note) == (f[2] == "1")
+                assert board.rules.is_pickup_note(note) == (f[3] == "1")
+                checked += 1
+            } else if f[0] == "kind" {
+                let kind = hex_str(f[1])?
+                assert board.rules.kind_class(kind) == f[2]
+                checked += 1
+            } else if f[0] == "dismiss" {
+                let note = hex_str(f[1])?
+                let kind = hex_str(f[2])?
+                let sender = hex_str(f[3])?
+                assert board.rules.dismissal_refused_with(note, sender, kind, "[]") == (f[4] == "1")
+                checked += 1
+            }
+        }
+        assert checked == 1412u64
+    }
+}
+
+test "bus/T10-disposition: disposition validation table" {
+    assert valid(board.rules.validate_disposition("CONSUMED", "ok", "short"))
+    assert valid(board.rules.validate_disposition("REJECTED", "ok", "short"))
+    assert valid(board.rules.validate_disposition("IGNORED", "ok", "short"))
+    assert valid(board.rules.validate_disposition("FAILED_RETRYABLE", "ok", "short"))
+    assert valid(board.rules.validate_disposition("FAILED_FINAL", "ok", "short"))
+    assert valid(board.rules.validate_disposition("ROUTED", "ok", "short"))
+    assert invalid(board.rules.validate_disposition("DONE", "ok", "short"))
+    assert invalid(board.rules.validate_disposition("CONSUMED", " ", "short"))
+    assert invalid(board.rules.validate_disposition("CONSUMED", "ok", std.text.repeat("d", 401)))
+    assert valid(board.rules.validate_disposition("CONSUMED", "ok", std.text.repeat("d", 400)))
+    let with_nl = "${std.text.repeat("d", 400)}\n\r\n"
+    assert valid(board.rules.validate_disposition("CONSUMED", "ok", with_nl))
+    assert invalid(board.rules.validate_disposition("CONSUMED", "ok", "${std.text.repeat("d", 400)}x"))
+}
+
+test "bus/T13-decision-reply: decision request table" {
+    let ok = r#"[{"type":"decision_request","options":["a","b"],"recommended":1}]"#
+    assert valid(board.rules.validate_decision_request(ok))
+    assert valid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","b","c","d","e","f"],"recommended":6}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a"],"recommended":1}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["1","2","3","4","5","6","7"],"recommended":1}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","b"],"recommended":0}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","b"],"recommended":3}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a",""],"recommended":1}]"#))
+    assert invalid(board.rules.validate_decision_request("[{\"type\":\"decision_request\",\"options\":[\"a\",\"${std.text.repeat("b", 201)}\"],\"recommended\":1}]"))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","EXECUTION_APPROVED_HUMAN"],"recommended":1}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","execution_approved_human"],"recommended":1}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","Execution_Approved_Human"],"recommended":1}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","b"],"recommended":1},{"type":"meta"}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"other","options":["a","b"],"recommended":1}]"#))
+}
+
+test "bus/T13-decision-reply: decision purity table" {
+    let req = r#"[{"type":"decision_request","options":["a","b"],"recommended":1}]"#
+    assert valid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":7,"choice":2}]"#, req))
+    assert invalid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":7,"choice":0}]"#, req))
+    assert invalid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":7,"choice":3}]"#, req))
+    assert invalid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":-1,"choice":1}]"#, req))
+    assert invalid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":"7","choice":1}]"#, req))
+    assert invalid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":7,"choice":1,"note":"EXECUTION_APPROVED_HUMAN"}]"#, req))
+    assert invalid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":7,"choice":1,"note":"execution_approved_human"}]"#, req))
+    assert invalid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":7,"choice":1}]"#, r#"[{"type":"decision_request","options":["a","Execution_approved_human"],"recommended":1}]"#))
+    let req_id = r#"[{"type":"decision_request","options":["a","b"],"recommended":1,"message_id":7}]"#
+    assert valid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":7,"choice":1}]"#, req_id))
+    assert invalid(board.rules.validate_decision(r#"[{"type":"decision","reply_to":8,"choice":1}]"#, req_id))
+    let untyped = r#"[{"reply_to":7,"choice":2}]"#
+    assert valid(board.rules.validate_decision(untyped, req))
+    assert invalid(board.rules.validate_decision(r#"[{"reply_to":8,"choice":2}]"#, req_id))
+    assert invalid(board.rules.validate_decision(r#"[{"note":"no reply"}]"#, req))
+}
+
+test "checkpoint rule table" {
+    let base = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 0, body: "hello", prev_digest: "", digest: "", promote: false }
+    assert valid(board.rules.validate_checkpoint_write(base, 0, ""))
+    assert invalid(board.rules.validate_checkpoint_write(base, 2, "d"))
+    let first_promote = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 0, body: "hello", prev_digest: "", digest: "d", promote: true }
+    assert invalid(board.rules.validate_checkpoint_write(first_promote, 0, ""))
+    let wrong_prev = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 2, body: "hello", prev_digest: "bad", digest: "new", promote: true }
+    assert invalid(board.rules.validate_checkpoint_write(wrong_prev, 2, "good"))
+    let good_promote = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 2, body: "hello", prev_digest: "good", digest: "new", promote: true }
+    assert valid(board.rules.validate_checkpoint_write(good_promote, 2, "good"))
+    let no_digest = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 2, body: "hello", prev_digest: "good", digest: "", promote: true }
+    assert invalid(board.rules.validate_checkpoint_write(no_digest, 2, "good"))
+    let downgrade = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 2, body: "hello", prev_digest: "good", digest: "new", promote: false }
+    assert invalid(board.rules.validate_checkpoint_write(downgrade, 2, "good"))
+    let stale = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 1, body: "hello", prev_digest: "", digest: "", promote: false }
+    assert invalid(board.rules.validate_checkpoint_write(stale, 2, "good"))
+    let long_body = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 0, body: std.text.repeat("b", 4001), prev_digest: "", digest: "", promote: false }
+    assert invalid(board.rules.validate_checkpoint_write(long_body, 0, ""))
+    let max_body = board.model.CheckpointWrite { campaign: "c", actor: "alice", expected_revision: 0, body: std.text.repeat("b", 4000), prev_digest: "", digest: "", promote: false }
+    assert valid(board.rules.validate_checkpoint_write(max_body, 0, ""))
+}
+
+test "limits and clamps rule table" {
+    assert board.rules.clamp_bus_limit(-5) == 1
+    assert board.rules.clamp_bus_limit(0) == 1
+    assert board.rules.clamp_bus_limit(1) == 1
+    assert board.rules.clamp_bus_limit(100) == 100
+    assert board.rules.clamp_bus_limit(500) == 100
+    assert board.rules.clamp_board_limit(0) == 1
+    assert board.rules.clamp_board_limit(1) == 1
+    assert board.rules.clamp_board_limit(500) == 500
+    assert board.rules.clamp_board_limit(501) == 500
+    assert board.rules.clamp_board_limit(-1) == 1
+    assert board.rules.clamp_ack_batch(0) == 1
+    assert board.rules.clamp_ack_batch(1) == 1
+    assert board.rules.clamp_ack_batch(200) == 200
+    assert board.rules.clamp_ack_batch(201) == 200
+    assert board.rules.clamp_ack_batch(-3) == 1
+}
+
+test "thread root and posting visibility rule tables" {
+    assert board.rules.thread_root("m1", "", true) == "m1"
+    assert board.rules.thread_root("m1", "m1", false) == "m1"
+    assert board.rules.thread_root("m3", "m1", false) == "m1"
+    assert board.rules.thread_root("", "", false) == ""
+    assert board.rules.thread_root("m2", "m2", true) == "m2"
+    assert board.rules.thread_root("m2", "m1", true) == "m2"
+    assert board.rules.thread_root("m3", "", false) == "m3"
+    assert board.rules.posting_allowed("normal", true, false)
+    assert !board.rules.posting_allowed("human_only", true, false)
+    assert board.rules.posting_allowed("human_only", false, false)
+    assert !board.rules.posting_allowed("agent_only", false, true)
+    assert board.rules.posting_allowed("agent_only", true, false)
+    assert !board.rules.posting_allowed("admin_only", false, false)
+    assert board.rules.posting_allowed("admin_only", true, true)
+    assert !board.rules.posting_allowed("other", true, true)
+    assert board.rules.channel_visible("public", false, false)
+    assert !board.rules.channel_visible("private", false, false)
+    assert board.rules.channel_visible("private", true, false)
+    assert board.rules.channel_visible("private", false, true)
+    assert !board.rules.channel_visible("dm", false, true)
+    assert board.rules.channel_visible("dm", true, false)
+    assert !board.rules.channel_visible("weird", true, true)
+}
+
+test "msg/roles: ownership and last-admin rule tables" {
+    assert !board.rules.agent_outranks_owner("alice", "alice")
+    assert board.rules.agent_outranks_owner("alice", "bob")
+    assert !board.rules.agent_outranks_owner("", "bob")
+    assert board.rules.agent_outranks_owner("alice", "alice-2")
+    assert board.rules.last_admin_guard("admin", "member", true)
+    assert !board.rules.last_admin_guard("admin", "member", false)
+    assert !board.rules.last_admin_guard("member", "member", true)
+    assert board.rules.last_admin_guard("admin", "disabled", true)
+    assert !board.rules.last_admin_guard("admin", "admin", true)
+}
+
+test "assets checksums expiry filename rule tables" {
+    assert board.rules.avatar_allowed(100, "image/png")
+    assert board.rules.avatar_allowed(262144, "image/jpeg")
+    assert board.rules.avatar_allowed(1, "image/webp")
+    assert board.rules.avatar_allowed(1, "image/gif")
+    assert !board.rules.avatar_allowed(100, "image/svg+xml")
+    assert !board.rules.avatar_allowed(0, "image/png")
+    assert !board.rules.avatar_allowed(262145, "image/png")
+    assert valid(board.rules.attachment_allowed(1024, 1024, 1))
+    assert valid(board.rules.attachment_allowed(1024, -1, 1))
+    assert valid(board.rules.attachment_allowed(52428800, 52428800, 16))
+    assert invalid(board.rules.attachment_allowed(52428801, 52428801, 1))
+    assert invalid(board.rules.attachment_allowed(9, 10, 1))
+    assert invalid(board.rules.attachment_allowed(10, 10, 17))
+    assert board.rules.checksum_matches("abc123", "abc123")
+    assert !board.rules.checksum_matches("abc123", "abc124")
+    assert !board.rules.checksum_matches("ABC123", "abc123")
+    assert board.rules.checksum_matches("", "")
+    assert !board.rules.checksum_matches("abc", "abcd")
+    assert board.rules.expires_at(100, 120) == 220
+    assert board.rules.expires_at(100, 0) == 100
+    assert board.rules.expires_at(100, -5) == 100
+    assert board.rules.expires_at(i64.MAX - 1, 10) == i64.MAX
+    assert board.rules.expires_at(0, 120) == 120
+    assert valid(board.rules.safe_filename("report.pdf"))
+    assert invalid(board.rules.safe_filename("../x"))
+    assert invalid(board.rules.safe_filename("a/b"))
+    assert invalid(board.rules.safe_filename("a\\b"))
+    assert invalid(board.rules.safe_filename(""))
+    assert invalid(board.rules.safe_filename(" "))
+    assert invalid(board.rules.safe_filename(" lead"))
+    assert invalid(board.rules.safe_filename("trail "))
+    assert invalid(board.rules.safe_filename("."))
+    assert invalid(board.rules.safe_filename(".."))
+    assert invalid(board.rules.safe_filename("bad${std.text.from_scalar(1u32)}name"))
+    assert invalid(board.rules.safe_filename(std.text.repeat("a", 256)))
+    assert valid(board.rules.safe_filename(std.text.repeat("a", 255)))
+}
+
+test "bus/T24-backlog: backlog category matrix" {
+    assert cat(board.rules.backlog_category(true, "note", "CONSUMED", "")) == "acknowledged"
+    assert cat(board.rules.backlog_category(true, "JOB_REQUEST", "CONSUMED", "j1")) == "acknowledged"
+    assert cat(board.rules.backlog_category(false, "JOB_REQUEST", "CONSUMED", "j1")) == "admitted_requests"
+    assert cat(board.rules.backlog_category(false, "JOB_REQUEST", "CONSUMED", "")) == "unreviewed"
+    assert cat(board.rules.backlog_category(false, "note", "CONSUMED", "j1")) == "unreviewed"
+    assert cat(board.rules.backlog_category(false, "note", "IGNORED", "")) == "consumer_declined"
+    assert cat(board.rules.backlog_category(false, "note", "REJECTED", "j1")) == "consumer_declined"
+    assert cat(board.rules.backlog_category(false, "ASK", "FAILED_RETRYABLE", "")) == "unreviewed"
+    assert cat(board.rules.backlog_category(false, "ASK", "ROUTED", "")) == "unreviewed"
+}
+
+test "normalize_error_code helper" {
+    assert board.rules.normalize_error_code("invalid input") == "invalid_input"
+    assert board.rules.normalize_error_code("INVALID_INPUT") == "invalid_input"
+    assert board.rules.normalize_error_code("  Module-NotFound ") == "module_notfound"
+}

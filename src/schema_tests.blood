@@ -1,0 +1,303 @@
+namespace board.schema_tests;
+
+
+priv fn token_hash(token: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token).view_of()))
+}
+
+test "msg/store-pragmas: WAL FULL FK timeout are applied" {
+    provide { std.sys.Host } {
+    assert board.schema.pragmas().contains("journal_mode=WAL")
+    assert board.schema.pragmas().contains("synchronous=FULL")
+    assert board.schema.pragmas().contains("foreign_keys=ON")
+    assert board.schema.pragmas().contains("busy_timeout=10000")
+    let t = std.r#test.TempDir.with_prefix("board-pragmas")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+        assert sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1
+        assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 10000
+        assert board.schema.integrity_ok()?
+        assert board.schema.schema_version()? == 1
+    }
+    }
+}
+
+test "msg/store-migrate: v0 initialises v1, newer version refused" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-migrate")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    let pre = t.join("board.db.pre-v1.bak")?
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        assert board.schema.schema_version()? == 0
+        board.schema.backup_to(pre)?
+        assert std.sys.Fs.exists(pre)?
+        board.schema.ensure_schema()?
+        assert board.schema.schema_version()? == 1
+        let migs = sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations", [])?
+        assert migs == 1
+        assert board.schema.migration_sql(1)? == board.schema.schema_sql()
+    }
+    let t2 = std.r#test.TempDir.with_prefix("board-newer")?
+    defer std.r#test.TempDir.close(move t2)?
+    let db2 = t2.join("board.db")?
+    provide { sql.sqlite.Open(db2, trusted: true, busy_ms: 30000) } {
+        sql.sqlite.Sqlite.pragma_exec("user_version = 999")?
+    }
+    provide { sql.sqlite.Open(db2, trusted: true, busy_ms: 30000) } {
+        let refused = try {
+            board.schema.ensure_schema()?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+    provide { sql.sqlite.Open(db2, trusted: true, busy_ms: 30000) } {
+        let bad = try {
+            let _ = board.schema.migration_sql(999)?
+            false
+        } catch { _ => true }
+        assert bad
+        assert board.schema.migration_sql(1)?.contains("CREATE TABLE coordination_messages")
+    }
+    let t3 = std.r#test.TempDir.with_prefix("board-sql")?
+    defer std.r#test.TempDir.close(move t3)?
+    let db3 = t3.join("board.db")?
+    provide { sql.sqlite.Open(db3, trusted: true, busy_ms: 30000) } {
+        sql.sqlite.Sqlite.pragma_exec("user_version = 2")?
+    }
+    provide { sql.sqlite.Open(db3, trusted: true, busy_ms: 30000) } {
+        let refused = try {
+            board.schema.ensure_schema()?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+    }
+}
+
+test "msg/store-idempotent: repeat ensure_schema keeps one migration" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-idem")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        board.schema.ensure_schema()?
+        board.schema.ensure_schema()?
+        assert board.schema.schema_version()? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM schema_migrations", [])? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='coordination_messages'", [])? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages'", [])? == 1
+    }
+    }
+}
+
+test "msg/cli-backup: backup makes an independent readable database and refuses overwrite" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-backup")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    let out = t.join("backup.db")?
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('theme', 'dark', '2026-01-01T00:00:00Z')", [])?
+        board.schema.backup_to(out)?
+    }
+    assert std.sys.Fs.exists(out)?
+    provide { sql.sqlite.Open(out, trusted: true, busy_ms: 30000) } {
+        assert board.schema.integrity_ok()?
+        assert board.schema.schema_version()? == 1
+        let theme = sql.scalar<str>("SELECT value FROM settings WHERE key = 'theme'", [])?
+        assert theme == "dark"
+        let refused = try {
+            board.schema.backup_to(out)?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+    }
+}
+
+test "msg/store-layout: token file is written atomically with 0600 mode and read back" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-token")?
+    defer std.r#test.TempDir.close(move t)?
+    let tok = t.join("operator.token")?
+    board.schema.write_token_file(tok, "fbt_abc.def")?
+    let st = std.sys.Fs.stat(tok)?
+    assert (st.mode & 0o777u16) == 0o600
+    assert board.schema.read_token_file(tok)? == "fbt_abc.def"
+    board.schema.write_token_file(tok, "fbt_new.token\n")?
+    let st2 = std.sys.Fs.stat(tok)?
+    assert (st2.mode & 0o777u16) == 0o600
+    assert board.schema.read_token_file(tok)? == "fbt_new.token"
+    let missing = try {
+        let _ = board.schema.read_token_file(t.join("absent.token")?)?
+        false
+    } catch { _ => true }
+    assert missing
+    }
+}
+
+test "msg/cli-rotate-token: rotation revokes old credential and updates file" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-rotate")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    let tok = t.join("operator.token")?
+    let old_token = "fbt_0000000000000000.old"
+    board.schema.write_token_file(tok, old_token)?
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        let _ = sql.exec("INSERT INTO principals(id, kind, role, name, created_at) VALUES('p1', 'user', 'admin', 'operator', '2026-01-01T00:00:00Z')", [])?
+        let _ = sql.exec("INSERT INTO credentials(id, principal_id, token_hash, token_prefix, created_at, revoked_at) VALUES('c1', 'p1', ?, ?, '2026-01-01T00:00:00Z', NULL)", [sql.text(token_hash(old_token)), sql.text("fbt_0000000000000000")])?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM credentials WHERE revoked_at IS NULL", [])? == 1
+    }
+    let new_token = ""
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        new_token = board.schema.rotate_operator_token(t.path(), true)?
+    }
+    assert new_token.starts_with("fbt_")
+    assert new_token != old_token
+    assert board.schema.read_token_file(tok)? == new_token
+    let st = std.sys.Fs.stat(tok)?
+    assert (st.mode & 0o777u16) == 0o600
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM credentials WHERE revoked_at IS NULL", [])? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM credentials WHERE token_hash = ? AND revoked_at IS NULL", [sql.text(token_hash(old_token))])? == 0
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM credentials WHERE token_hash = ? AND revoked_at IS NULL", [sql.text(token_hash(new_token))])? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM credentials WHERE principal_id = 'p1'", [])? == 2
+        // partial unique index refuses a second active credential
+        let dup = try {
+            let _ = sql.exec("INSERT INTO credentials(id, principal_id, token_hash, token_prefix, created_at, revoked_at) VALUES('c3', 'p1', 'otherhash', 'fbt', '2026-01-01T00:00:00Z', NULL)", [])?
+            false
+        } catch { _ => true }
+        assert dup
+    }
+    }
+}
+
+test "msg/store-coexist: bus and board tables share one database with FKs and independent sequences" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-coexist")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        let _ = sql.exec("INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, kind, summary, evidence_json, message_sha256, created_at) VALUES('msg-1', 'k1', 'alice', 'bob', 'note', 'hello bus', '[]', 'hash', '2026-01-01T00:00:00Z')", [])?
+        let bus_seq = sql.scalar<i64>("SELECT sequence FROM coordination_messages WHERE message_id = 'msg-1'", [])?
+        assert bus_seq == 1
+        let _ = sql.exec("INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at) VALUES('msg-1', 'bob', 'ACKNOWLEDGED', '', '2026-01-01T00:00:01Z')", [])?
+        let fk = try {
+            let _ = sql.exec("INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at) VALUES('missing', 'bob', 'ACKNOWLEDGED', '', '2026-01-01T00:00:01Z')", [])?
+            false
+        } catch { _ => true }
+        assert fk
+        let _ = sql.exec("INSERT INTO principals(id, kind, role, name, created_at) VALUES('p1', 'user', 'member', 'alice', '2026-01-01T00:00:00Z')", [])?
+        let _ = sql.exec("INSERT INTO channels(id, name, created_by, created_at) VALUES('ch1', 'general', 'p1', '2026-01-01T00:00:00Z')", [])?
+        let _ = sql.exec("INSERT INTO messages(id, channel_id, seq, sender_id, body, created_at) VALUES('m1', 'ch1', 1, 'p1', 'hello board', '2026-01-01T00:00:00Z')", [])?
+        let board_seq = sql.scalar<i64>("SELECT seq FROM messages WHERE id = 'm1'", [])?
+        assert board_seq == 1
+        let fts_bus = sql.scalar<i64>("SELECT COUNT(*) FROM bus_messages_fts WHERE bus_messages_fts MATCH 'hello'", [])?
+        assert fts_bus == 1
+        let fts_board = sql.scalar<i64>("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'hello'", [])?
+        assert fts_board == 1
+        assert board.schema.integrity_ok()?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('coordination_messages','coordination_acks','coordination_consumers','coordination_dispositions','coordination_deliveries','bus_checkpoints','settings','principals','credentials','channels','channel_members','messages','reactions','pins','tasks','attachments','docs','presence')", [])? == 18
+    }
+    }
+}
+
+
+test "schema ensures on memory database" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            assert board.schema.schema_version()? == 1
+            board.schema.ensure_schema()?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='coordination_messages'", [])? == 1
+        }
+    }
+}
+
+test "schema/configure_connection: FULL durability is restored and read back" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-full")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+        board.schema.configure_connection()?
+        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+        assert sql.sqlite.Sqlite.pragma_i64("foreign_keys")? == 1
+        assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 10000
+        assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+    }
+    }
+}
+
+test "schema/capture-unacked: capture columns, bus_bodies, unacked triggers and rebuild" {
+    provide { std.sys.Host } {
+    let t = std.r#test.TempDir.with_prefix("board-capture")?
+    defer std.r#test.TempDir.close(move t)?
+    let db = t.join("board.db")?
+    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        board.schema.ensure_schema()?
+        let _ = sql.exec("INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, kind, summary, evidence_json, message_sha256, created_at) VALUES('mail-1', 'k1', 'alice', 'bob', 'note', 'hi', '[]', 'hash', '2026-01-01T00:00:00Z')", [])?
+        assert sql.scalar<str>("SELECT class FROM coordination_messages WHERE message_id = 'mail-1'", [])? == "mail"
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = 'bob' AND message_id = 'mail-1'", [])? == 1
+        let _ = sql.exec("INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, kind, summary, evidence_json, message_sha256, created_at, class, \"from\", \"to\", via, outcome, session) VALUES('copy-1', 'k2', 'alice', 'bob', 'note', 'hi copy', '[]', 'hash', '2026-01-01T00:00:01Z', 'copy', 'alice', 'bob', 'hook', 'sent', 'sess-1')", [])?
+        assert sql.scalar<str>("SELECT class FROM coordination_messages WHERE message_id = 'copy-1'", [])? == "copy"
+        assert sql.scalar<str>("SELECT \"from\" FROM coordination_messages WHERE message_id = 'copy-1'", [])? == "alice"
+        assert sql.scalar<str>("SELECT \"to\" FROM coordination_messages WHERE message_id = 'copy-1'", [])? == "bob"
+        assert sql.scalar<str>("SELECT via FROM coordination_messages WHERE message_id = 'copy-1'", [])? == "hook"
+        assert sql.scalar<str>("SELECT outcome FROM coordination_messages WHERE message_id = 'copy-1'", [])? == "sent"
+        assert sql.scalar<str>("SELECT session FROM coordination_messages WHERE message_id = 'copy-1'", [])? == "sess-1"
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'copy-1'", [])? == 0
+        let bad_class = try {
+            let _ = sql.exec("INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, kind, summary, evidence_json, message_sha256, created_at, class) VALUES('bad-1', 'k3', 'alice', 'bob', 'note', 'hi', '[]', 'hash', '2026-01-01T00:00:02Z', 'other')", [])?
+            false
+        } catch { _ => true }
+        assert bad_class
+        let _ = sql.exec("INSERT INTO bus_bodies(sequence, body) SELECT sequence, 'body text' FROM coordination_messages WHERE message_id = 'mail-1'", [])?
+        assert sql.scalar<str>("SELECT body FROM bus_bodies WHERE sequence = (SELECT sequence FROM coordination_messages WHERE message_id = 'mail-1')", [])? == "body text"
+        let _ = sql.exec("INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, kind, summary, evidence_json, message_sha256, created_at) VALUES('mail-2', 'k4', 'alice', 'carol', 'note', 'hi2', '[]', 'hash', '2026-01-01T00:00:03Z')", [])?
+        let _ = sql.exec("INSERT INTO bus_bodies(sequence, body) SELECT sequence, ? FROM coordination_messages WHERE message_id = 'mail-2'", [sql.text(std.text.repeat("x", 65536))])?
+        assert sql.scalar<i64>("SELECT length(CAST(body AS BLOB)) FROM bus_bodies WHERE sequence = (SELECT sequence FROM coordination_messages WHERE message_id = 'mail-2')", [])? == 65536
+        let too_big = try {
+            let _ = sql.exec("INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, kind, summary, evidence_json, message_sha256, created_at) VALUES('mail-3', 'k5', 'alice', 'carol', 'note', 'hi3', '[]', 'hash', '2026-01-01T00:00:04Z')", [])?
+            let _ = sql.exec("INSERT INTO bus_bodies(sequence, body) SELECT sequence, ? FROM coordination_messages WHERE message_id = 'mail-3'", [sql.text(std.text.repeat("x", 65537))])?
+            false
+        } catch { _ => true }
+        assert too_big
+        let fk = try {
+            let _ = sql.exec("INSERT INTO bus_bodies(sequence, body) VALUES(999999, 'orphan')", [])?
+            false
+        } catch { _ => true }
+        assert fk
+        let _ = sql.exec("INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at) VALUES('mail-1', 'bob', 'ACKNOWLEDGED', '', '2026-01-01T00:00:05Z')", [])?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'mail-1'", [])? == 0
+        let _ = sql.exec("INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at) VALUES('copy-1', 'bob', 'ACKNOWLEDGED', '', '2026-01-01T00:00:06Z')", [])?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'copy-1'", [])? == 0
+        let _ = sql.exec("DELETE FROM coordination_acks WHERE message_id = 'mail-1' AND recipient = 'bob'", [])?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'mail-1'", [])? == 1
+        let _ = sql.exec("DELETE FROM coordination_acks WHERE message_id = 'copy-1' AND recipient = 'bob'", [])?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'copy-1'", [])? == 0
+        let _ = sql.exec("DELETE FROM coordination_unacked", [])?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked", [])? == 0
+        board.schema.rebuild_unacked_index()?
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked", [])? == 3
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'copy-1'", [])? == 0
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'mail-1'", [])? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'mail-2'", [])? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE message_id = 'mail-3'", [])? == 1
+        assert board.schema.integrity_ok()?
+    }
+    }
+}
