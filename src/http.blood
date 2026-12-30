@@ -651,8 +651,9 @@ priv fn srv_has_data(kind: u8, res: board.model.Response) -> bool {
     res.body.contains("\"items\":[{")
 }
 
-priv fn srv_err_res(e: board.model.Error) -> board.model.Response {
-    match e {
+priv fn srv_handle(req: board.model.Request, state: ServerState) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } {
+    let at = try { now_iso()? } catch { _ => "1970-01-01T00:00:00Z" }
+    try { handle_with_state(req, "", at, state)? } catch {
         board.model.Error.Invalid { code, message } => err_json(400, code.clone(), message.clone()),
         board.model.Error.Unauthorized => err_json(401, "unauthorized", "invalid or missing token"),
         board.model.Error.Forbidden => err_json(403, "forbidden", "forbidden"),
@@ -660,14 +661,8 @@ priv fn srv_err_res(e: board.model.Error) -> board.model.Response {
         board.model.Error.Conflict { code } => err_json(409, code.clone(), code.clone()),
         board.model.Error.TooLarge => err_json(413, "too_large", "body too large"),
         board.model.Error.TooMany => err_json(429, "too_many", "too many requests"),
-        _ => err_json(500, "internal", "internal error"),
-    }
-}
-
-priv fn srv_handle(req: board.model.Request, state: ServerState) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } {
-    let at = try { now_iso()? } catch { _ => "1970-01-01T00:00:00Z" }
-    try { handle_with_state(req, "", at, state)? } catch {
-        board.model.Error.Invalid { .. } => err_json(400, "invalid", "invalid"),
+        board.model.Error.Retired { recipient } => err_json(409, "COORDINATION_RECIPIENT_RETIRED", "recipient retired: ${recipient}"),
+        board.model.Error.RevisionConflict { expected, actual } => err_json(409, "WORKFLOW_CHECKPOINT_REVISION_CONFLICT", "expected ${expected} got ${actual}"),
         _ => err_json(500, "internal", "internal error"),
     }
 }
