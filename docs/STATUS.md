@@ -1,6 +1,6 @@
 # blood-board feature status (2026-12-30)
 
-Test command for all rows: `blood check && blood build board.main -o board && blood test` (161 passed on Blood 0.0.26); `sh conformance/run.sh` gives `blood: 20/20 lines match`.
+Test command for all rows: `blood check && blood build board.main -o board && blood test` (165 passed on Blood 0.0.26); `sh conformance/run.sh` gives `blood: 20/20 lines match`.
 Status is per row: **done** means implemented and covered by the named passing test; **partial** means the store/rule exists and is tested but the full row (e.g. HTTP route, multi-process detail, or a specific edge) is missing or untested; **missing** means not implemented.
 
 ## 4.1 msgboard CLI, routes, data, delivery, concurrency
@@ -9,7 +9,7 @@ Status is per row: **done** means implemented and covered by the named passing t
 |---|---|---|
 | M-C01 | done | `cli/binary-board-verbs` (init, token 0600); `msg/store-migrate` |
 | M-C02 | done | `msg/cli-serve-lock` (init layout, first serve writes `server.port`, second serve same dir exits 1); `http/real-server` serves; `http/real-server-protocol` covers header/body limits, malformed requests, keep-alive pipelining and partial reads |
-| M-C03 | done | `cli/replica-periodic-snapshot` (periodic snapshots + LATEST restore); `replica/roundtrip`; `cli/binary-board-verbs` legacy restore; `hf://` transport not implemented |
+| M-C03 | partial | directory snapshots and restore are done: `cli/replica-periodic-snapshot` (periodic snapshots + LATEST restore), `replica/roundtrip`, `cli/binary-board-verbs` legacy restore; `hf://` transport is not implemented |
 | M-C04 | done | `msg/cli-backup`; `cli/binary-board-verbs`; backup now also runs `integrity_check` on the copy |
 | M-C05 | done | `msg/cli-rotate-token`; `cli/binary-board-verbs` |
 | M-C06 | done | `cli/binary-board-verbs` (demo; deploy-space missing token exits 1) |
@@ -61,7 +61,7 @@ Status is per row: **done** means implemented and covered by the named passing t
 | M-D08 | done | `msg/route-invites` (audit_log row on create_invite) |
 | M-D09 | done | `msg/store-doc-versions` |
 | M-D10 | done | `msg/store-layout` token 0600 + blobs/storage-cache; `msg/cli-serve-lock` two-process `server.lock` flock refusal |
-| M-D11 | done | `cli/replica-periodic-snapshot` (periodic snapshot + divergence exit 3); `replica/divergence-base` (base/pending check); `replica/roundtrip` restore; `hf://` transport not implemented |
+| M-D11 | partial | directory snapshots, divergence refusal and restore are done: `cli/replica-periodic-snapshot` (periodic snapshot + divergence exit 3), `replica/divergence-base` (base/pending check), `replica/runtime-writer-divergence` (runtime/fresh-writer refusal), `replica/roundtrip` restore; `hf://` transport is not implemented |
 | M-D12 | done | `msg/store-coexist` |
 | M-D13 | done | `msg/store-idempotent` |
 | M-F01 | done | `msg/write-idem` per-channel seq; `msg/write-seq` four processes x 40 -> contiguous 1..160 |

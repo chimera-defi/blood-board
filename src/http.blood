@@ -543,6 +543,7 @@ priv struct SrvConn {
     wait_keep_alive: bool,
     read_deadline_ms: u64,
     write_deadline_ms: u64,
+    watch_writable: bool,
 }
 
 priv fn srv_dummy_conn() -> SrvConn {
@@ -551,7 +552,7 @@ priv fn srv_dummy_conn() -> SrvConn {
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_off: 0u64, closing: false,
         wait_kind: 0u8, wait_method: "", wait_path: "", wait_query: "", wait_headers: "", wait_body: "",
         wait_deadline_ms: 0u64, wait_coalesce_ms: 0u64, wait_gen: 0u64, wait_next_auth_ms: 0u64,
-        wait_keep_alive: false, read_deadline_ms: 0u64, write_deadline_ms: 0u64,
+        wait_keep_alive: false, read_deadline_ms: 0u64, write_deadline_ms: 0u64, watch_writable: false,
     }
 }
 
@@ -610,12 +611,26 @@ priv fn srv_hdr(rx: [u8], head: http.RequestHead, name: str) -> str {
     }
 }
 
+priv fn srv_clear_wait(mut c: SrvConn) {
+    c.wait_kind = 0u8
+    c.wait_method = ""
+    c.wait_path = ""
+    c.wait_query = ""
+    c.wait_headers = ""
+    c.wait_body = ""
+    c.wait_deadline_ms = 0u64
+    c.wait_coalesce_ms = 0u64
+    c.wait_gen = 0u64
+    c.wait_next_auth_ms = 0u64
+    c.wait_keep_alive = false
+}
+
 priv fn srv_respond(mut c: SrvConn, res: board.model.Response, keep_alive: bool) needs { std.sys.Clock } {
     c.tx = srv_encode(res, !keep_alive)
     c.tx_off = 0u64
     c.phase = 1u8
-    c.closing = !keep_alive
-    c.wait_kind = 0u8
+    c.closing = c.closing || !keep_alive
+    srv_clear_wait(mut c)
     c.write_deadline_ms = srv_now_ms() + SRV_WRITE_MS
 }
 
@@ -771,8 +786,9 @@ priv fn srv_check_waiters(mut conns: Vec<SrvConn>, state: ServerState, stop: std
     }
 }
 
-priv fn srv_close_conn(mut c: SrvConn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+priv fn srv_close_conn(mut c: SrvConn, mut poll: std.sys.Poller, state: ServerState) needs { std.sys.Net, std.sys.Poll } {
     if !c.active { return }
+    if c.phase == 2u8 { state_leave_poll(state) }
     let f: std.os.Fd = std.os.from_raw(c.fd)
     std.sys.Poll.deregister(mut poll, c.fd) ?? ()
     std.sys.Net.close(move f) ?? ()
@@ -780,21 +796,33 @@ priv fn srv_close_conn(mut c: SrvConn, mut poll: std.sys.Poller) needs { std.sys
     c.fd = -1
     c.phase = 0u8
     c.closing = false
-    c.wait_kind = 0u8
+    srv_clear_wait(mut c)
     c.rx = std.bytes.Bytes.new()
     c.tx = std.bytes.Bytes.new()
     c.tx_off = 0u64
-    c.wait_keep_alive = false
     c.read_deadline_ms = 0u64
     c.write_deadline_ms = 0u64
+    c.watch_writable = false
 }
 
-priv fn srv_flush_all(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn srv_watch_write(mut c: SrvConn, mut poll: std.sys.Poller, token: u64, on: bool) -> bool needs { std.sys.Poll } {
+    if c.watch_writable == on { return true }
+    let interest = if on { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let ok = try {
+        std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: token }, interest)?
+        true
+    } catch {
+        _ => false,
+    }
+    if ok { c.watch_writable = on }
+    ok
+}
+
+priv fn srv_flush_all(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller, state: ServerState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for i in 0..conns.len() {
         if !conns[i].active || conns[i].phase != 1u8 { continue }
         if conns[i].tx_off < conns[i].tx.len() {
             let f: std.os.Fd = std.os.from_raw(conns[i].fd)
-            let raw_restore = true
             loop {
                 let sent_opt: Option<u64> = try {
                     Option.Some(std.sys.Net.send_from(f, conns[i].tx, conns[i].tx_off)?)
@@ -813,30 +841,40 @@ priv fn srv_flush_all(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller) needs {
                     },
                 }
             }
-            let _ = raw_restore
             let _ = std.os.into_raw(move f)
+        }
+        if conns[i].active && conns[i].phase == 1u8 && conns[i].tx_off < conns[i].tx.len() {
+            if !srv_watch_write(mut conns[i], mut poll, i + 1u64, true) {
+                conns[i].closing = true
+                conns[i].tx_off = conns[i].tx.len()
+            }
         }
         if conns[i].active && conns[i].phase == 1u8 && conns[i].tx_off >= conns[i].tx.len() {
             if conns[i].closing {
-                srv_close_conn(mut conns[i], mut poll)
+                srv_close_conn(mut conns[i], mut poll, state)
             } else {
-                conns[i].phase = 0u8
-                conns[i].tx = std.bytes.Bytes.new()
-                conns[i].tx_off = 0u64
-                conns[i].read_deadline_ms = srv_now_ms() + SRV_IDLE_MS
+                let rewatched = if conns[i].watch_writable { srv_watch_write(mut conns[i], mut poll, i + 1u64, false) } else { true }
+                if !rewatched {
+                    srv_close_conn(mut conns[i], mut poll, state)
+                } else {
+                    conns[i].phase = 0u8
+                    conns[i].tx = std.bytes.Bytes.new()
+                    conns[i].tx_off = 0u64
+                    conns[i].read_deadline_ms = srv_now_ms() + SRV_IDLE_MS
+                }
             }
         }
     }
 }
 
-priv fn srv_check_timeouts(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn srv_check_timeouts(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller, state: ServerState) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now = srv_now_ms()
     for i in 0..conns.len() {
         if !conns[i].active { continue }
         if conns[i].phase == 0u8 && conns[i].read_deadline_ms > 0u64 && now >= conns[i].read_deadline_ms {
-            srv_close_conn(mut conns[i], mut poll)
+            srv_close_conn(mut conns[i], mut poll, state)
         } else if conns[i].phase == 1u8 && conns[i].write_deadline_ms > 0u64 && now >= conns[i].write_deadline_ms {
-            srv_close_conn(mut conns[i], mut poll)
+            srv_close_conn(mut conns[i], mut poll, state)
         }
     }
 }
@@ -872,6 +910,13 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
         Option.None => (),
     }
     let conns: Vec<SrvConn> = []
+    defer {
+        for i in 0..conns.len() {
+            if conns[i].active {
+                srv_close_conn(mut conns[i], mut poll, state)
+            }
+        }
+    }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
     let gen: u64 = 0u64
     let snapshot_on = !replica.is_empty() && snapshot_ms > 0u64
@@ -915,6 +960,7 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
                         conns[slot].wait_keep_alive = false
                         conns[slot].read_deadline_ms = srv_now_ms() + SRV_IDLE_MS
                         conns[slot].write_deadline_ms = 0u64
+                        conns[slot].watch_writable = false
                         slot
                     } else {
                         let c = srv_dummy_conn()
@@ -930,27 +976,46 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
             } else {
                 let idx = tok - 1u64
                 if idx < conns.len() && conns[idx].active {
-                    if events[ei].readable && conns[idx].phase == 0u8 {
+                    if (events[ei].readable || events[ei].hangup || events[ei].error) && (conns[idx].phase == 0u8 || conns[idx].phase == 2u8) {
                         srv_read_conn(mut conns[idx])
+                    }
+                    if conns[idx].active && conns[idx].phase == 2u8 && (events[ei].hangup || events[ei].error || conns[idx].closing) {
+                        srv_close_conn(mut conns[idx], mut poll, state)
+                        continue
                     }
                     if conns[idx].active && conns[idx].phase == 0u8 && conns[idx].rx.len() > 0u64 {
                         srv_process_read(mut conns[idx], state, mut gen)?
+                    }
+                    if conns[idx].active && conns[idx].phase == 0u8 && conns[idx].closing {
+                        srv_close_conn(mut conns[idx], mut poll, state)
                     }
                 }
             }
         }
         srv_check_waiters(mut conns, state, stop, gen)?
-        srv_flush_all(mut conns, mut poll)
+        srv_flush_all(mut conns, mut poll, state)
         for i in 0..conns.len() {
             if conns[i].active && conns[i].phase == 0u8 && conns[i].rx.len() > 0u64 {
                 srv_process_read(mut conns[i], state, mut gen)?
             }
+            if conns[i].active && conns[i].phase == 0u8 && conns[i].closing {
+                srv_close_conn(mut conns[i], mut poll, state)
+            }
         }
-        srv_check_timeouts(mut conns, mut poll)
+        srv_check_timeouts(mut conns, mut poll, state)
         if snapshot_on && srv_now_ms() >= next_snapshot_ms {
             let changes = try { board.replicate.generation()? } catch { _ => -1i64 }
             if changes >= 0 && changes != snap_gen {
-                let pushed = try { let _ = board.replicate.push_snapshot(replica.clone(), data_dir.clone(), changes, instance.clone())?; true } catch { _ => false }
+                let pushed = try {
+                    let _ = board.replicate.push_snapshot(replica.clone(), data_dir.clone(), changes, instance.clone())?
+                    true
+                } catch {
+                    board.model.Error.Invalid { code, message } => {
+                        if code == "REPLICA_DIVERGED" { fail board.model.Error.Invalid { code: code.clone(), message: message.clone() } }
+                        false
+                    },
+                    _ => false,
+                }
                 if pushed { snap_gen = changes }
             }
             next_snapshot_ms = srv_now_ms() + snapshot_ms
@@ -959,7 +1024,7 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
     srv_check_waiters(mut conns, state, stop, gen)?
     let drain_deadline = srv_now_ms() + drain_ms
     loop {
-        srv_flush_all(mut conns, mut poll)
+        srv_flush_all(mut conns, mut poll, state)
         let pending: bool = false
         for i in 0..conns.len() {
             if conns[i].active && conns[i].phase == 1u8 { pending = true }
@@ -969,7 +1034,7 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
     }
     for i in 0..conns.len() {
         if conns[i].active {
-            srv_close_conn(mut conns[i], mut poll)
+            srv_close_conn(mut conns[i], mut poll, state)
         }
     }
     let _ = gen
@@ -989,11 +1054,11 @@ priv fn srv_read_conn(mut c: SrvConn) needs { std.sys.Net } {
         let got = try { std.sys.Net.recv_upto(f, mut c.rx, 8192u64)? } catch { err =>
             match err.kind {
                 std.sys.IoKind.WouldBlock => break,
-                _ => { c.closing = true; c.phase = 1u8; break },
+                _ => { c.closing = true; break },
             }
         }
-        if got == 0u64 { c.closing = true; c.phase = 1u8; break }
-        if c.rx.len() > SRV_MAX_BODY + SRV_MAX_HEAD + 65536u64 { c.closing = true; c.phase = 1u8; break }
+        if got == 0u64 { c.closing = true; break }
+        if c.rx.len() > SRV_MAX_BODY + SRV_MAX_HEAD + 65536u64 { c.closing = true; break }
     }
 }
 

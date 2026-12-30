@@ -83,13 +83,16 @@ priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { board.model.Error } {
 
 pub fn check_base(replica: str, data_dir: str) -> () needs { std.sys.Fs } fails { board.model.Error } {
     if replica.starts_with("hf://") { fail replicate_error("HF_UNSUPPORTED", "hf:// replica transport is not implemented") }
-    if !exists("${data_dir}/board.db") { return }
     let latest = read_latest(replica)
     if latest.is_empty() { return }
-    if !base_exists(data_dir) { return }
+    if !base_exists(data_dir) {
+        fail replicate_error("REPLICA_DIVERGED", "the replica already has ${latest} but this database has no replica base")
+    }
     let base = read_base_snapshot(data_dir)
     let pending = read_pending(data_dir)
-    if base.is_empty() && pending.is_empty() { return }
+    if base.is_empty() && pending.is_empty() {
+        fail replicate_error("REPLICA_DIVERGED", "the replica already has ${latest} but this database has no usable replica base")
+    }
     if latest != base && latest != pending {
         fail replicate_error("REPLICA_DIVERGED", "the replica moved on to ${latest} since this database last matched ${base}")
     }
@@ -120,6 +123,7 @@ priv fn prune(replica: str) needs { std.sys.Fs } {
 
 pub fn push_snapshot(replica: str, data_dir: str, generation: i64, instance: str) -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     if replica.starts_with("hf://") { fail replicate_error("HF_UNSUPPORTED", "hf:// replica transport is not implemented") }
+    check_base(replica.clone(), data_dir.clone())?
     let prev = read_base_snapshot(data_dir)
     ensure_dir("${replica}/snapshots")?
     ensure_dir("${replica}/blobs")?
@@ -146,7 +150,8 @@ pub fn push_snapshot(replica: str, data_dir: str, generation: i64, instance: str
             }
         }
     }
-    write_base(data_dir, prev, name)?
+    write_base(data_dir, prev.clone(), name)?
+    check_base(replica.clone(), data_dir.clone())?
     let manifest = "{\"snapshot\":${board.model.json_escape(name)},\"sha256\":${board.model.json_escape(sha)},\"size\":${size},\"created_at\":${stamp},\"instance\":${board.model.json_escape(instance)},\"generation\":${generation}}"
     try {
         std.sys.Fs.write_atomic("${replica}/LATEST.json", std.bytes.of_str(manifest))?

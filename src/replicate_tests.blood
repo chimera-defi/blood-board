@@ -98,3 +98,35 @@ test "replica/divergence-base: newer LATEST refuses, pending own snapshot passes
         }
     }
 }
+
+test "replica/runtime-writer-divergence: push rechecks LATEST and a fresh data dir refuses an existing replica" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("replica-runtime-diverge")?
+        defer std.r#test.TempDir.close(move t)?
+        let data = t.join("data")?
+        let fresh = t.join("fresh")?
+        let replica = t.join("replica")?
+        let snap = ""
+        provide { sql.sqlite.Open("${data}/board.db", trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let gen = board.replicate.generation()?
+            snap = board.replicate.push_snapshot(replica.clone(), data.clone(), gen, "inst-a")?
+        }
+        let latest_text = std.sys.Fs.read_text("${replica}/LATEST.json")?
+        let other = latest_text.replace(snap.clone(), "snapshots/other-writer.db")
+        std.sys.Fs.write_atomic("${replica}/LATEST.json", std.bytes.of_str(other))?
+        let runtime_refused = false
+        provide { sql.sqlite.Open("${data}/board.db", trusted: true, busy_ms: 30000) } {
+            let gen = board.replicate.generation()?
+            runtime_refused = try { let _ = board.replicate.push_snapshot(replica.clone(), data.clone(), gen, "inst-a")?; false } catch { board.model.Error.Invalid { code, .. } => code == "REPLICA_DIVERGED", _ => false }
+        }
+        let fresh_refused = false
+        provide { sql.sqlite.Open("${fresh}/board.db", trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let gen = board.replicate.generation()?
+            fresh_refused = try { let _ = board.replicate.push_snapshot(replica.clone(), fresh.clone(), gen, "inst-b")?; false } catch { board.model.Error.Invalid { code, .. } => code == "REPLICA_DIVERGED", _ => false }
+        }
+        assert runtime_refused
+        assert fresh_refused
+    }
+}
