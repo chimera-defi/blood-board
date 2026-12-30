@@ -761,6 +761,40 @@ test "http/real-server-half-close: complete request then shutdown write still ge
     }
 }
 
+test "http/real-server-half-close-pipeline: two pipelined requests in one burst then shutdown write both get responses" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-half-close-pipeline")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let raw = raw_connect(port)?
+                    raw_send_str(raw, "GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\nGET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+                    raw_shutdown_write(raw)?
+                    let out = raw_finish(raw)?
+                    let first: Option<u64> = try { Option.Some(out.find_from("HTTP/1.1 200", 0u64)?) } catch { _ => Option.None }
+                    let second: Option<u64> = try { Option.Some(out.find_from("HTTP/1.1 200", 12u64)?) } catch { _ => Option.None }
+                    assert first is Option.Some(_)
+                    assert second is Option.Some(_)
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+                assert std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
+            }
+        }
+    }
+}
+
 test "http/real-server-poll-disconnect: closed waiters release poll slots" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("http-poll-disconnect")?

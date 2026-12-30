@@ -102,6 +102,12 @@ priv fn write_error(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
+priv fn write_code_error(code: str, message: str) -> i64 needs { std.sys.Stdio } {
+    let line = board.cli.error_json(code.clone(), message.clone())
+    let _ = try { std.sys.Stdio.write_out("${line}\n")?; true } catch { _ => false }
+    if code == "REPLICA_DIVERGED" { 3 } else { 1 }
+}
+
 priv fn write_success(json: str) -> i64 needs { std.sys.Stdio } {
     let wrote = try { std.sys.Stdio.write_out("${json}\n")?; true } catch { _ => false }
     if wrote { 0 } else { 1 }
@@ -246,10 +252,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
                 }
                 0
             } catch {
-                board.model.Error.Invalid { code, message } => {
-                    write_error(message);
-                    if code == "REPLICA_DIVERGED" { 3 } else { 1 }
-                },
+                board.model.Error.Invalid { code, message } => write_code_error(code, message),
                 _ => 1,
             }
             if prep != 0 {
@@ -263,6 +266,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
                         }
                     }
                 } catch {
+                    board.model.Error.Invalid { code, message } => write_code_error(code, message),
                     _ => write_error("serve failed: already using data directory or server error").to_i64(),
                 }
             }

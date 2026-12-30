@@ -678,6 +678,7 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
     match parsed {
         http.Parsed.More => (),
         http.Parsed.Refused { status, at: _ } => {
+            c.rx = std.bytes.Bytes.new()
             srv_refuse(mut c, status)
         },
         http.Parsed.Whole { req } => {
@@ -850,7 +851,7 @@ priv fn srv_flush_all(mut conns: Vec<SrvConn>, mut poll: std.sys.Poller, state: 
             }
         }
         if conns[i].active && conns[i].phase == 1u8 && conns[i].tx_off >= conns[i].tx.len() {
-            if conns[i].closing {
+            if conns[i].closing && conns[i].rx.len() == 0u64 {
                 srv_close_conn(mut conns[i], mut poll, state)
             } else {
                 let rewatched = if conns[i].watch_writable { srv_watch_write(mut conns[i], mut poll, i + 1u64, false) } else { true }

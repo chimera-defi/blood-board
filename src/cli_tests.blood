@@ -298,7 +298,7 @@ cat "$1/diverge.out"
         assert out.status is std.sys.Exit.Code { code: 0 }
         assert out.stdout.contains("periodic needle")
         assert out.stdout.contains("diverge_rc=3")
-        assert out.stdout.contains("REPLICA_DIVERGED") || out.stdout.contains("moved on")
+        assert out.stdout.contains("\"error_code\":\"REPLICA_DIVERGED\"")
     }
 }
 
