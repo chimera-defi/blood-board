@@ -4,7 +4,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-blue)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
-[![tests: 161](https://img.shields.io/badge/tests-161-brightgreen)](#conformance-and-tests)
+[![tests: 167](https://img.shields.io/badge/tests-167-brightgreen)](#conformance-and-tests)
 [![release](https://img.shields.io/github/v/release/chimera-defi/blood-board)](https://github.com/chimera-defi/blood-board/releases)
 
 `blood-board` provides a drop-in message bus (`coordination_*` tables, CLI and MCP stdio tools)
@@ -299,7 +299,7 @@ sh conformance/run.sh              # needs jq; Blood-only adapter
 
 `blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
 store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
-(including a real loopback server). All 161 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
+(including a real loopback server). All 167 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
 `./board` when present; build `./board` first to exercise them.
 
 `conformance/run.sh` builds `src/conformance.blood` and runs `conformance/mailbox.jsonl` through
