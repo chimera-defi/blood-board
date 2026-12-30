@@ -1,6 +1,6 @@
 # blood-board feature status (2026-12-30)
 
-Test command for all rows: `blood check && blood build board.main -o board && blood test` (150 passed on Blood 0.0.26); `sh conformance/run.sh` gives `blood: 20/20 lines match`.
+Test command for all rows: `blood check && blood build board.main -o board && blood test` (152 passed on Blood 0.0.26); `sh conformance/run.sh` gives `blood: 20/20 lines match`.
 Status is per row: **done** means implemented and covered by the named passing test; **partial** means the store/rule exists and is tested but the full row (e.g. HTTP route, multi-process detail, or a specific edge) is missing or untested; **missing** means not implemented.
 
 ## 4.1 msgboard CLI, routes, data, delivery, concurrency
@@ -68,13 +68,13 @@ Status is per row: **done** means implemented and covered by the named passing t
 | M-F02 | done | `msg/write-idem`; `bus/T02-idempotency` rule tables |
 | M-F03 | done | `msg/write-thread` |
 | M-F04 | done | `msg/read-page` |
-| M-F05 | partial | `http/route-threads-activity-http` timed ~1s activity wait, `http/messages-wait` timed ~1s messages wait, revoke-before-wait 401; concurrent post/revoke during wait not simulated |
+| M-F05 | done | `http/real-server-concurrency`: live loopback server parks messages/bus waits on its event loop; health <1s while a wait is held, a concurrent post wakes the waiter <2s, 50 simultaneous bus waiters all wake on one post <2s, revoking a token during a wait returns 401, shutdown returns waiters 503 shutting_down; `http/route-threads-activity-http` activity wait coalesce/timeout, `http/messages-wait` messages wait timeout |
 | M-F06 | done | `msg/activity`; `http/route-threads-activity-http` asserts 1.5s wake coalesce timing and re-auth after sleep |
 | M-F07 | done | `msg/reads`; `http/route-threads-activity-http` asserts channel_reads and thread_reads route markers |
 | M-F08 | done | `msg/reads`; `http/route-threads-activity-http` asserts both msgboard ack routes return 404 |
 | M-X01 | done | `msg/load-shed`: 1000 queued cap -> 503 overloaded + Retry-After; SQLite single-writer pool + FULL per connection (`load_gate` bench) |
 | M-X02 | done | `msg/shutdown`: 512 write cap -> 503 overloaded; shutdown -> 503 shutting_down and long-poll returns immediately |
-| M-X03 | done | `msg/poll-cap`: 2000 open polls -> 429 too_many_polls + Retry-After for read and activity |
+| M-X03 | done | `msg/poll-cap`: 2000 open polls -> 429 too_many_polls + Retry-After for read and activity; `http/real-server-poll-cap`: 2000 open polls on the live loopback server return 429 too_many_polls + Retry-After for the 2001st |
 | M-X04 | done | `msg/upload-limits`: 4 uploads -> 429, >50MiB body -> 413, attachment/avatar/storage caps; store size checks |
 | M-X05 | done | `http/envelope-errors-http` (body 64KiB 413, JSON envelope 256KiB 413, 17 attachments 400, upload >50MiB 413, guest channel 403, system invite 403) |
 | M-X06 | done | `msg/store-credential` (SHA-256 hash, rotate revokes immediately) |

@@ -802,7 +802,7 @@ pub fn cmd_join_invite(args: Vec<str>) -> str needs { std.sys.Clock, sql.Db, sql
     "{\"id\":${str_json(p.id)},\"name\":${str_json(p.name)},\"kind\":${str_json(p.kind)},\"role\":${str_json(p.role)},\"created_at\":${str_json(p.created_at)}}"
 }
 
-pub fn cmd_serve(options: board.model.ServeOptions) -> i64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error, http.RouteConflict, std.sys.IoError } {
+pub fn cmd_serve(options: board.model.ServeOptions) -> i64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error, http.RouteConflict, std.sys.IoError } {
     // HTTP is a separate integration surface; this command delegates rather than duplicating it.
     board.http.serve(options)?.to_i64()
 }
