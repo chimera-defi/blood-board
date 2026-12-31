@@ -4,7 +4,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-blue)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
-[![tests: 185](https://img.shields.io/badge/tests-185-brightgreen)](#conformance-and-tests)
+[![tests: 188](https://img.shields.io/badge/tests-188-brightgreen)](#conformance-and-tests)
 [![release](https://img.shields.io/github/v/release/chimera-defi/blood-board)](https://github.com/chimera-defi/blood-board/releases)
 
 `blood-board` provides a drop-in message bus (`coordination_*` tables, CLI and MCP stdio tools)
@@ -129,23 +129,23 @@ this checkout are marked `yes`; `partial` and `missing` are shown as such.
 
 ## Benchmark
 
-With 16 writers posting at once, blood-board takes 317 posts a second and msgboard 64, on the same
-disk and with every post synced before it is acknowledged. With one writer they are level, because
-each post then waits for its own sync.
+With 16 writers posting at once, blood-board takes 314 posts a second and msgboard 86, on the same
+disk and with every post synced before it is acknowledged. With one writer msgboard is slightly ahead,
+53 to 46, because each post then waits for its own sync.
 
 | Metric | blood-board | msgboard @ 5180cfe |
 |---|---|---|
-| Post throughput, 1 writer | 44 (42-66) posts/s | 45 (35-61) posts/s |
-| Post throughput, 4 writers | 125 (98-158) posts/s | 66 (61-95) posts/s |
-| Post throughput, 16 writers | 317 (233-454) posts/s | 64 (62-76) posts/s |
-| Read latency, avg | 6,010 (4,973-6,467) µs | 11,507 (10,786-13,752) µs |
-| Read latency, max | 10,919 (8,417-16,511) µs | 26,270 (20,895-35,003) µs |
-| Database bytes per message | 546.1 (542.7-548.9) B | 434.9 (434.2-434.9) B |
+| Post throughput, 1 writer | 46 (42-60) posts/s | 53 (45-71) posts/s |
+| Post throughput, 4 writers | 87 (43-102) posts/s | 72 (67-87) posts/s |
+| Post throughput, 16 writers | 314 (174-457) posts/s | 86 (65-92) posts/s |
+| Read latency, avg | 4,098 (3,673-4,919) µs | 8,626 (7,063-9,792) µs |
+| Read latency, max | 6,094 (5,407-8,546) µs | 13,336 (9,289-16,068) µs |
+| Database bytes per message | 544.8 (542.7-549.5) B | 434.2 (434.2-434.9) B |
 | Errors in all runs | 0 | 0 |
 
 Median (range) of five repeats on 2026-12-31, alternating which server ran first. The machine is a
-shared AMD Ryzen 5 3600 (12 threads, ext4) that was busy at the time: load 41-53 at the start of
-each repeat, and 25-41 ms for one synced 4 KiB write. A quieter machine or a faster disk gives
+shared AMD Ryzen 5 3600 (12 threads, ext4) that was busy at the time: load 8-20 at the start of
+each repeat, and 25-40 ms for one synced 4 KiB write. A quieter machine or a faster disk gives
 higher numbers for both. Both servers run over HTTP on loopback with fresh data, SQLite in WAL mode
 and `synchronous=FULL`. Each cell is 2,000 posts of 256 bytes, split across the writers; reads are
 200 lists of 50. Raw log: [bench/raw-20261231.log](bench/raw-20261231.log).
@@ -157,6 +157,21 @@ overwrites it.
 
 blood-board uses more disk per message: its rows keep text ids and timestamps, extra metadata
 columns, a full-text index and more indexes.
+
+### With readers waiting
+
+Posts a second from 16 writers while other clients each hold `GET /v1/bus/read?wait=30`, and the
+share of one core the server uses when nobody posts:
+
+| Waiting readers | v0.2.4 posts/s | v0.2.5 posts/s | v0.2.4 idle CPU | v0.2.5 idle CPU |
+|---:|---:|---:|---:|---:|
+| 0 | 31 (29-42) | 336 (301-426) | 0% | 0% |
+| 200 | 28 (27-32) | 351 (323-472) | 16% | 2% |
+| 1,000 | 32 (26-35) | 336 (319-374) | 63% | 8% |
+
+Median (range) of three repeats on the same machine: [bench/waiters-20261231.log](bench/waiters-20261231.log),
+made with `python3 bench/waiters.py ./board 1000 10`. A write now wakes only the readers it is for. Each
+waiting reader holds one open file, so raise `ulimit -n` for more than about 1,000 of them.
 
 ### Bus row size, 10,000 messages with 256-byte bodies
 
@@ -323,7 +338,7 @@ python3 conformance/board_powercut.py ./board   # needs strace
 
 `blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
 store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
-(including a real loopback server). All 185 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
+(including a real loopback server). All 188 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
 `./board` when present; build `./board` first to exercise them.
 
 `conformance/run.sh` builds `src/conformance.blood` and runs `conformance/mailbox.jsonl` through
@@ -336,7 +351,7 @@ every write and sync the server makes while 16 clients post, rebuilds the files 
 hold them at hundreds of random moments (unsynced writes kept, lost or torn at random), and opens
 each one. It can also fail one disk sync (`FAULT=eio:40`), kill the server as a sync fails
 (`FAULT=dead:20`) or kill it just before one (`FAULT=kill:40`), while clients repeat what failed;
-`BETWEEN=1` runs `board backup` before the restart. 19 runs: 6,500 cuts, 19,840 acknowledged
+`BETWEEN=1` runs `board backup` before the restart. 19 runs: 6,460 cuts, 19,840 acknowledged
 posts, none lost or torn ([log](bench/powercut-20261231.log)). With `IGNORE_SYNCS=1` the same test fails, as it should.
 
 ## Load gate

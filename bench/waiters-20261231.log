@@ -1,0 +1,23 @@
+# bench/waiters.py BOARD READERS 10, v0.2.4 against v0.2.5 (built from e6c2c8d).
+open_files=8192 host cpus=12 cpu= AMD Ryzen 5 3600 6-Core Processor tmp_fs=ext4
+repeat=1 utc=2026-12-31T10:25:11Z load=7.55 14.15 23.93
+v0.2.4 waiters=0 idle_cpu=0% posts/s=29 load_cpu=2% p50=571ms p99=689ms errors=0 loadavg=8.19
+v0.2.5 waiters=0 idle_cpu=0% posts/s=301 load_cpu=11% p50=37ms p99=253ms errors=0 loadavg=9.20
+v0.2.4 waiters=200 idle_cpu=16% posts/s=32 load_cpu=9% p50=531ms p99=657ms errors=0 loadavg=9.11
+v0.2.5 waiters=200 idle_cpu=2% posts/s=323 load_cpu=14% p50=35ms p99=254ms errors=0 loadavg=8.91
+v0.2.4 waiters=1000 idle_cpu=63% posts/s=26 load_cpu=26% p50=656ms p99=803ms errors=0 loadavg=8.73
+v0.2.5 waiters=1000 idle_cpu=7% posts/s=319 load_cpu=20% p50=34ms p99=259ms errors=0 loadavg=8.96
+repeat=2 utc=2026-12-31T10:26:47Z load=8.96 12.86 22.52
+v0.2.5 waiters=0 idle_cpu=0% posts/s=426 load_cpu=16% p50=23ms p99=203ms errors=0 loadavg=8.52
+v0.2.4 waiters=0 idle_cpu=0% posts/s=31 load_cpu=2% p50=573ms p99=776ms errors=0 loadavg=9.32
+v0.2.5 waiters=200 idle_cpu=2% posts/s=351 load_cpu=14% p50=34ms p99=246ms errors=0 loadavg=9.09
+v0.2.4 waiters=200 idle_cpu=16% posts/s=27 load_cpu=8% p50=583ms p99=1306ms errors=0 loadavg=9.32
+v0.2.5 waiters=1000 idle_cpu=8% posts/s=336 load_cpu=23% p50=33ms p99=239ms errors=0 loadavg=9.83
+v0.2.4 waiters=1000 idle_cpu=74% posts/s=32 load_cpu=35% p50=503ms p99=748ms errors=0 loadavg=10.35
+repeat=3 utc=2026-12-31T10:28:23Z load=10.35 12.11 21.25
+v0.2.4 waiters=0 idle_cpu=0% posts/s=42 load_cpu=4% p50=351ms p99=657ms errors=0 loadavg=10.67
+v0.2.5 waiters=0 idle_cpu=0% posts/s=336 load_cpu=13% p50=34ms p99=263ms errors=0 loadavg=10.83
+v0.2.4 waiters=200 idle_cpu=18% posts/s=28 load_cpu=9% p50=606ms p99=702ms errors=0 loadavg=10.88
+v0.2.5 waiters=200 idle_cpu=2% posts/s=472 load_cpu=20% p50=24ms p99=147ms errors=0 loadavg=9.85
+v0.2.4 waiters=1000 idle_cpu=54% posts/s=35 load_cpu=34% p50=422ms p99=668ms errors=0 loadavg=8.35
+v0.2.5 waiters=1000 idle_cpu=8% posts/s=374 load_cpu=25% p50=27ms p99=219ms errors=0 loadavg=8.41
