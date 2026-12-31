@@ -129,23 +129,23 @@ this checkout are marked `yes`; `partial` and `missing` are shown as such.
 
 ## Benchmark
 
-With 16 writers posting at once, blood-board takes 314 posts a second and msgboard 86, on the same
+With 16 writers posting at once, blood-board takes 283 posts a second and msgboard 60, on the same
 disk and with every post synced before it is acknowledged. With one writer msgboard is slightly ahead,
-53 to 46, because each post then waits for its own sync.
+43 to 40, because each post then waits for its own sync.
 
 | Metric | blood-board | msgboard @ 5180cfe |
 |---|---|---|
-| Post throughput, 1 writer | 46 (42-60) posts/s | 53 (45-71) posts/s |
-| Post throughput, 4 writers | 87 (43-102) posts/s | 72 (67-87) posts/s |
-| Post throughput, 16 writers | 314 (174-457) posts/s | 86 (65-92) posts/s |
-| Read latency, avg | 4,098 (3,673-4,919) µs | 8,626 (7,063-9,792) µs |
-| Read latency, max | 6,094 (5,407-8,546) µs | 13,336 (9,289-16,068) µs |
-| Database bytes per message | 544.8 (542.7-549.5) B | 434.2 (434.2-434.9) B |
+| Post throughput, 1 writer | 40 (39-41) posts/s | 43 (39-45) posts/s |
+| Post throughput, 4 writers | 78 (69-109) posts/s | 60 (53-65) posts/s |
+| Post throughput, 16 writers | 283 (254-342) posts/s | 60 (50-75) posts/s |
+| Read latency, avg | 4,797 (3,901-5,657) µs | 9,730 (8,383-11,530) µs |
+| Read latency, max | 7,237 (6,124-11,630) µs | 24,942 (15,733-27,009) µs |
+| Database bytes per message | 547.5 (546.1-549.5) B | 434.2 (434.2-435.5) B |
 | Errors in all runs | 0 | 0 |
 
 Median (range) of five repeats on 2026-12-31, alternating which server ran first. The machine is a
-shared AMD Ryzen 5 3600 (12 threads, ext4) that was busy at the time: load 8-20 at the start of
-each repeat, and 25-40 ms for one synced 4 KiB write. A quieter machine or a faster disk gives
+shared AMD Ryzen 5 3600 (12 threads, ext4) that was busy at the time: load 25-41 at the start of
+each repeat, and 39-45 ms for one synced 4 KiB write. A quieter machine or a faster disk gives
 higher numbers for both. Both servers run over HTTP on loopback with fresh data, SQLite in WAL mode
 and `synchronous=FULL`. Each cell is 2,000 posts of 256 bytes, split across the writers; reads are
 200 lists of 50. Raw log: [bench/raw-20261231.log](bench/raw-20261231.log).
@@ -165,9 +165,9 @@ share of one core the server uses when nobody posts:
 
 | Waiting readers | v0.2.4 posts/s | v0.2.5 posts/s | v0.2.4 idle CPU | v0.2.5 idle CPU |
 |---:|---:|---:|---:|---:|
-| 0 | 31 (29-42) | 336 (301-426) | 0% | 0% |
-| 200 | 28 (27-32) | 351 (323-472) | 16% | 2% |
-| 1,000 | 32 (26-35) | 336 (319-374) | 63% | 8% |
+| 0 | 24 (21-24) | 239 (17-269) | 0% | 0% |
+| 200 | 19 (14-24) | 235 (232-265) | 16% | 2% |
+| 1,000 | 21 (18-21) | 214 (182-231) | 68% | 8% |
 
 Median (range) of three repeats on the same machine: [bench/waiters-20261231.log](bench/waiters-20261231.log),
 made with `python3 bench/waiters.py ./board 1000 10`. A write now wakes only the readers it is for. Each
@@ -351,7 +351,7 @@ every write and sync the server makes while 16 clients post, rebuilds the files 
 hold them at hundreds of random moments (unsynced writes kept, lost or torn at random), and opens
 each one. It can also fail one disk sync (`FAULT=eio:40`), kill the server as a sync fails
 (`FAULT=dead:20`) or kill it just before one (`FAULT=kill:40`), while clients repeat what failed;
-`BETWEEN=1` runs `board backup` before the restart. 19 runs: 6,460 cuts, 19,840 acknowledged
+`BETWEEN=1` runs `board backup` before the restart. 19 runs: 6,521 cuts, 19,840 acknowledged
 posts, none lost or torn ([log](bench/powercut-20261231.log)). With `IGNORE_SYNCS=1` the same test fails, as it should.
 
 ## Load gate
