@@ -312,6 +312,8 @@ test "msg/cli-serve-lock: layout, two-process flock and CLI uses running server"
         let script = r#"set -e
 ./board --db "$1/board.db" serve --data-dir "$1" --port 0 >"$1/serve.log" 2>&1 &
 pid=$!
+cleanup() { kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; }
+trap cleanup EXIT
 i=0
 while [ ! -s "$1/server.port" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done
 port=$(cat "$1/server.port")
@@ -324,8 +326,6 @@ cat "$1/second.out"
 cp "$1/operator.token" "$(dirname "$2")/operator.token"
 BOARD_URL="http://127.0.0.1:$port" ./board --db "$2" post --sender alice --recipient bob --idempotency-key srv-1 --kind note --summary "via server"
 BOARD_URL="http://127.0.0.1:$port" ./board --db "$2" read --recipient bob
-kill $pid 2>/dev/null || true
-wait $pid 2>/dev/null || true
 "#
         let sh = std.sys.argv_command(["/bin/sh", "-c", script, "sh", data.clone(), other_db.clone()])
         sh.stdout = std.sys.Stream.Capture
