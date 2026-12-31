@@ -1,5 +1,8 @@
 namespace board.replicate_tests;
 
+@derive(sql.Row)
+priv struct CheckpointRow { busy: i64, log: i64, checkpointed: i64 }
+
 priv fn read_json(text: str, key: str) -> str {
     let doc = try { std.json.Doc.parse(text)? } catch { _ => return "" }
     match doc.root().get(key) {
@@ -128,5 +131,31 @@ test "replica/runtime-writer-divergence: push rechecks LATEST and a fresh data d
         }
         assert runtime_refused
         assert fresh_refused
+    }
+}
+
+test "replica/generation-external: generation changes for writes on this and other connections" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("replica-generation")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let initial = board.replicate.generation()?
+            let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('replica-probe-local', '1', '2026-01-01T00:00:00Z')", [])?
+            let local = board.replicate.generation()?
+            assert local != initial
+            provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+                let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('replica-probe-external', '1', '2026-01-01T00:00:00Z')", [])?
+            }
+            let external = board.replicate.generation()?
+            assert external != local
+            provide { sql.sqlite.Open(db.clone(), trusted: true, busy_ms: 30000) } {
+                let _ = sql.exec("INSERT INTO settings(key, value, updated_at) VALUES('replica-probe-checkpoint', '1', '2026-01-01T00:00:00Z')", [])?
+                let _ = sql.query_as<CheckpointRow>("PRAGMA wal_checkpoint(TRUNCATE)", [])?
+            }
+            let checkpointed = board.replicate.generation()?
+            assert checkpointed != external
+        }
     }
 }

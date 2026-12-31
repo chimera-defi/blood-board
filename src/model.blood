@@ -551,7 +551,7 @@ pub fn json_escape(s: str) -> str {
     out
 }
 
-priv fn query_decode(s: str) -> str {
+pub fn query_decode(s: str) -> str {
     let out = ""
     std.enc.push_percent_decode_form_lossy(mut out, s)
     out
