@@ -57,7 +57,7 @@ run_one() {
   else
     (cd "$MSGBOARD_DIR" && uv run msgboard init --data-dir "$dir" >/dev/null)
     token=$(cat "$dir/operator.token")
-    (cd "$MSGBOARD_DIR" && uv run msgboard serve --data-dir "$dir" --host 127.0.0.1 --port "$port" >"$dir/server.log" 2>&1) &
+    (cd "$MSGBOARD_DIR" && exec uv run msgboard serve --data-dir "$dir" --host 127.0.0.1 --port "$port" >"$dir/server.log" 2>&1) &
   fi
   pid=$!
   PIDS="$PIDS $pid"

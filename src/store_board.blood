@@ -345,6 +345,8 @@ pub fn authenticate(raw_token: str, at: str) -> board.model.Principal needs { sq
 pub fn rotate_token(principal_id: str, old_token_id: str, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let _ = principal_by_id(principal_id)?
     if !old_token_id.trim().is_empty() {
+        let own = sql"SELECT COUNT(*) FROM credentials WHERE id = $old_token_id AND principal_id = $principal_id".scalar<i64>()?
+        if own == 0 { fail board.model.Error.NotFound }
         revoke_token(old_token_id, at)?
     }
     create_token(principal_id, at)?
@@ -684,6 +686,7 @@ pub fn edit_message(actor: board.model.Principal, input: board.model.EditInput) 
     let ch = visible_channel(actor, msg.channel_id)?
     if ch.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
     if msg.sender_id != actor.id && actor.role != "admin" { fail board.model.Error.Forbidden }
+    if !board.rules.posting_allowed(ch.post_mode, actor.kind == "agent", actor.role == "admin") { fail board.model.Error.Forbidden }
     match board.rules.validate_board_fields(input.body, 0) {
         board.model.Verdict.Valid => {},
         board.model.Verdict.Invalid { code, message } => { fail board.model.Error.Invalid { code: code.clone(), message: message.clone() } },
@@ -772,7 +775,7 @@ pub fn read_messages(actor: board.model.Principal, channel_id: str, after: i64, 
 pub fn add_reaction(actor: board.model.Principal, channel_id: str, message_id: str, emoji: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let msg = message_row(message_id)?
     if msg.channel_id != channel_id { fail board.model.Error.NotFound }
-    let _ = visible_channel(actor, channel_id)?
+    if visible_channel(actor, channel_id)?.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
     if emoji.trim().is_empty() { fail invalid("invalid_request", "emoji is required") }
     let _ = sql"INSERT OR IGNORE INTO reactions(message_id, emoji, principal_id, channel_id, created_at) VALUES($message_id, $emoji, ${actor.id}, $channel_id, $at)".exec()?
 }
@@ -780,7 +783,7 @@ pub fn add_reaction(actor: board.model.Principal, channel_id: str, message_id: s
 pub fn remove_reaction(actor: board.model.Principal, channel_id: str, message_id: str, emoji: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let msg = message_row(message_id)?
     if msg.channel_id != channel_id { fail board.model.Error.NotFound }
-    let _ = visible_channel(actor, channel_id)?
+    if visible_channel(actor, channel_id)?.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
     let _ = sql"DELETE FROM reactions WHERE message_id = $message_id AND emoji = $emoji AND principal_id = ${actor.id} AND channel_id = $channel_id".exec()?
     let _ = at
 }

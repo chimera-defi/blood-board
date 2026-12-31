@@ -523,7 +523,7 @@ priv struct SrvConn {
     wait_body: str,
     wait_deadline_ms: u64,
     wait_coalesce_ms: u64,
-    wait_gen: u64,
+    wait_key: str,
     wait_next_auth_ms: u64,
     wait_keep_alive: bool,
     read_deadline_ms: u64,
@@ -536,7 +536,7 @@ priv fn srv_dummy_conn() -> SrvConn {
         active: false, fd: -1, phase: 0u8,
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_off: 0u64, closing: false,
         wait_kind: 0u8, wait_method: "", wait_path: "", wait_query: "", wait_headers: "", wait_body: "",
-        wait_deadline_ms: 0u64, wait_coalesce_ms: 0u64, wait_gen: 0u64, wait_next_auth_ms: 0u64,
+        wait_deadline_ms: 0u64, wait_coalesce_ms: 0u64, wait_key: "", wait_next_auth_ms: 0u64,
         wait_keep_alive: false, read_deadline_ms: 0u64, write_deadline_ms: 0u64, watch_writable: false,
     }
 }
@@ -556,12 +556,18 @@ priv fn srv_parse_query_int(query: str, key: str) -> i64 {
     std.text.parse_i64(raw) ?? 0i64
 }
 
-priv fn srv_wait_kind(method: str, path: str, query: str) -> u8 {
-    if method != "GET" { return 0u8 }
+// Seconds the request asks to wait. A bus read takes them from the query or, like its other fields, the body.
+priv fn srv_wait_seconds(path: str, query: str, body: str) -> i64 {
     let wait = srv_parse_query_int(query.clone(), "wait")
-    let wait_eff = if wait <= 0i64 { srv_parse_query_int(query.clone(), "wait_seconds") } else { wait }
-    if wait_eff <= 0i64 { return 0u8 }
-    if path == "/v1/bus/read" { return 1u8 }
+    let eff = if wait <= 0i64 { srv_parse_query_int(query.clone(), "wait_seconds") } else { wait }
+    if eff > 0i64 || path != "/v1/bus/read" { return eff }
+    try { pick_i64(query, body, "wait", "wait_seconds", 0)? } catch { _ => 0i64 }
+}
+
+priv fn srv_wait_kind(method: str, path: str, wait: i64) -> u8 {
+    if wait <= 0i64 { return 0u8 }
+    if path == "/v1/bus/read" && (method == "GET" || method == "POST") { return 1u8 }
+    if method != "GET" { return 0u8 }
     if path == "/v1/activity" { return 2u8 }
     if path.starts_with("/v1/channels/") && path.ends_with("/messages") {
         let parts = std.text.split(path.clone(), "/")
@@ -605,7 +611,7 @@ priv fn srv_clear_wait(mut c: SrvConn) {
     c.wait_body = ""
     c.wait_deadline_ms = 0u64
     c.wait_coalesce_ms = 0u64
-    c.wait_gen = 0u64
+    c.wait_key = ""
     c.wait_next_auth_ms = 0u64
     c.wait_keep_alive = false
 }
@@ -653,7 +659,7 @@ priv fn srv_handle(req: board.model.Request, state: ServerState) -> board.model.
     }
 }
 
-priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
+priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut notes: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
     let scan: u64 = 0u64
     let parsed = http.next_request_with_limits(c.rx.view_of(), mut scan, http.ConnLimits { max_head: SRV_MAX_HEAD, max_headers: SRV_MAX_HEADERS, max_body: SRV_MAX_BODY })
     match parsed {
@@ -680,17 +686,18 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
             let hdrs = "{\"Idempotency-Key\":${board.model.json_escape(idem)},\"Authorization\":${board.model.json_escape(auth)},\"X-Msgboard-Token\":${board.model.json_escape(xmt)},\"Range\":${board.model.json_escape(range)},\"X-Filename\":${board.model.json_escape(xfn)},\"X-Checksum-Sha256\":${board.model.json_escape(xcs)}}"
             let consumed = boff + blen
             c.rx.consume(consumed)
-            let wk = srv_wait_kind(method.clone(), path.clone(), query.clone())
+            let wait = srv_wait_seconds(path, query, body)
+            let wk = srv_wait_kind(method, path, wait)
             if wk != 0u8 {
                 if !state_enter_poll(state) {
                     srv_respond(mut c, overload_json(429, "too_many_polls", "too many open polls", "1"), keep_alive)
                 } else {
-                    let stripped = srv_strip_wait(query.clone())
+                    // The connection does the waiting. wait=0 also overrides a wait in a bus read's body.
+                    let bare = srv_strip_wait(query.clone())
+                    let stripped = if wk != 1u8 { bare } else if bare.is_empty() { "wait=0" } else { "${bare}&wait=0" }
                     let wreq = board.model.Request { method: method.clone(), path: path.clone(), query: stripped.clone(), headers_json: hdrs.clone(), body: body.clone(), token: "" }
                     let res = srv_handle(wreq, state)
-                    let wait_raw = srv_parse_query_int(query.clone(), "wait")
-                    let wait_s0 = if wait_raw > 0i64 { wait_raw } else { srv_parse_query_int(query.clone(), "wait_seconds") }
-                    let wait_s = if wait_s0 < 1i64 { 1u64 } else if wait_s0 > 30i64 { 30u64 } else { wait_s0.to_u64() }
+                    let wait_s = if wait > 30i64 { 30u64 } else { wait.to_u64() }
                     let has = srv_has_data(wk, res)
                     let now = srv_now_ms()
                     if res.status != 200u16 {
@@ -702,6 +709,7 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
                     } else {
                         c.phase = 2u8
                         c.wait_kind = wk
+                        c.wait_key = srv_wait_key(wk, path, query, body)
                         c.wait_method = method
                         c.wait_path = path
                         c.wait_query = stripped
@@ -709,7 +717,6 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
                         c.wait_body = body
                         c.wait_deadline_ms = now + wait_s * 1000u64
                         c.wait_coalesce_ms = if wk == 2u8 && has { now + 1500u64 } else { 0u64 }
-                        c.wait_gen = gen
                         c.wait_next_auth_ms = now + 100u64
                         c.wait_keep_alive = keep_alive
                     }
@@ -717,11 +724,56 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
             } else {
                 let breq = board.model.Request { method: method.clone(), path: path.clone(), query: query.clone(), headers_json: hdrs, body: body, token: "" }
                 let res = srv_handle(breq, state)
-                if method != "GET" { gen = gen + 1u64 }
+                if srv_may_write(method, path) { notes.push(srv_write_note(method, path, res)) }
                 srv_respond(mut c, res, keep_alive)
             }
         },
     }
+}
+
+// Whether a request can change what a waiting reader sees. The bus's reading POSTs cannot.
+priv fn srv_may_write(method: str, path: str) -> bool {
+    method != "GET" && path != "/v1/bus/read" && path != "/v1/bus/status" && path != "/v1/bus/asks" && path != "/v1/bus/consume"
+}
+
+// What a finished write tells the waiting readers: a bus post's answer names its recipients, a channel
+// post is known by its path, an ack adds nothing to read, and "*" is anything else.
+priv fn srv_write_note(method: str, path: str, res: board.model.Response) -> str {
+    if path == "/v1/bus/post" { return res.body.clone() }
+    if path == "/v1/bus/ack" { return "ack" }
+    if method == "POST" && path.starts_with("/v1/channels/") && path.ends_with("/messages") { return path.clone() }
+    "*"
+}
+
+priv fn srv_wait_key(kind: u8, path: str, query: str, body: str) -> str {
+    if kind != 1u8 { return path.clone() }
+    let recipient = try { pick_str(query, body, "recipient", "")? } catch { _ => "" }
+    "\"recipient\":${board.model.json_escape(recipient)}"
+}
+
+priv fn srv_wakes(c: SrvConn, notes: Vec<str>) -> bool {
+    for note in notes {
+        if note == "*" || c.wait_kind == 2u8 { return true }
+        if c.wait_kind == 1u8 && note.contains(c.wait_key) { return true }
+        if c.wait_kind == 3u8 && note == c.wait_key { return true }
+    }
+    false
+}
+
+@derive(sql.Row)
+priv struct SrvDbFileRow { name: str, file: str }
+
+priv fn srv_db_path() -> str needs { sql.Db } fails { sql.Error } {
+    for r in sql.query_as<SrvDbFileRow>("PRAGMA database_list", [])? {
+        if r.name == "main" { return r.file.clone() }
+    }
+    ""
+}
+
+// Changes when any process writes to the database's log.
+priv fn srv_db_mark(db_path: str) -> i64 needs { std.sys.Fs } {
+    if db_path.is_empty() { return 0i64 }
+    try { std.sys.Fs.stat("${db_path}-wal")?.modified.ns } catch { _ => 0i64 }
 }
 
 // Posts and acks that only touch the database through sql.Db, so they can share one commit.
@@ -743,23 +795,23 @@ priv fn srv_groupable(c: SrvConn) -> bool {
 // Runs one request from each ready connection. Two or more waiting posts share one transaction and
 // one disk sync: each keeps its own savepoint, so a refused post leaves the others alone, and no
 // reply is sent until the shared commit is on disk.
-priv fn srv_process_ready(mut conns: Vec<SrvConn>, ready: Vec<u64>, mut poll: std.sys.Poller, state: ServerState, mut gen: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
+priv fn srv_process_ready(mut conns: Vec<SrvConn>, ready: Vec<u64>, mut poll: std.sys.Poller, state: ServerState, mut notes: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
     let group: Vec<u64> = []
     let wrote: Vec<u64> = []
     for i in ready {
         if !conns[i].active || conns[i].phase != 0u8 || conns[i].rx.len() == 0u64 { continue }
         if srv_groupable(conns[i]) { group.push(i); wrote.push(i); continue }
-        let before = gen
-        srv_process_read(mut conns[i], state, mut gen)?
-        if gen != before { wrote.push(i) }
+        let before = notes.len()
+        srv_process_read(mut conns[i], state, mut notes)?
+        if notes.len() != before { wrote.push(i) }
     }
     if group.len() == 1u64 {
-        srv_process_read(mut conns[group[0]], state, mut gen)?
+        srv_process_read(mut conns[group[0]], state, mut notes)?
     } else if group.len() > 1u64 {
         let committed = try {
             sql.tx_write(|mut tx: sql.Tx| {
                 provide { sql.InTx(tx.id()) } {
-                    for i in group { srv_process_read(mut conns[i], state, mut gen)? }
+                    for i in group { srv_process_read(mut conns[i], state, mut notes)? }
                 }
             })?
             true
@@ -782,7 +834,7 @@ priv fn srv_process_ready(mut conns: Vec<SrvConn>, ready: Vec<u64>, mut poll: st
     }
 }
 
-priv fn srv_check_waiters(mut conns: Vec<SrvConn>, state: ServerState, stop: std.sync.Atomic<bool>, gen: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
+priv fn srv_check_waiters(mut conns: Vec<SrvConn>, state: ServerState, stop: std.sync.Atomic<bool>, notes: Vec<str>, recheck_ms: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
     let now = srv_now_ms()
     let shutting = state_is_shutting_down(state) || std.sync.Atomic.load(stop, std.sync.Ordering.Acquire)
     for i in 0..conns.len() {
@@ -796,7 +848,7 @@ priv fn srv_check_waiters(mut conns: Vec<SrvConn>, state: ServerState, stop: std
         let due = now >= conns[i].wait_deadline_ms
         let coal = conns[i].wait_coalesce_ms
         let coal_due = wk == 2u8 && coal > 0u64 && now >= coal
-        let need = due || coal_due || gen != conns[i].wait_gen || now >= conns[i].wait_next_auth_ms
+        let need = due || coal_due || now >= conns[i].wait_next_auth_ms || srv_wakes(conns[i], notes)
         if !need { continue }
         let wreq = board.model.Request {
             method: conns[i].wait_method.clone(),
@@ -816,12 +868,10 @@ priv fn srv_check_waiters(mut conns: Vec<SrvConn>, state: ServerState, stop: std
             srv_respond(mut conns[i], res, conns[i].wait_keep_alive)
         } else if wk == 2u8 && has && coal == 0u64 {
             conns[i].wait_coalesce_ms = now + 1500u64
-            conns[i].wait_gen = gen
             conns[i].wait_next_auth_ms = conns[i].wait_coalesce_ms
         } else {
             if wk == 2u8 && !has { conns[i].wait_coalesce_ms = 0u64 }
-            conns[i].wait_gen = gen
-            conns[i].wait_next_auth_ms = now + 100u64
+            conns[i].wait_next_auth_ms = now + recheck_ms
         }
     }
 }
@@ -934,6 +984,7 @@ priv fn srv_snapshot_ms(seconds: f64) -> u64 {
 }
 
 priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomic<bool>, replica: str, data_dir: str, snapshot_ms: u64, drain_ms: u64) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, http.RouteConflict, sql.Error, board.model.Error } {
+    board.store_assets.forget_downloads()?
     let lraw: i32 = listener.borrow().raw_fd()
     {
         let ltmp: std.os.Fd = std.os.from_raw(lraw)
@@ -958,7 +1009,12 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
         }
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
-    let gen: u64 = 0u64
+    // Writes since the waiting readers were last looked at.
+    let notes: Vec<str> = []
+    let db_path = srv_db_path()?
+    let mark = srv_db_mark(db_path)
+    // Without a file there is no way to see another process write, so look at every reader often.
+    let recheck_ms: u64 = if db_path.is_empty() { 100u64 } else { 1000u64 }
     let snapshot_on = !replica.is_empty() && snapshot_ms > 0u64
     let next_snapshot_ms: u64 = if snapshot_on { srv_now_ms() + snapshot_ms } else { 0u64 }
     let snap_gen: i64 = -1i64
@@ -1028,14 +1084,18 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
                 }
             }
         }
-        srv_process_ready(mut conns, ready, mut poll, state, mut gen)?
-        srv_check_waiters(mut conns, state, stop, gen)?
+        if srv_db_mark(db_path) != mark { notes.push("*"); mark = srv_db_mark(db_path) }
+        srv_process_ready(mut conns, ready, mut poll, state, mut notes)?
+        let wrote = notes.len() > 0u64
+        srv_check_waiters(mut conns, state, stop, notes, recheck_ms)?
+        notes = []
         srv_flush_all(mut conns, mut poll, state)
         let buffered: Vec<u64> = []
         for i in 0..conns.len() {
             if conns[i].active && conns[i].phase == 0u8 && (conns[i].rx.len() > 0u64 || conns[i].closing) { buffered.push(i) }
         }
-        srv_process_ready(mut conns, buffered, mut poll, state, mut gen)?
+        srv_process_ready(mut conns, buffered, mut poll, state, mut notes)?
+        if wrote || notes.len() > 0u64 { mark = srv_db_mark(db_path) }
         srv_check_timeouts(mut conns, mut poll, state)
         if snapshot_on && srv_now_ms() >= next_snapshot_ms {
             let changes = try { board.replicate.generation()? } catch { _ => -1i64 }
@@ -1055,7 +1115,7 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
             next_snapshot_ms = srv_now_ms() + snapshot_ms
         }
     }
-    srv_check_waiters(mut conns, state, stop, gen)?
+    srv_check_waiters(mut conns, state, stop, notes, recheck_ms)?
     let drain_deadline = srv_now_ms() + drain_ms
     loop {
         srv_flush_all(mut conns, mut poll, state)
@@ -1071,7 +1131,6 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
             srv_close_conn(mut conns[i], mut poll, state)
         }
     }
-    let _ = gen
 }
 
 priv fn find_free_slot(mut conns: Vec<SrvConn>) -> u64 {

@@ -121,6 +121,16 @@ test "http/real-server-concurrency: held waits do not block health, post wakes a
                     assert ok_waiters == 50u64
                     assert fms < 2000u64 && all_ms < 2000u64
 
+                    // A post by another process wakes the reader too, sooner than the once-a-second look.
+                    let wo = raw_open(port, "GET", "/v1/bus/read?recipient=carol&after=0&wait=8", "", tok.clone())?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000i64 })
+                    let o0 = std.perf.now_ns()
+                    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+                        let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "out1", recipient: "carol", task_id: "", kind: "note", summary: "outside", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+                    }
+                    assert raw_finish(wo)?.contains("outside")
+                    assert (std.perf.now_ns() - o0) / 1_000_000u64 < 600u64
+
                     // Minting a token revokes the previous one; a held wait returns 401.
                     let mint1 = raw_ask(port, "POST", "/v1/principals/${admin.id}/token", "{}", tok.clone())?
                     let tok1 = json_token_of(mint1.clone())
@@ -1111,6 +1121,44 @@ test "http/real-server-group-commit: 12 posts waiting before serve get 201 with 
                     }
                     defer std.tasks.Task.cancel(move srv)
                     assert raw_ask(port, "POST", "/v1/bus/post", note_body("a", "after", "ok"), tok.clone())?.contains("HTTP/1.1 201")
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+            }
+        }
+    }
+}
+
+test "http/real-server-post-read-wait: a waiting POST read does not hold up other requests" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-post-read-wait")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let tok = board.store_board.create_token(admin.id.clone(), "2026-01-01T00:00:00Z")?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    // The wait may come in the query or in the body.
+                    let by_query = raw_open(port, "POST", "/v1/bus/read?wait=20", "{\"recipient\":\"bob\"}", tok.clone())?
+                    let by_body = raw_open(port, "POST", "/v1/bus/read", "{\"recipient\":\"bob\",\"wait\":20}", tok.clone())?
+                    std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+                    let start = std.perf.now_ns()
+                    assert raw_ask(port, "POST", "/v1/bus/post", note_body("a", "w1", "wake up"), tok.clone())?.contains("HTTP/1.1 201")
+                    let one = raw_finish(by_query)?
+                    let two = raw_finish(by_body)?
+                    assert std.perf.now_ns() - start < 10_000_000_000u64
+                    assert one.contains("HTTP/1.1 200") && one.contains("wake up")
+                    assert two.contains("HTTP/1.1 200") && two.contains("wake up")
                     std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
                 }
             }
