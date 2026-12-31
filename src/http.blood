@@ -549,11 +549,46 @@ priv fn srv_encode(res: board.model.Response, close: bool) -> std.bytes.Bytes {
     tx
 }
 
+// Drafted by Bloodling and accepted by the compiler and tests; used as written.
+pub fn wait_seconds(raw: str) -> u64 {
+    if raw == "true" {
+        return 1
+    }
+    let n = std.num.parse_i64(raw) catch { _ => 0 }
+    if n < 0 {
+        0
+    } else if n > 30 {
+        30
+    } else {
+        n.to_u64()
+    }
+}
+
+pub fn refusal_text(status: u16) -> str {
+    match status {
+        413 => "Content Too Large\n",
+        414 => "URI Too Long\n",
+        431 => "Request Header Fields Too Large\n",
+        501 => "Not Implemented\n",
+        _ => "Bad Request\n",
+    }
+}
+
+pub fn shares_commit(method: str, path: str) -> bool {
+    if method != "POST" { return false }
+    if path == "/v1/bus/post" || path == "/v1/bus/ack" { return true }
+    let prefix = "/v1/channels/"
+    let suffix = "/messages"
+    if path.starts_with(prefix) && path.ends_with(suffix) && path.len() > prefix.len() + suffix.len() {
+        let inner = path[prefix.len()..path.len() - suffix.len()].clone()
+        !inner.contains("/")
+    } else {
+        false
+    }
+}
+
 priv fn srv_parse_query_int(query: str, key: str) -> i64 {
-    let raw = board.model.query_get(query.clone(), key)
-    if raw.is_empty() { return 0i64 }
-    if raw == "true" { return 1i64 }
-    std.text.parse_i64(raw) ?? 0i64
+    wait_seconds(board.model.query_get(query.clone(), key)).to_i64()
 }
 
 // Seconds the request asks to wait. A bus read takes them from the query or, like its other fields, the body.
@@ -626,14 +661,7 @@ priv fn srv_respond(mut c: SrvConn, res: board.model.Response, keep_alive: bool)
 }
 
 priv fn srv_refuse(mut c: SrvConn, status: u16) needs { std.sys.Clock } {
-    let body: str = match status {
-        413u16 => "Content Too Large\n",
-        414u16 => "URI Too Long\n",
-        431u16 => "Request Header Fields Too Large\n",
-        501u16 => "Not Implemented\n",
-        _ => "Bad Request\n",
-    }
-    srv_respond(mut c, board.model.Response { status: status, content_type: "text/plain", body: body.clone(), headers_json: "{}" }, false)
+    srv_respond(mut c, board.model.Response { status: status, content_type: "text/plain", body: refusal_text(status), headers_json: "{}" }, false)
 }
 
 priv fn srv_has_data(kind: u8, res: board.model.Response) -> bool {
@@ -783,10 +811,7 @@ priv fn srv_groupable(c: SrvConn) -> bool {
     let rx: [u8] = c.rx.view_of()
     match http.next_request_with_limits(rx, mut scan, http.ConnLimits { max_head: SRV_MAX_HEAD, max_headers: SRV_MAX_HEADERS, max_body: SRV_MAX_BODY }) {
         http.Parsed.Whole { req } => {
-            if http.method_name(req.head.method) != "POST" { return false }
-            let path = http.path(rx, req.head)
-            path == "/v1/bus/post" || path == "/v1/bus/ack"
-                || (path.starts_with("/v1/channels/") && path.ends_with("/messages") && std.text.split(path.clone(), "/").len() == 5u64)
+            shares_commit(http.method_name(req.head.method), http.path(rx, req.head))
         },
         _ => false,
     }

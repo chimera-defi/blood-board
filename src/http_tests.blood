@@ -1175,3 +1175,36 @@ test "http/real-server-post-read-wait: a waiting POST read does not hold up othe
         }
     }
 }
+
+test "http/wait_seconds: spec" {
+    assert board.http.wait_seconds("") == 0u64
+    assert board.http.wait_seconds("true") == 1u64
+    assert board.http.wait_seconds("5") == 5u64
+    assert board.http.wait_seconds("30") == 30u64
+    assert board.http.wait_seconds("31") == 30u64
+    assert board.http.wait_seconds("-4") == 0u64
+    assert board.http.wait_seconds("abc") == 0u64
+    assert board.http.wait_seconds("0") == 0u64
+}
+
+test "http/refusal_text: spec" {
+    assert board.http.refusal_text(413u16) == "Content Too Large\n"
+    assert board.http.refusal_text(414u16) == "URI Too Long\n"
+    assert board.http.refusal_text(431u16) == "Request Header Fields Too Large\n"
+    assert board.http.refusal_text(501u16) == "Not Implemented\n"
+    assert board.http.refusal_text(400u16) == "Bad Request\n"
+    assert board.http.refusal_text(0u16) == "Bad Request\n"
+}
+
+test "http/shares_commit: spec" {
+    assert board.http.shares_commit("POST", "/v1/bus/post")
+    assert board.http.shares_commit("POST", "/v1/bus/ack")
+    assert board.http.shares_commit("POST", "/v1/channels/general/messages")
+    assert !board.http.shares_commit("GET", "/v1/bus/post")
+    assert !board.http.shares_commit("POST", "/v1/channels//messages")
+    assert !board.http.shares_commit("POST", "/v1/channels/a/b/messages")
+    assert !board.http.shares_commit("POST", "/v1/channels/a/messages/")
+    assert !board.http.shares_commit("POST", "/v1/channels")
+    assert !board.http.shares_commit("POST", "/v1/bus/posts")
+    assert !board.http.shares_commit("POST", "/v1/channels/messages")
+}

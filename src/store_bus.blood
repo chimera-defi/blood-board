@@ -635,6 +635,34 @@ priv fn new_message_id(key: str, sender: str, at: str) -> str {
     "msg-${short}"
 }
 
+// Drafted by Bloodling and accepted by the compiler and tests; used as written.
+pub fn kind_is_decision(kind: str) -> bool {
+    kind.eq_ignore_ascii_case("decision")
+}
+
+pub fn answers_request(kind: str, asked_by: str, asked_of: str, sender: str, recipient: str) -> bool {
+    kind.eq_ignore_ascii_case("decision_request") && asked_by == recipient && asked_of == sender
+}
+
+pub fn names_human_approval(summary: str, evidence: str) -> bool {
+    let needle = "execution_approved_human"
+    let s = std.text.lower(summary)
+    let e = std.text.lower(evidence)
+    s.contains(needle) || e.contains(needle)
+}
+
+pub fn close_note(choice: i64, sequence: i64) -> str {
+    "closed: choice $choice (decision seq $sequence)"
+}
+
+pub fn use_successor(kind: str, sender: str, requested: str, successor: str, retry: bool) -> bool {
+    if retry { return false }
+    if kind.eq_ignore_ascii_case("decision") { return false }
+    if sender == requested { return false }
+    if sender == successor { return false }
+    true
+}
+
 pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPostOutcome> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let successors_json = setting_or("bus_successors_json", "{}")?
     let retired_json = setting_or("bus_retired_json", "[]")?
@@ -663,7 +691,7 @@ pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPost
                 board.model.RecipientAction.Keep => {},
                 board.model.RecipientAction.Retire => fail recipient_error(input.recipient),
                 board.model.RecipientAction.Remap { to } => {
-                    if std.text.lower(kind) != "decision" && sender != requested_recipient && sender != to && !exact_retry {
+                    if use_successor(kind, sender, requested_recipient, to, exact_retry) {
                         recipient = to.clone()
                         warnings.push("recipient moved; delivered to successor")
                     }
@@ -673,8 +701,8 @@ pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPost
             let at = input.at.clone()
             let closes_message_id = ""
             let close_choice: i64 = 0
-            if std.text.lower(kind) == "decision" {
-                if std.text.lower(summary).contains("execution_approved_human") || std.text.lower(evidence).contains("execution_approved_human") {
+            if kind_is_decision(kind) {
+                if names_human_approval(summary, evidence) {
                     fail invalid_input("EXECUTION_APPROVED_HUMAN is not valid bus decision evidence")
                 }
                 let reply_to = reply_to_in_evidence(evidence)
@@ -684,7 +712,7 @@ pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPost
                     Option.Some(r) => r,
                     Option.None => fail invalid_input("decision reply_to not found"),
                 }
-                if std.text.lower(request_row.kind) != "decision_request" || request_row.sender != recipient || request_row.recipient != sender {
+                if !answers_request(request_row.kind, request_row.sender, request_row.recipient, sender, recipient) {
                     fail invalid_input("decision is not reciprocal to its request")
                 }
                 check_verdict(board.rules.validate_decision(evidence, request_row.evidence_json))?
@@ -701,7 +729,7 @@ pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPost
                     let message_id = new_message_id(key, sender, at)
                     let inserted = tx.returning_one<SeqRow>(sql"INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class) VALUES($message_id, $key, $sender, $recipient, $task_id, $kind, $summary, $evidence, $digest, $at, 'mail') RETURNING sequence")?
                     if !closes_message_id.is_empty() {
-                        let close_note = "closed: choice ${close_choice} (decision seq ${inserted.sequence})"
+                        let close_note = close_note(close_choice, inserted.sequence)
                         let close_recipient = sender.clone()
                         let close_mid = closes_message_id.clone()
                         let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($close_mid, $close_recipient, 'ACKNOWLEDGED', $close_note, $at, '') ON CONFLICT(message_id, recipient) DO NOTHING")?
