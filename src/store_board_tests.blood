@@ -247,6 +247,41 @@ test "msg/post-mode: human_only and agent_only and admin_only enforced" {
     }
 }
 
+test "msg/idem-after-edit: replay of the same Idempotency-Key after an edit returns the original message" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let ch = channel(a, "general", "public", "normal")?
+            let m = board.store_board.post_message(a, mi(a, ch, "k-edit", "first body"))?
+            let _ = board.store_board.edit_message(a, board.model.EditInput { actor: a.id.clone(), message_id: m.id.clone(), body: "edited body", at: "2026-01-01T00:00:02Z" })?
+            let replay = board.store_board.post_message(a, mi(a, ch, "k-edit", "first body"))?
+            assert replay.id == m.id && replay.body == "edited body"
+        }
+    }
+}
+
+test "msg/idem-legacy-row: replay recomputes an empty stored payload_hash" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = admin("2026-01-01T00:00:00Z")?
+            let ch = channel(a, "general", "public", "normal")?
+            let _ = sql.exec("INSERT INTO messages(id, channel_id, seq, sender_id, body, request_id, payload_hash, created_at) VALUES('m_legacy', ?, 1, ?, 'legacy body', 'legacy-key', '', '2026-01-01T00:00:01Z')", [sql.text(ch.id), sql.text(a.id)])?
+            let replay = board.store_board.post_message(a, mi(a, ch, "legacy-key", "legacy body"))?
+            assert replay.id == "m_legacy" && replay.body == "legacy body"
+            let conflict = try {
+                let _ = board.store_board.post_message(a, mi(a, ch, "legacy-key", "changed body"))?
+                false
+            } catch {
+                board.model.Error.Conflict { code } => code == "idempotency_conflict",
+                _ => false,
+            }
+            assert conflict
+        }
+    }
+}
+
 test "msg/route-edit-delete: edit rev and revisions, delete hides and clears FTS" {
     provide { std.sys.Host } {
         provide { sql.sqlite.Memory } {

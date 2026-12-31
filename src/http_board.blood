@@ -495,7 +495,6 @@ pub fn route_messages_post(actor: board.model.Principal, channel_id: str, header
     if key.trim().is_empty() {
         return err_json(400, "invalid_request", "Idempotency-Key is required")
     }
-    let prior = board.store_board.find_by_request(actor.id.clone(), key.clone())?
     let input = board.model.MessageInput {
         sender: actor.id.clone(),
         channel_id: channel_id.clone(),
@@ -507,8 +506,9 @@ pub fn route_messages_post(actor: board.model.Principal, channel_id: str, header
         spin_off: spin,
         at: at.clone(),
     }
-    let m = board.store_board.post_message(actor, input)?
-    if prior is Option.Some(_) {
+    let outcome = board.store_board.post_message_outcome(actor, input)?
+    let m = outcome.message
+    if outcome.duplicate {
         let r = json_resp(200, message_json(m))
         r.headers_json = "{\"Idempotent-Replayed\":\"true\"}"
         r

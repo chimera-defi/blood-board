@@ -608,6 +608,10 @@ pub fn find_by_request(actor_id: str, key: str) -> Option<board.model.BoardMessa
 }
 
 pub fn post_message(actor: board.model.Principal, input: board.model.MessageInput) -> board.model.BoardMessage needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    post_message_outcome(actor, input)?.message
+}
+
+pub fn post_message_outcome(actor: board.model.Principal, input: board.model.MessageInput) -> board.model.PostOutcome needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let ch = visible_channel(actor, input.channel_id)?
     if ch.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
     if !board.rules.posting_allowed(ch.post_mode, actor.kind == "agent", actor.role == "admin") {
@@ -627,15 +631,27 @@ pub fn post_message(actor: board.model.Principal, input: board.model.MessageInpu
     let payload = board.rules.board_payload_hash(input.channel_id, input.body, reply, att, prog, spin)?
     let body = input.body.clone()
     let at = input.at.clone()
-    sql.tx_write(|mut tx: sql.Tx| -> board.model.BoardMessage {
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.PostOutcome {
         let existing = tx.query_opt<MessageRow>(sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE sender_id = ${actor.id} AND request_id = $key LIMIT 1")?
         match existing {
             Option.Some(r) => {
-                let stored_payload = board.rules.board_payload_hash(r.channel_id.clone(), r.body.clone(), r.reply_to.clone(), r.attachments_json.clone(), r.progress_json.clone(), r.spin_off.clone())?
+                let stored_payload = if r.payload_hash.is_empty() {
+                    let original_body = if r.edit_rev > 0 {
+                        match tx.scalar_opt<str>(sql"SELECT body FROM message_revisions WHERE message_id = ${r.id} AND edit_rev = 0 LIMIT 1")? {
+                            Option.Some(b) => b,
+                            Option.None => r.body.clone(),
+                        }
+                    } else {
+                        r.body.clone()
+                    }
+                    board.rules.board_payload_hash(r.channel_id.clone(), original_body, r.reply_to.clone(), r.attachments_json.clone(), r.progress_json.clone(), r.spin_off.clone())?
+                } else {
+                    r.payload_hash.clone()
+                }
                 if stored_payload != payload {
                     fail board.model.Error.Conflict { code: "idempotency_conflict" }
                 }
-                return to_message(r)
+                return board.model.PostOutcome { message: to_message(r), duplicate: true }
             },
             Option.None => {},
         }
@@ -654,9 +670,9 @@ pub fn post_message(actor: board.model.Principal, input: board.model.MessageInpu
         let _ = tx.exec(sql"UPDATE channels SET next_seq = $seq WHERE rowid = (SELECT rowid FROM channels WHERE id = ${input.channel_id})")?
         let mhx = tx.scalar<str>(sql"SELECT lower(hex(randomblob(16)))")?
         let id = "m_${mhx}"
-        let _ = tx.exec(sql"INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, created_at) VALUES($id, ${input.channel_id}, $seq, ${actor.id}, $body, $reply, $thread_id, $att, $key, '', $prog, $spin, $at)")?
+        let _ = tx.exec(sql"INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, created_at) VALUES($id, ${input.channel_id}, $seq, ${actor.id}, $body, $reply, $thread_id, $att, $key, $payload, $prog, $spin, $at)")?
         let row = tx.query_one<MessageRow>(sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE id = $id")?
-        to_message(row)
+        board.model.PostOutcome { message: to_message(row), duplicate: false }
     })?
 }
 
@@ -669,13 +685,17 @@ pub fn edit_message(actor: board.model.Principal, input: board.model.EditInput) 
         board.model.Verdict.Valid => {},
         board.model.Verdict.Invalid { code, message } => { fail board.model.Error.Invalid { code: code.clone(), message: message.clone() } },
     }
-    let new_rev = msg.edit_rev + 1
     let at = input.at.clone()
     let body = input.body.clone()
     let mid = input.message_id.clone()
     sql.tx_write(|mut tx: sql.Tx| -> () {
-        let _ = tx.exec(sql"INSERT INTO message_revisions(message_id, edit_rev, body, edited_at, editor_id) VALUES($mid, ${msg.edit_rev}, ${msg.body}, $at, ${actor.id})")?
-        let _ = tx.exec(sql"UPDATE messages SET body = $body, edited_at = $at, edit_rev = $new_rev WHERE rowid = (SELECT rowid FROM messages WHERE id = $mid)")?
+        let cur = match tx.query_opt<MessageRow>(sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE id = $mid AND deleted_at = '' LIMIT 1")? {
+            Option.Some(r) => r,
+            Option.None => { fail board.model.Error.NotFound },
+        }
+        let new_rev = cur.edit_rev + 1
+        let _ = tx.exec(sql"INSERT INTO message_revisions(message_id, edit_rev, body, edited_at, editor_id) VALUES($mid, ${cur.edit_rev}, ${cur.body}, $at, ${actor.id})")?
+        let _ = tx.exec(sql"UPDATE messages SET body = $body, edited_at = $at, edit_rev = $new_rev WHERE rowid = (SELECT rowid FROM messages WHERE id = $mid AND edit_rev = ${cur.edit_rev})")?
     })?
     to_message(message_row(input.message_id)?)
 }
