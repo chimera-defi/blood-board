@@ -796,3 +796,44 @@ test "bus/T23-wire-contract: store error classes and stable schema versions" {
         }
     }
 }
+
+test "store_bus/kind_is_decision: spec" {
+    assert board.store_bus.kind_is_decision("decision")
+    assert board.store_bus.kind_is_decision("DECISION")
+    assert board.store_bus.kind_is_decision("Decision")
+    assert !board.store_bus.kind_is_decision("decision_request")
+    assert !board.store_bus.kind_is_decision(" decision")
+    assert !board.store_bus.kind_is_decision("")
+}
+
+test "store_bus/answers_request: spec" {
+    assert board.store_bus.answers_request("decision_request", "a", "b", "b", "a")
+    assert board.store_bus.answers_request("Decision_Request", "a", "b", "b", "a")
+    assert !board.store_bus.answers_request("report", "a", "b", "b", "a")
+    assert !board.store_bus.answers_request("decision_request", "a", "b", "a", "b")
+    assert !board.store_bus.answers_request("decision_request", "a", "b", "b", "c")
+    assert !board.store_bus.answers_request("decision_request", "a", "b", "c", "a")
+}
+
+test "store_bus/names_human_approval: spec" {
+    assert board.store_bus.names_human_approval("EXECUTION_APPROVED_HUMAN", "")
+    assert board.store_bus.names_human_approval("", "{\"a\":\"x Execution_Approved_Human y\"}")
+    assert !board.store_bus.names_human_approval("execution approved human", "{}")
+    assert !board.store_bus.names_human_approval("", "")
+    assert !board.store_bus.names_human_approval("execution_approved_", "human")
+}
+
+test "store_bus/close_note: spec" {
+    assert board.store_bus.close_note(2, 41) == "closed: choice 2 (decision seq 41)"
+    assert board.store_bus.close_note(0, 0) == "closed: choice 0 (decision seq 0)"
+    assert board.store_bus.close_note(-1, 7) == "closed: choice -1 (decision seq 7)"
+}
+
+test "store_bus/use_successor: spec" {
+    assert board.store_bus.use_successor("note", "a", "old", "new", false)
+    assert !board.store_bus.use_successor("note", "a", "old", "new", true)
+    assert !board.store_bus.use_successor("Decision", "a", "old", "new", false)
+    assert !board.store_bus.use_successor("note", "old", "old", "new", false)
+    assert !board.store_bus.use_successor("note", "new", "old", "new", false)
+    assert board.store_bus.use_successor("decision_request", "a", "old", "new", false)
+}
