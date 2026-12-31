@@ -1,21 +1,21 @@
-# board_powercut.py ./board 80 300 SEED; the fault, if any, comes first. Built from 16046466.
-eio:30 seed 30 exit 0: board_powercut: PASS  345 power cuts, 1280 acknowledged posts, 1379 writes, 205 syncs, 6 truncates, up to 207 unsynced writes at a cut, 17 repeated posts, 0 restarts, seed 30
-eio:20 seed 20 exit 0: board_powercut: PASS  345 power cuts, 1280 acknowledged posts, 1373 writes, 222 syncs, 6 truncates, up to 179 unsynced writes at a cut, 23 repeated posts, 0 restarts, seed 20
-eio:66 seed 66 exit 0: board_powercut: PASS  356 power cuts, 1280 acknowledged posts, 1345 writes, 211 syncs, 7 truncates, up to 172 unsynced writes at a cut, 2 repeated posts, 0 restarts, seed 66
-eio:40 seed 40 exit 0: board_powercut: PASS  364 power cuts, 1280 acknowledged posts, 1591 writes, 250 syncs, 8 truncates, up to 171 unsynced writes at a cut, 14 repeated posts, 0 restarts, seed 40
-dead:20 seed 20 exit 0: board_powercut: PASS  393 power cuts, 1280 acknowledged posts, 1199 writes, 220 syncs, 6 truncates, up to 162 unsynced writes at a cut, 31 repeated posts, 1 restarts, seed 20
-dead:35 seed 35 exit 0: board_powercut: PASS  400 power cuts, 1280 acknowledged posts, 1216 writes, 197 syncs, 6 truncates, up to 178 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 35
-dead:50 seed 50 exit 0: board_powercut: PASS  397 power cuts, 1280 acknowledged posts, 1221 writes, 197 syncs, 6 truncates, up to 164 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 50
-dead:70 seed 70 exit 0: board_powercut: PASS  403 power cuts, 1280 acknowledged posts, 1206 writes, 195 syncs, 6 truncates, up to 160 unsynced writes at a cut, 32 repeated posts, 1 restarts, seed 70
-kill:20 seed 20 exit 0: board_powercut: PASS  393 power cuts, 1280 acknowledged posts, 1217 writes, 198 syncs, 6 truncates, up to 164 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 20
-kill:40 seed 40 exit 0: board_powercut: PASS  399 power cuts, 1280 acknowledged posts, 1211 writes, 200 syncs, 6 truncates, up to 161 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 40
-seed 11 exit 0: board_powercut: PASS  345 power cuts, 1280 acknowledged posts, 1208 writes, 197 syncs, 6 truncates, up to 163 unsynced writes at a cut, 0 repeated posts, 0 restarts, seed 11
-kill:60 seed 60 exit 0: board_powercut: PASS  406 power cuts, 1280 acknowledged posts, 1228 writes, 195 syncs, 6 truncates, up to 171 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 60
-# BETWEEN=1 board_powercut.py ./board 40 150 SEED. Built with the admin commands on the log layer.
-board BETWEEN=1 dead:20 seed 20 exit 0: board_powercut: PASS  284 power cuts, 640 acknowledged posts, 548 writes, 104 syncs, 3 truncates, up to 158 unsynced writes at a cut, 48 repeated posts, 2 restarts, seed 20
-board BETWEEN=1 dead:30 seed 30 exit 0: board_powercut: PASS  273 power cuts, 640 acknowledged posts, 460 writes, 88 syncs, 2 truncates, up to 175 unsynced writes at a cut, 64 repeated posts, 2 restarts, seed 30
-board BETWEEN=1 dead:40 seed 40 exit 0: board_powercut: PASS  279 power cuts, 640 acknowledged posts, 556 writes, 101 syncs, 3 truncates, up to 160 unsynced writes at a cut, 48 repeated posts, 2 restarts, seed 40
-board BETWEEN=1 dead:45 seed 45 exit 0: board_powercut: PASS  288 power cuts, 640 acknowledged posts, 587 writes, 99 syncs, 3 truncates, up to 172 unsynced writes at a cut, 64 repeated posts, 2 restarts, seed 45
-board BETWEEN=1 dead:60 seed 60 exit 0: board_powercut: PASS  273 power cuts, 640 acknowledged posts, 546 writes, 95 syncs, 3 truncates, up to 177 unsynced writes at a cut, 44 repeated posts, 2 restarts, seed 60
-board BETWEEN=1 dead:66 seed 66 exit 0: board_powercut: PASS  261 power cuts, 640 acknowledged posts, 595 writes, 87 syncs, 3 truncates, up to 184 unsynced writes at a cut, 16 repeated posts, 2 restarts, seed 66
-board BETWEEN=1 dead:70 seed 70 exit 0: board_powercut: PASS  270 power cuts, 640 acknowledged posts, 594 writes, 95 syncs, 3 truncates, up to 181 unsynced writes at a cut, 47 repeated posts, 2 restarts, seed 70
+# board_powercut.py ./board 80 300 SEED; the fault, if any, comes first. Built from 30700f5.
+eio:30 seed 30 exit 0: board_powercut: PASS  352 power cuts, 1280 acknowledged posts, 1530 writes, 272 syncs, 7 truncates, up to 163 unsynced writes at a cut, 14 repeated posts, 0 restarts, seed 30
+eio:20 seed 20 exit 0: board_powercut: PASS  361 power cuts, 1280 acknowledged posts, 1609 writes, 270 syncs, 8 truncates, up to 159 unsynced writes at a cut, 16 repeated posts, 0 restarts, seed 20
+eio:66 seed 66 exit 0: board_powercut: PASS  362 power cuts, 1280 acknowledged posts, 1334 writes, 225 syncs, 7 truncates, up to 162 unsynced writes at a cut, 5 repeated posts, 0 restarts, seed 66
+eio:40 seed 40 exit 0: board_powercut: PASS  367 power cuts, 1280 acknowledged posts, 1601 writes, 245 syncs, 8 truncates, up to 160 unsynced writes at a cut, 12 repeated posts, 0 restarts, seed 40
+dead:20 seed 20 exit 0: board_powercut: PASS  395 power cuts, 1280 acknowledged posts, 1196 writes, 197 syncs, 6 truncates, up to 159 unsynced writes at a cut, 32 repeated posts, 1 restarts, seed 20
+dead:35 seed 35 exit 0: board_powercut: PASS  404 power cuts, 1280 acknowledged posts, 1209 writes, 199 syncs, 6 truncates, up to 161 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 35
+dead:50 seed 50 exit 0: board_powercut: PASS  404 power cuts, 1280 acknowledged posts, 1271 writes, 194 syncs, 6 truncates, up to 178 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 50
+dead:70 seed 70 exit 0: board_powercut: PASS  394 power cuts, 1280 acknowledged posts, 1253 writes, 181 syncs, 6 truncates, up to 176 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 70
+kill:20 seed 20 exit 0: board_powercut: PASS  399 power cuts, 1280 acknowledged posts, 1223 writes, 199 syncs, 6 truncates, up to 172 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 20
+kill:40 seed 40 exit 0: board_powercut: PASS  397 power cuts, 1280 acknowledged posts, 1249 writes, 200 syncs, 6 truncates, up to 180 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 40
+seed 11 exit 0: board_powercut: PASS  341 power cuts, 1280 acknowledged posts, 1243 writes, 206 syncs, 6 truncates, up to 173 unsynced writes at a cut, 0 repeated posts, 0 restarts, seed 11
+kill:60 seed 60 exit 0: board_powercut: PASS  389 power cuts, 1280 acknowledged posts, 1130 writes, 176 syncs, 5 truncates, up to 191 unsynced writes at a cut, 16 repeated posts, 1 restarts, seed 60
+# BETWEEN=1 board_powercut.py ./board 40 150 SEED.
+BETWEEN=1 dead:20 seed 20 exit 0: board_powercut: PASS  279 power cuts, 640 acknowledged posts, 573 writes, 93 syncs, 3 truncates, up to 169 unsynced writes at a cut, 48 repeated posts, 2 restarts, seed 20
+BETWEEN=1 dead:30 seed 30 exit 0: board_powercut: PASS  272 power cuts, 640 acknowledged posts, 478 writes, 78 syncs, 2 truncates, up to 188 unsynced writes at a cut, 48 repeated posts, 2 restarts, seed 30
+BETWEEN=1 dead:40 seed 40 exit 0: board_powercut: PASS  274 power cuts, 640 acknowledged posts, 577 writes, 86 syncs, 3 truncates, up to 169 unsynced writes at a cut, 48 repeated posts, 2 restarts, seed 40
+BETWEEN=1 dead:45 seed 45 exit 0: board_powercut: PASS  278 power cuts, 640 acknowledged posts, 613 writes, 91 syncs, 3 truncates, up to 172 unsynced writes at a cut, 48 repeated posts, 2 restarts, seed 45
+BETWEEN=1 dead:60 seed 60 exit 0: board_powercut: PASS  277 power cuts, 640 acknowledged posts, 563 writes, 92 syncs, 3 truncates, up to 179 unsynced writes at a cut, 21 repeated posts, 2 restarts, seed 60
+BETWEEN=1 dead:66 seed 66 exit 0: board_powercut: PASS  282 power cuts, 640 acknowledged posts, 594 writes, 94 syncs, 3 truncates, up to 180 unsynced writes at a cut, 18 repeated posts, 2 restarts, seed 66
+BETWEEN=1 dead:70 seed 70 exit 0: board_powercut: PASS  273 power cuts, 640 acknowledged posts, 577 writes, 95 syncs, 3 truncates, up to 173 unsynced writes at a cut, 21 repeated posts, 2 restarts, seed 70

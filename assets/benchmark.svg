@@ -2,31 +2,31 @@
 <rect width="960" height="444" fill="#f6f7f9"/>
 <text x="40" y="42" font-size="22" fill="#17202a" font-weight="700">Posts per second, HTTP, every post synced to disk</text>
 <text x="40" y="66" font-size="13" fill="#5b6b7b" >2,000 posts of 256 bytes per bar, 5 alternating repeats. Bar: median. Line: lowest to highest.</text>
-<rect x="116" y="307.5" width="68" height="22.5" rx="3" fill="#a61b29"/>
-<line x1="174" y1="309.5" x2="174" y2="306.0" stroke="#17202a" stroke-width="1.5"/>
-<text x="144" y="300.5" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">44</text>
-<rect x="196" y="307.0" width="68" height="23.0" rx="3" fill="#3d7ea6"/>
-<line x1="254" y1="308.5" x2="254" y2="303.9" stroke="#17202a" stroke-width="1.5"/>
-<text x="224" y="300.0" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">45</text>
+<rect x="116" y="310.6" width="68" height="19.4" rx="3" fill="#a61b29"/>
+<line x1="174" y1="311.5" x2="174" y2="300.9" stroke="#17202a" stroke-width="1.5"/>
+<text x="144" y="303.6" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">44</text>
+<rect x="196" y="310.2" width="68" height="19.8" rx="3" fill="#3d7ea6"/>
+<line x1="254" y1="314.6" x2="254" y2="303.1" stroke="#17202a" stroke-width="1.5"/>
+<text x="224" y="303.2" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">45</text>
 <text x="190" y="354" font-size="14" fill="#17202a" text-anchor="middle">1 writer</text>
-<rect x="406" y="272.2" width="68" height="57.8" rx="3" fill="#a61b29"/>
-<line x1="464" y1="274.8" x2="464" y2="267.6" stroke="#17202a" stroke-width="1.5"/>
-<text x="434" y="265.2" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">113</text>
-<rect x="486" y="298.3" width="68" height="31.7" rx="3" fill="#3d7ea6"/>
-<line x1="544" y1="303.9" x2="544" y2="296.2" stroke="#17202a" stroke-width="1.5"/>
-<text x="514" y="291.3" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">62</text>
+<rect x="406" y="274.9" width="68" height="55.1" rx="3" fill="#a61b29"/>
+<line x1="464" y1="286.8" x2="464" y2="260.4" stroke="#17202a" stroke-width="1.5"/>
+<text x="434" y="267.9" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">125</text>
+<rect x="486" y="300.9" width="68" height="29.1" rx="3" fill="#3d7ea6"/>
+<line x1="544" y1="303.1" x2="544" y2="288.1" stroke="#17202a" stroke-width="1.5"/>
+<text x="514" y="293.9" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">66</text>
 <text x="480" y="354" font-size="14" fill="#17202a" text-anchor="middle">4 writers</text>
-<rect x="696" y="148.4" width="68" height="181.6" rx="3" fill="#a61b29"/>
-<line x1="754" y1="159.7" x2="754" y2="130.0" stroke="#17202a" stroke-width="1.5"/>
-<text x="724" y="141.4" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">355</text>
-<rect x="776" y="297.8" width="68" height="32.2" rx="3" fill="#3d7ea6"/>
-<line x1="834" y1="309.0" x2="834" y2="295.2" stroke="#17202a" stroke-width="1.5"/>
-<text x="804" y="290.8" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">63</text>
+<rect x="696" y="190.4" width="68" height="139.6" rx="3" fill="#a61b29"/>
+<line x1="754" y1="227.4" x2="754" y2="130.0" stroke="#17202a" stroke-width="1.5"/>
+<text x="724" y="183.4" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">317</text>
+<rect x="776" y="301.8" width="68" height="28.2" rx="3" fill="#3d7ea6"/>
+<line x1="834" y1="302.7" x2="834" y2="296.5" stroke="#17202a" stroke-width="1.5"/>
+<text x="804" y="294.8" font-size="14" fill="#17202a" text-anchor="middle" font-weight="600">64</text>
 <text x="770" y="354" font-size="14" fill="#17202a" text-anchor="middle">16 writers</text>
 <line x1="40" y1="330" x2="920" y2="330" stroke="#dbe2ea"/>
 <rect x="40" y="382" width="14" height="14" rx="3" fill="#a61b29"/>
 <text x="60" y="394" font-size="13" fill="#17202a" >blood-board</text>
 <rect x="160" y="382" width="14" height="14" rx="3" fill="#3d7ea6"/>
 <text x="180" y="394" font-size="13" fill="#17202a" >msgboard</text>
-<text x="40" y="424" font-size="13" fill="#5b6b7b" >AMD Ryzen 5 3600, shared and busy: load 43-77, 37-42 ms per 4 KiB synced write.</text>
+<text x="40" y="424" font-size="13" fill="#5b6b7b" >AMD Ryzen 5 3600, shared and busy: load 41-53, 25-41 ms per 4 KiB synced write.</text>
 </svg>
