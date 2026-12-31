@@ -13,7 +13,7 @@ search) on Blood's own `sql`, `sql.sqlite` and `bsqlite` packages. No Python, no
 no second database server. WAL, `synchronous=FULL`, foreign keys, migrations and backups are
 handled in Blood.
 
-More: [blood-board on the Chimeric Labs portfolio](https://chimericlabs.xyz/portfolio.html#blood-board) and [how we trained Bloodling, an open model that writes Blood](https://chimericlabs.xyz/research/bloodling/).
+More: [blood-board on the Chimeric Labs portfolio](https://chimericlabs.xyz/portfolio.html#blood-board) and [how we trained Bloodling to write Blood](https://chimericlabs.xyz/research/bloodling/).
 
 ## Contents
 
