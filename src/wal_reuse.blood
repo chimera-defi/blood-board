@@ -44,8 +44,9 @@ priv fn write_back(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { std.sys
     while at < len {
         let part = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, at, if len - at < CHUNK { len - at } else { CHUNK }, mut part)?
-        // Every frame has a header that is not zero, so a chunk of zeros is past the last frame.
-        if part.len() == 0u64 || all_zero(part.view_of()) { return }
+        // Every frame has a header that is not zero, and CHUNK is longer than any frame, so a whole chunk
+        // of zeros is past the last frame. A shorter one can be the end of that frame's page.
+        if part.len() == 0u64 || (part.len() == CHUNK && all_zero(part.view_of())) { return }
         at += std.sys.Fs.write_at(fd, at, part.view_of())?
     }
 }

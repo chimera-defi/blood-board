@@ -65,6 +65,15 @@ priv fn json_token_of(body: str) -> str {
     std.text.split(rest, "\"")[0].clone()
 }
 
+// A disk that takes 100 ms to sync, so a commit shows up well after the log file has changed.
+priv layer SlowSync: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
 test "http/real-server-concurrency: held waits do not block health, post wakes at once, 50 waiters, revoke and shutdown release" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("http-concurrency")?
@@ -125,9 +134,10 @@ test "http/real-server-concurrency: held waits do not block health, post wakes a
                     let wo = raw_open(port, "GET", "/v1/bus/read?recipient=carol&after=0&wait=8", "", tok.clone())?
                     std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000i64 })
                     let o0 = std.perf.now_ns()
-                    provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+                    provide { SlowSync } { provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+                        sql.exec("PRAGMA synchronous=FULL", [])?
                         let _ = board.store_bus.post(board.model.PostInput { sender: "alice", key: "out1", recipient: "carol", task_id: "", kind: "note", summary: "outside", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
-                    }
+                    } }
                     assert raw_finish(wo)?.contains("outside")
                     assert (std.perf.now_ns() - o0) / 1_000_000u64 < 600u64
 

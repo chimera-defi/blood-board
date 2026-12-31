@@ -188,3 +188,35 @@ test "wal_reuse/db-crash-images: crash copies between commits and checkpoints op
         assert zero_tail_copies >= 1u64
     }
 }
+
+// Writes 0x5a in place of every byte, so a test can see which parts of a file were written.
+priv layer Stamp: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..bytes.len { b.push_byte(0x5au8) }
+        std.sys.Fs.write_at(fd, at, b.view_of())?
+    }
+    ..
+}
+
+test "wal_reuse/zero-tail: the first sync writes back a last frame whose page ends in zeros" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("wal-reuse-tail")?
+        defer std.r#test.TempDir.close(move t)?
+        let p = t.join("board.db-wal")?
+        // The write-back reads 262,144 bytes at a time, so the last read holds only the zeros.
+        let image = wal_image(262_144u64)
+        while image.len() < 262_244u64 { image.push_byte(0u8) }
+        write_bytes(p.clone(), move image)?
+        provide { Stamp } {
+            provide { board.wal_reuse.Fs } {
+                let fd = std.sys.Fs.open(p.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+                defer std.sys.Fs.close(move fd) ?? ()
+                std.sys.Fs.sync(fd, .Ordered)?
+            }
+        }
+        let after = read_bytes(p.clone())?
+        assert after.len() == 262_244u64
+        for i in 0..after.len() { assert after.view_of()[i] == 0x5au8 }
+    }
+}

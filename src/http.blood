@@ -1013,6 +1013,10 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
     let notes: Vec<str> = []
     let db_path = srv_db_path()?
     let mark = srv_db_mark(db_path)
+    // Another process's commit can be read only after its disk sync, which comes after the log file
+    // changes. So look again after 20 ms, 40 ms and so on, until the regular look takes over.
+    let gap_ms: u64 = 0u64
+    let look_ms: u64 = 0u64
     // Without a file there is no way to see another process write, so look at every reader often.
     let recheck_ms: u64 = if db_path.is_empty() { 100u64 } else { 1000u64 }
     let snapshot_on = !replica.is_empty() && snapshot_ms > 0u64
@@ -1084,9 +1088,20 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
                 }
             }
         }
-        if srv_db_mark(db_path) != mark { notes.push("*"); mark = srv_db_mark(db_path) }
+        let now_mark = srv_db_mark(db_path)
+        if now_mark != mark {
+            mark = now_mark
+            notes.push("*")
+            gap_ms = 20u64
+            look_ms = srv_now_ms() + gap_ms
+        } else if gap_ms > 0u64 && srv_now_ms() >= look_ms {
+            notes.push("*")
+            gap_ms = if gap_ms * 2u64 < recheck_ms { gap_ms * 2u64 } else { 0u64 }
+            look_ms = srv_now_ms() + gap_ms
+        }
+        let seen = notes.len()
         srv_process_ready(mut conns, ready, mut poll, state, mut notes)?
-        let wrote = notes.len() > 0u64
+        let wrote = notes.len() > seen
         srv_check_waiters(mut conns, state, stop, notes, recheck_ms)?
         notes = []
         srv_flush_all(mut conns, mut poll, state)
