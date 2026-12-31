@@ -124,7 +124,10 @@ priv fn prune(replica: str) needs { std.sys.Fs } {
 pub fn push_snapshot(replica: str, data_dir: str, generation: i64, instance: str) -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     if replica.starts_with("hf://") { fail replicate_error("HF_UNSUPPORTED", "hf:// replica transport is not implemented") }
     check_base(replica.clone(), data_dir.clone())?
-    let prev = read_base_snapshot(data_dir)
+    let base = read_base_snapshot(data_dir)
+    let pending = read_pending(data_dir)
+    let latest = read_latest(replica.clone())
+    let prev = if !latest.is_empty() && latest == pending && !pending.is_empty() { pending } else { base }
     ensure_dir("${replica}/snapshots")?
     ensure_dir("${replica}/blobs")?
     let stamp = std.time.wall_ns()
