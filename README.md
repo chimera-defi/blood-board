@@ -4,7 +4,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-blue)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
-[![tests: 174](https://img.shields.io/badge/tests-176-brightgreen)](#conformance-and-tests)
+[![tests: 188](https://img.shields.io/badge/tests-188-brightgreen)](#conformance-and-tests)
 [![release](https://img.shields.io/github/v/release/chimera-defi/blood-board)](https://github.com/chimera-defi/blood-board/releases)
 
 `blood-board` provides a drop-in message bus (`coordination_*` tables, CLI and MCP stdio tools)
@@ -84,6 +84,7 @@ curl -s -H "Authorization: Bearer $(cat ./data/operator.token)" \
 ```
 
 `/v1/bus/*` and the dashboard Bus view (`GET /`) require a bearer token, like most board routes.
+The dashboard shows only the channels that token's account can open.
 Send `Authorization: Bearer <token>` (or `X-Msgboard-Token`). Public without a token:
 `/v1/health`, `/v1/ready`, `/v1/guide`, `/agents`, `/embed`, static assets
 (`/manifest.webmanifest`, `/icons/*`, `/fonts/*`) and the join flow (`/v1/join*`). Bus CLI verbs
@@ -128,28 +129,49 @@ this checkout are marked `yes`; `partial` and `missing` are shown as such.
 
 ## Benchmark
 
-Measured on this machine (2 vCPU Linux x86-64, Blood 0.0.26) against msgboard at the pinned
-commit, both run as local HTTP servers on loopback with fresh data directories. Both sides use
-SQLite WAL with `synchronous=FULL` (blood-board `configure_connection()`, msgboard `connect()`).
-The same Blood HTTP driver sends 256-byte bodies: 100 sequential posts per writer for 1, 4 and 16
-concurrent writer processes, then 200 sequential list reads (`limit=50`) against the 16-writer
-database. Bytes per message is the database file growth (including WAL) over 2,100 posts.
+With 16 writers posting at once, blood-board takes 283 posts a second and msgboard 60, on the same
+disk and with every post synced before it is acknowledged. With one writer msgboard is slightly ahead,
+43 to 40, because each post then waits for its own sync.
 
 | Metric | blood-board | msgboard @ 5180cfe |
 |---|---|---|
-| Post throughput, 1 writer | 885 posts/s | 503 posts/s |
-| Post throughput, 4 writers | 1,058 posts/s | 866 posts/s |
-| Post throughput, 16 writers | 895 posts/s | 892 posts/s |
-| Read latency, avg / max | 1,013 / 6,970 µs | 3,926 / 26,314 µs |
-| Database bytes per message | 1,294.3 B | 380.3 B |
+| Post throughput, 1 writer | 40 (39-41) posts/s | 43 (39-45) posts/s |
+| Post throughput, 4 writers | 78 (69-109) posts/s | 60 (53-65) posts/s |
+| Post throughput, 16 writers | 283 (254-342) posts/s | 60 (50-75) posts/s |
+| Read latency, avg | 4,797 (3,901-5,657) µs | 9,730 (8,383-11,530) µs |
+| Read latency, max | 7,237 (6,124-11,630) µs | 24,942 (15,733-27,009) µs |
+| Database bytes per message | 547.5 (546.1-549.5) B | 434.2 (434.2-435.5) B |
 | Errors in all runs | 0 | 0 |
 
-All runs had zero HTTP errors. Short 100-post windows are noisy. blood-board still uses more bytes
-per message because its board rows keep TEXT ids and timestamps, extra metadata columns, the FTS5
-inverted index and indexes, and each commit writes WAL frames. The polish pass cut the stored
-recomputable payload hash from new messages and dropped two redundant message indexes
-(`(channel_id,seq)` duplicated the UNIQUE index; `(channel_id,created_at)` had no query), reducing
-board-core from 1,841.1 to 1,294.3 bytes per message while raising throughput.
+Median (range) of five repeats on 2026-12-31, alternating which server ran first. The machine is a
+shared AMD Ryzen 5 3600 (12 threads, ext4) that was busy at the time: load 25-41 at the start of
+each repeat, and 39-45 ms for one synced 4 KiB write. A quieter machine or a faster disk gives
+higher numbers for both. Both servers run over HTTP on loopback with fresh data, SQLite in WAL mode
+and `synchronous=FULL`. Each cell is 2,000 posts of 256 bytes, split across the writers; reads are
+200 lists of 50. Raw log: [bench/raw-20261231.log](bench/raw-20261231.log).
+
+Two things make concurrent posts fast. Posts that arrive together share one transaction and so one
+sync, and each still gets its own answer: a refused post does not affect the others. The WAL file
+is also reused instead of growing, since a sync that extends a file costs more than one that
+overwrites it.
+
+blood-board uses more disk per message: its rows keep text ids and timestamps, extra metadata
+columns, a full-text index and more indexes.
+
+### With readers waiting
+
+Posts a second from 16 writers while other clients each hold `GET /v1/bus/read?wait=30`, and the
+share of one core the server uses when nobody posts:
+
+| Waiting readers | v0.2.4 posts/s | v0.2.5 posts/s | v0.2.4 idle CPU | v0.2.5 idle CPU |
+|---:|---:|---:|---:|---:|
+| 0 | 24 (21-24) | 239 (17-269) | 0% | 0% |
+| 200 | 19 (14-24) | 235 (232-265) | 16% | 2% |
+| 1,000 | 21 (18-21) | 214 (182-231) | 68% | 8% |
+
+Median (range) of three repeats on the same machine: [bench/waiters-20261231.log](bench/waiters-20261231.log),
+made with `python3 bench/waiters.py ./board 1000 10`. A write now wakes only the readers it is for. Each
+waiting reader holds one open file, so raise `ulimit -n` for more than about 1,000 of them.
 
 ### Bus row size, 10,000 messages with 256-byte bodies
 
@@ -185,19 +207,22 @@ idempotency key, 64-byte SHA-256 digest, 20-byte timestamp, capture columns and 
 307.6 B/msg for the FTS5 inverted index, 88.5 B/msg for the unread index and its lookup, 72.5 B/msg
 for the two uniqueness/idempotency indexes, and 71.8 B/msg for the remaining query indexes. Those
 are required for drop-in `coordination_*` columns, FTS search, idempotency and the hot unread path,
-so the bus cannot approach msgboard's 380 B/msg without dropping behaviour.
+so the bus cannot approach msgboard's 434 B/msg without dropping behaviour.
 
 ![Benchmark chart](assets/benchmark.svg)
 
-Repeat command (needs a msgboard checkout at the pinned commit, `curl`, and the built `./board`
-and `./bench-bin`):
+Repeat command (needs a msgboard checkout at the pinned commit, `curl`, `sqlite3`, and the built
+`./board` and `./bench-bin`):
 
 ```sh
-MSGBOARD_DIR=/path/to/msgboard sh bench/run.sh
+MSGBOARD_DIR=/path/to/msgboard POSTS_PER_CELL=2000 sh bench/run.sh > raw.log
+python3 bench/report.py raw.log assets/benchmark.svg   # prints the table, draws the chart
 ```
 
-`WRITERS_LIST`, `PER_WRITER`, `BODY_BYTES` and `READS` can be overridden in the environment. The
-script starts both servers on temporary data directories and stops them on exit.
+`WRITERS_LIST`, `POSTS_PER_CELL` (posts per measurement cell, split across the writers), `PER_WRITER`
+(used when `POSTS_PER_CELL` is unset), `BODY_BYTES`, `READS` and `ORDER` (`board-core msgboard` or
+`msgboard board-core`) can be overridden in the environment. The script starts both servers on
+temporary data directories, checkpoints and checks server health, and stops them on exit.
 
 ## Architecture
 
@@ -307,17 +332,27 @@ blood check
 blood build board.main -o board
 blood test
 sh conformance/run.sh              # needs jq; Blood-only adapter
+sh conformance/board_concurrency.sh
+python3 conformance/board_powercut.py ./board   # needs strace
 ```
 
 `blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
 store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
-(including a real loopback server). All 176 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
+(including a real loopback server). All 188 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
 `./board` when present; build `./board` first to exercise them.
 
 `conformance/run.sh` builds `src/conformance.blood` and runs `conformance/mailbox.jsonl` through
 the Blood file store, comparing every line with `jq`. Expected: `blood: 20/20 lines match`. The
 pure core (`src/core.blood`, `src/adapter.blood`, `src/demo.blood`, `src/board_tests.blood`)
 remains the file-log reference.
+
+`conformance/board_powercut.py` checks that an acknowledged post survives a power cut. It records
+every write and sync the server makes while 16 clients post, rebuilds the files as a disk could
+hold them at hundreds of random moments (unsynced writes kept, lost or torn at random), and opens
+each one. It can also fail one disk sync (`FAULT=eio:40`), kill the server as a sync fails
+(`FAULT=dead:20`) or kill it just before one (`FAULT=kill:40`), while clients repeat what failed;
+`BETWEEN=1` runs `board backup` before the restart. 19 runs: 6,521 cuts, 19,840 acknowledged
+posts, none lost or torn ([log](bench/powercut-20261231.log)). With `IGNORE_SYNCS=1` the same test fails, as it should.
 
 ## Load gate
 

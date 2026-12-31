@@ -78,6 +78,7 @@ test "msg/store-blobs: upload ready, blob on disk, conflict on different bytes, 
             let blob_file = "${t.path()}/blobs/objects/${dir}/${a.id}"
             assert std.sys.Fs.exists(blob_file)?
             let same = board.store_assets.put_attachment(alice, "c1", "u1", "a.txt", "text/plain", "", 5u64, data, "2026-01-01T00:00:02Z")?
+            assert sql.scalar<str>("SELECT updated_at FROM settings WHERE key = 'last_repeat'", [])? == "2026-01-01T00:00:02Z"
             assert same.id == a.id
             let conflict = try {
                 let other = std.bytes.of_str("world")
@@ -158,7 +159,9 @@ test "msg/route-download: link expires, restart invalidates, caps enforced" {
             seed_channel("c1", "general", "public", "normal")?
             let alice = act("alice", "user", "admin", "")
             let a = board.store_assets.put_attachment(alice, "c1", "u1", "a.txt", "text/plain", "", 5u64, std.bytes.of_str("hello"), "2026-01-01T00:00:01Z")?
+            let busy = sql.sqlite.Sqlite.pragma_i64("busy_timeout")?
             let link = board.store_assets.create_download(alice, a.id, "2026-01-01T00:00:00Z")?
+            assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == busy
             key = link.key.clone()
             assert link.expires_at == "2026-01-01T00:02:00Z"
             let ok = board.store_assets.resolve_download(key, "2026-01-01T00:01:59Z")?
@@ -182,6 +185,7 @@ test "msg/route-download: link expires, restart invalidates, caps enforced" {
             assert capped
         }
         provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            board.store_assets.forget_downloads()?
             let restarted = try {
                 let _ = board.store_assets.resolve_download(key, "2026-01-01T00:00:10Z")?
                 false

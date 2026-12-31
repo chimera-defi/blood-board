@@ -406,6 +406,7 @@ pub fn put_attachment(actor: board.model.Principal, channel_id: str, upload_id: 
     match existing {
         Option.Some(r) => {
             if r.checksum_sha256 == computed && r.bytes == actual.to_i64() {
+                board.schema.sync_now(at)?
                 return attachment_from_row(r)
             }
             fail board.model.Error.Conflict { code: "idempotency_conflict" }
@@ -546,12 +547,10 @@ priv fn ensure_download_tables() needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec_script("CREATE TABLE IF NOT EXISTS download_links(key TEXT PRIMARY KEY, file_id TEXT NOT NULL, principal_id TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, epoch TEXT NOT NULL)")?
 }
 
-priv fn current_epoch() -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    let cur = sql.sqlite.Sqlite.pragma_i64("busy_timeout")?
-    if cur > 60000i64 { return "${cur}" }
-    let tok = sql.scalar<i64>("SELECT 100000 + abs(random()) % 900000000", [])?
-    sql.sqlite.Sqlite.pragma_exec("busy_timeout = ${tok}")?
-    "${tok}"
+// Links end with the server that made them; it calls this as it starts.
+pub fn forget_downloads() needs { sql.Db } fails { sql.Error } {
+    ensure_download_tables()?
+    let _ = sql.exec("DELETE FROM download_links", [])?
 }
 
 pub fn create_download(actor: board.model.Principal, file_id: str, at: str) -> board.model.DownloadLink needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
@@ -568,18 +567,16 @@ pub fn create_download(actor: board.model.Principal, file_id: str, at: str) -> b
         Option.None => at,
     }
     let key = random_hex(24)?
-    let epoch = current_epoch()?
     sql.tx_write(|mut tx: sql.Tx| -> () {
         let aid = actor.id.clone()
-        let _ = tx.exec(sql"INSERT INTO download_links(key, file_id, principal_id, expires_at, created_at, epoch) VALUES($key, $file_id, $aid, $exp, $at, $epoch)")?
+        let _ = tx.exec(sql"INSERT INTO download_links(key, file_id, principal_id, expires_at, created_at, epoch) VALUES($key, $file_id, $aid, $exp, $at, '')")?
     })?
     board.model.DownloadLink { key: key.clone(), file_id: file_id.clone(), principal_id: actor.id.clone(), expires_at: exp.clone(), created_at: at.clone() }
 }
 
 pub fn resolve_download(key: str, at: str) -> board.model.DownloadLink needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     ensure_download_tables()?
-    let epoch = current_epoch()?
-    let row = match sql.query_opt<DownloadRow>("SELECT key, file_id, principal_id, expires_at, created_at FROM download_links WHERE key = ? AND epoch = ?", [sql.text(key), sql.text(epoch)])? {
+    let row = match sql.query_opt<DownloadRow>("SELECT key, file_id, principal_id, expires_at, created_at FROM download_links WHERE key = ?", [sql.text(key)])? {
         Option.Some(r) => r,
         Option.None => { fail board.model.Error.NotFound },
     }

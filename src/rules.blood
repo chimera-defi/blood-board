@@ -695,7 +695,7 @@ pub fn validate_disposition(disposition: str, reason_code: str, detail: str) -> 
     if !allowed { return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "invalid disposition" } }
     if reason_code.trim().len() == 0 { return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "reason_code must be non-blank" } }
     let stripped = detail.replace("\n", "").replace("\r", "")
-    if stripped.len() > 400 { return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "detail exceeds 400 characters" } }
+    if std.text.char_count(stripped) > 400 { return board.model.Verdict.Invalid { code: "INVALID_INPUT", message: "detail exceeds 400 characters" } }
     board.model.Verdict.Valid
 }
 
@@ -752,7 +752,7 @@ pub fn validate_decision_request(evidence_json: str) -> board.model.Verdict {
         if r < 1 || r.to_u64() > opts.len() {
             fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "recommended" }
         }
-        if std.text.lower(evidence_json).contains("execution_approved_human") {
+        if std.text.lower(canonical_evidence_json(evidence_json)?).contains("execution_approved_human") {
             fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "forbidden token" }
         }
         true
@@ -764,7 +764,7 @@ pub fn validate_decision_request(evidence_json: str) -> board.model.Verdict {
 
 pub fn validate_decision(evidence_json: str, request_evidence_json: str) -> board.model.Verdict {
     let ok = try {
-        if std.text.lower(evidence_json).contains("execution_approved_human") || std.text.lower(request_evidence_json).contains("execution_approved_human") {
+        if std.text.lower(canonical_evidence_json(evidence_json)?).contains("execution_approved_human") || std.text.lower(canonical_evidence_json(request_evidence_json)?).contains("execution_approved_human") {
             fail board.model.Error.Invalid { code: "INVALID_INPUT", message: "forbidden token" }
         }
         let opts = request_options(request_evidence_json)?

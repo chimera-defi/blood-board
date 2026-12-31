@@ -655,7 +655,8 @@ pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPost
             let summary = input.summary.clone()
             let evidence = board.rules.canonical_evidence_json(input.evidence_json)?
             let prior = tx.query_opt<PostExistingRow>(sql"SELECT sequence, message_id, recipient, created_at, message_sha256 FROM coordination_messages WHERE sender = $sender AND idempotency_key = $key LIMIT 1")?
-            let exact_retry = prior is Option.Some(_)
+            // A retry of a post stored under the name it asks for stays there; one that was moved moves again.
+            let exact_retry = match prior { Option.Some(e) => e.recipient == requested_recipient, Option.None => false }
             let recipient = requested_recipient.clone()
             let warnings: Vec<str> = []
             match board.rules.resolve_recipient(requested_recipient, successors_json, retired_json)? {
@@ -693,7 +694,8 @@ pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPost
             match prior {
                 Option.Some(e) => {
                     if e.message_sha256 != digest { fail board.model.Error.Conflict { code: "IDEMPOTENCY_CONFLICT" } }
-                    outs.push(board.model.BusPostOutcome { message_id: e.message_id.clone(), sequence: e.sequence, recipient: e.recipient.clone(), created_at: e.created_at.clone(), duplicate: true, warnings: [] })
+                    board.schema.sync_with_commit(mut tx, at)?
+                    outs.push(board.model.BusPostOutcome { message_id: e.message_id.clone(), sequence: e.sequence, recipient: e.recipient.clone(), created_at: e.created_at.clone(), duplicate: true, warnings: warnings })
                 },
                 Option.None => {
                     let message_id = new_message_id(key, sender, at)
@@ -713,82 +715,8 @@ pub fn post_group(inputs: Vec<board.model.PostInput>) -> Vec<board.model.BusPost
 }
 
 pub fn post(input: board.model.PostInput) -> board.model.BusPostOutcome needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    check_verdict(board.rules.validate_bus_fields(input.sender, input.key, input.recipient, input.task_id, input.kind, input.summary, input.evidence_json))?
-    let reserved_json = setting_or("bus_reserved_senders_json", "[]")?
-    if board.rules.is_reserved_sender_in(input.sender, reserved_json) {
-        fail invalid_input("reserved sender")
-    }
-    if input.kind == "decision_request" {
-        check_verdict(board.rules.validate_decision_request(input.evidence_json))?
-    }
-    let sender = input.sender.clone()
-    let key = input.key.clone()
-    let requested_recipient = input.recipient.clone()
-    let task_id = input.task_id.clone()
-    let kind = input.kind.clone()
-    let summary = input.summary.clone()
-    let evidence = board.rules.canonical_evidence_json(input.evidence_json)?
-    let successors_json = setting_or("bus_successors_json", "{}")?
-    let retired_json = setting_or("bus_retired_json", "[]")?
-    let prior = sql.query_opt<PostExistingRow>("SELECT sequence, message_id, recipient, created_at, message_sha256 FROM coordination_messages WHERE sender = ? AND idempotency_key = ? LIMIT 1", [sql.text(sender), sql.text(key)])?
-    let exact_retry = prior is Option.Some(_)
-    let recipient = requested_recipient.clone()
-    let warnings: Vec<str> = []
-    match board.rules.resolve_recipient(requested_recipient, successors_json, retired_json)? {
-        board.model.RecipientAction.Keep => {},
-        board.model.RecipientAction.Retire => fail recipient_error(input.recipient),
-        board.model.RecipientAction.Remap { to } => {
-            if std.text.lower(kind) != "decision" && sender != requested_recipient && sender != to && !exact_retry {
-                recipient = to.clone()
-                warnings.push("recipient moved; delivered to successor")
-            }
-        },
-    }
-    let digest = board.rules.message_sha256(key, sender, recipient, task_id, kind, summary, evidence)?
-    let at = input.at.clone()
-    let new_id = new_message_id(key, sender, at)
-    let closes_message_id = ""
-    let close_choice: i64 = 0
-    if std.text.lower(kind) == "decision" {
-        if std.text.lower(summary).contains("execution_approved_human") || std.text.lower(evidence).contains("execution_approved_human") {
-            fail invalid_input("EXECUTION_APPROVED_HUMAN is not valid bus decision evidence")
-        }
-        let reply_to = reply_to_in_evidence(evidence)
-        if reply_to <= 0 { fail invalid_input("decision requires a positive reply_to") }
-        let req = sql.query_opt<BusMessageRow>("SELECT ${BUS_COLS} FROM coordination_messages WHERE sequence = ? LIMIT 1", [sql.int(reply_to)])?
-        let request_row = match req {
-            Option.Some(r) => r,
-            Option.None => fail invalid_input("decision reply_to not found"),
-        }
-        if std.text.lower(request_row.kind) != "decision_request" || request_row.sender != recipient || request_row.recipient != sender {
-            fail invalid_input("decision is not reciprocal to its request")
-        }
-        check_verdict(board.rules.validate_decision(evidence, request_row.evidence_json))?
-        closes_message_id = request_row.message_id.clone()
-        close_choice = decision_choice_in_evidence(evidence)
-    }
-    sql.tx_write(|mut tx: sql.Tx| -> board.model.BusPostOutcome {
-        let existing = tx.query_opt<PostExistingRow>(sql"SELECT sequence, message_id, recipient, created_at, message_sha256 FROM coordination_messages WHERE sender = $sender AND idempotency_key = $key LIMIT 1")?
-        match existing {
-            Option.Some(e) => {
-                if e.message_sha256 != digest {
-                    fail board.model.Error.Conflict { code: "IDEMPOTENCY_CONFLICT" }
-                }
-                board.model.BusPostOutcome { message_id: e.message_id.clone(), sequence: e.sequence, recipient: e.recipient.clone(), created_at: e.created_at.clone(), duplicate: true, warnings: [] }
-            },
-            Option.None => {
-                let message_id = new_id.clone()
-                let inserted = tx.returning_one<SeqRow>(sql"INSERT INTO coordination_messages(message_id, idempotency_key, sender, recipient, task_id, kind, summary, evidence_json, message_sha256, created_at, class) VALUES($message_id, $key, $sender, $recipient, $task_id, $kind, $summary, $evidence, $digest, $at, 'mail') RETURNING sequence")?
-                if !closes_message_id.is_empty() {
-                    let close_note = "closed: choice ${close_choice} (decision seq ${inserted.sequence})"
-                    let close_recipient = sender.clone()
-                    let close_mid = closes_message_id.clone()
-                    let _ = tx.exec(sql"INSERT INTO coordination_acks(message_id, recipient, status, note, acknowledged_at, job_id) VALUES($close_mid, $close_recipient, 'ACKNOWLEDGED', $close_note, $at, '') ON CONFLICT(message_id, recipient) DO NOTHING")?
-                }
-                board.model.BusPostOutcome { message_id: message_id, sequence: inserted.sequence, recipient: recipient, created_at: at, duplicate: false, warnings: warnings }
-            },
-        }
-    })?
+    let outs = post_group([input.clone()])?
+    outs[0].clone()
 }
 
 pub fn capture(input: board.model.CaptureInput) -> board.model.BusPostOutcome needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
@@ -826,6 +754,7 @@ pub fn capture(input: board.model.CaptureInput) -> board.model.BusPostOutcome ne
                 if e.message_sha256 != digest {
                     fail board.model.Error.Conflict { code: "IDEMPOTENCY_CONFLICT" }
                 }
+                board.schema.sync_with_commit(mut tx, at)?
                 board.model.BusPostOutcome { message_id: e.message_id.clone(), sequence: e.sequence, recipient: e.recipient.clone(), created_at: e.created_at.clone(), duplicate: true, warnings: [] }
             },
             Option.None => {
@@ -902,7 +831,8 @@ pub fn retry_spool(dir: str) -> u64 needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlit
                 Option.Some(rec) => {
                     let ok = try {
                         let _ = capture(capture_from_spool(rec))?
-                        true
+                        // The file is the only other copy: keep it unless the row is on disk.
+                        board.schema.settled()
                     } catch {
                         _ => false,
                     }
@@ -988,6 +918,7 @@ pub fn ack(message_id: str, recipient: str, note: str, at: str) -> board.model.A
                     let _ = tx.exec(sql"UPDATE coordination_acks SET note = $note_text WHERE message_id = $mid AND recipient = $recip")?
                     board.model.AckOutcome { acknowledged: true, duplicate: true, acknowledged_at: e.acknowledged_at.clone(), stored_note: note_text, requested_note_ignored: false }
                 } else {
+                    board.schema.sync_with_commit(mut tx, ack_at)?
                     board.model.AckOutcome { acknowledged: true, duplicate: true, acknowledged_at: e.acknowledged_at.clone(), stored_note: e.note.clone(), requested_note_ignored: e.note != note_text }
                 }
             },
@@ -1051,6 +982,7 @@ pub fn ack_batch(message_ids: Vec<str>, recipient: str, note: str, at: str) -> b
                 },
             }
         }
+        if acked == 0 { board.schema.sync_with_commit(mut tx, at)? }
         board.model.AckBatchOutcome { acks: outcomes, acknowledged: acked, duplicates: dups }
     })?
 }
@@ -1105,6 +1037,7 @@ pub fn ack_matching(recipient: str, up_to_sequence: i64, kind: str, note: str, d
             by_kind.push(std.text.show(kind_nums[i]))
         }
         by_kind.push("}")
+        if matched == 0 && !dry_run { board.schema.sync_with_commit(mut tx, at)? }
         board.model.AckMatchOutcome { matched: matched, acknowledged: if dry_run { 0 } else { matched }, by_kind: by_kind, last_sequence: last_sequence, has_more: has_more, refused_dismissals: refused }
     })?
 }
@@ -1260,6 +1193,7 @@ pub fn workflow_checkpoint_put(req: board.model.CheckpointWrite, at: str) -> boa
             Option.None => {},
         }
         if latest_rev > 0 && req.expected_revision == 0 && latest_body == req.body {
+            board.schema.sync_with_commit(mut tx, at)?
             board.model.Checkpoint { campaign: req.campaign.clone(), actor: req.actor.clone(), revision: latest_rev, body: req.body.clone(), prev_digest: req.prev_digest.clone(), digest: latest_digest, message_sequence: latest_sequence, created_at: latest_created }
         } else {
             if latest_rev > 0 && req.expected_revision != latest_rev {

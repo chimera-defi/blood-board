@@ -283,6 +283,8 @@ test "bus/T10-disposition: disposition validation table" {
     assert valid(board.rules.validate_disposition("CONSUMED", "ok", std.text.repeat("d", 400)))
     let with_nl = "${std.text.repeat("d", 400)}\n\r\n"
     assert valid(board.rules.validate_disposition("CONSUMED", "ok", with_nl))
+    assert valid(board.rules.validate_disposition("CONSUMED", "ok", std.text.repeat("é", 400)))
+    assert invalid(board.rules.validate_disposition("CONSUMED", "ok", std.text.repeat("é", 401)))
     assert invalid(board.rules.validate_disposition("CONSUMED", "ok", "${std.text.repeat("d", 400)}x"))
 }
 
@@ -298,6 +300,7 @@ test "bus/T13-decision-reply: decision request table" {
     assert invalid(board.rules.validate_decision_request("[{\"type\":\"decision_request\",\"options\":[\"a\",\"${std.text.repeat("b", 201)}\"],\"recommended\":1}]"))
     assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","EXECUTION_APPROVED_HUMAN"],"recommended":1}]"#))
     assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","execution_approved_human"],"recommended":1}]"#))
+    assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","\u0045XECUTION_APPROVED_HUMAN"],"recommended":1}]"#))
     assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","Execution_Approved_Human"],"recommended":1}]"#))
     assert invalid(board.rules.validate_decision_request(r#"[{"type":"decision_request","options":["a","b"],"recommended":1},{"type":"meta"}]"#))
     assert invalid(board.rules.validate_decision_request(r#"[{"type":"other","options":["a","b"],"recommended":1}]"#))

@@ -1,0 +1,122 @@
+namespace board.wal_reuse;
+
+/// Largest log kept at its old length. A log only grows past this while a reader blocks checkpoints.
+pub const KEEP_MAX: u64 = 16_777_216u64
+priv const CHUNK: u64 = 262_144u64
+
+priv const HEADER: u64 = 32u64
+priv const EBADF: i32 = 9i32
+
+@derive(Copy)
+priv struct Filled { dev: u64, inode: u64, len: u64 }
+
+@derive(Copy)
+priv struct Synced { dev: u64, inode: u64, any: bool }
+
+/// Whether `head` begins with a SQLite write-ahead log header (either checksum byte order).
+pub fn is_wal(head: [u8]) -> bool {
+    head.len >= 4u64 && head[0] == 0x37u8 && head[1] == 0x7fu8 && head[2] == 0x06u8 && (head[3] == 0x82u8 || head[3] == 0x83u8)
+}
+
+/// Whether `bytes` holds only zeros. Empty is true.
+pub fn all_zero(bytes: [u8]) -> bool {
+    for i in 0..bytes.len { if bytes[i] != 0u8 { return false } }
+    true
+}
+
+priv fn fill_zeros(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let zeros = std.bytes.Bytes.zeroed(CHUNK)
+    let at: u64 = 0u64
+    while at < len {
+        let n = if len - at < CHUNK { len - at } else { CHUNK }
+        let _ = std.sys.Fs.write_at(fd, at, zeros.view_range(0u64, n))?
+        at += n
+    }
+}
+
+/// Writes the used part of a log over itself, so the next sync sends every byte of it to the disk.
+///
+/// The system reports a failed write once and then counts the lost pages as saved, so a later sync
+/// can succeed without them, also in a new process. A checkpoint that trusted such a sync would copy
+/// frames into the database that a power cut then removes from the log.
+priv fn write_back(fd: std.os.Fd, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: u64 = 0u64
+    while at < len {
+        let part = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, at, if len - at < CHUNK { len - at } else { CHUNK }, mut part)?
+        if part.len() == 0u64 { return }
+        at += std.sys.Fs.write_at(fd, at, part.view_of())?
+        // Every frame has a header that is not zero, and CHUNK is longer than any frame, so nothing after
+        // a whole chunk of zeros is in use. Its own start can be the end of the last frame's page.
+        if part.len() == CHUNK && all_zero(part.view_of()) { return }
+    }
+}
+
+/// Keeps the write-ahead log at its working length when a checkpoint empties it.
+///
+/// Syncing an append that makes a file longer also commits the new length to the filesystem journal;
+/// syncing an overwrite does not, and takes about a third of the time. The database empties the log by
+/// truncating it to nothing, so every later commit pays for growth again. This layer lets that
+/// truncation happen, syncs it, then writes zeros back to the old length. The database syncs the file before
+/// it starts the next log, so old frames are gone for good, and recovery stops at the first zero
+/// frame. If the zeros do not fit on the disk, the log is left empty, as it would have been.
+pub layer Fs: std.sys.Fs needs { std.sys.Fs } {
+    // The file last filled with zeros. The database truncates once at the checkpoint and again just
+    // before the next header, and the second cut must not undo the fill.
+    let filled: std.sync.Shared<std.sync.Mutex<Filled>> = std.sync.Shared.new_mutex(Filled { dev: 0u64, inode: 0u64, len: 0u64 })
+
+    // The log this process last synced without an error. Any other log is written back before its sync.
+    let synced: std.sync.Shared<std.sync.Mutex<Synced>> = std.sync.Shared.new_mutex(Synced { dev: 0u64, inode: 0u64, any: false })
+
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if len != 0u64 {
+            std.sys.Fs.truncate(fd, len)?
+            return
+        }
+        let head = std.bytes.Bytes.new()
+        let _ = try { std.sys.Fs.read_at(fd, 0u64, HEADER, mut head)? } catch { _ => 0u64 }
+        let st = std.sys.Fs.stat_fd(fd)?
+        if head.len() == HEADER && all_zero(head.view_of()) {
+            let same = filled.with_mutex { f => f.len > 0u64 && f.len == st.len && f.inode == st.inode && f.dev == st.dev }
+            if same { return }
+        }
+        std.sys.Fs.truncate(fd, 0u64)?
+        if !is_wal(head.view_of()) || st.len > KEEP_MAX { return }
+        // The empty log must reach the disk before the first zero does. Zeros over part of the old log
+        // would leave its first frames valid, and recovery would put their old pages over newer ones.
+        std.sys.Fs.sync(fd, .Ordered)?
+        if try { fill_zeros(fd, st.len)?; true } catch { _ => false } {
+            filled.with_mutex { f => f = Filled { dev: st.dev, inode: st.inode, len: st.len } }
+        } else {
+            std.sys.Fs.truncate(fd, 0u64)?
+        }
+    }
+
+    // After a failed sync nothing written since the last good one can be relied on, the zeros included,
+    // so the next truncation cuts the file for real.
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        let known = synced.with_mutex { s => s.any && s.inode == st.inode && s.dev == st.dev }
+        let log = known
+        if !known && st.len >= HEADER {
+            let head = std.bytes.Bytes.new()
+            // The database opens its log for reading and writing; a file open only for writing is not it.
+            let _ = try { std.sys.Fs.read_at(fd, 0u64, HEADER, mut head)? } catch {
+                e => { if e.kind == (std.sys.IoKind.Other { code: EBADF }) { 0u64 } else { fail e } }
+            }
+            log = head.len() == HEADER && is_wal(head.view_of())
+        }
+        try {
+            if log && !known { write_back(fd, st.len)? }
+            std.sys.Fs.sync(fd, how)?
+            if log && !known { synced.with_mutex { s => s = Synced { dev: st.dev, inode: st.inode, any: true } } }
+        } catch {
+            e => {
+                synced.with_mutex { s => s = Synced { dev: 0u64, inode: 0u64, any: false } }
+                filled.with_mutex { f => f = Filled { dev: 0u64, inode: 0u64, len: 0u64 } }
+                fail e
+            }
+        }
+    }
+    ..
+}

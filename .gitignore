@@ -1,4 +1,6 @@
 .blood/
+__pycache__/
+.venv/
 
 # blood build output
 /board

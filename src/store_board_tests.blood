@@ -50,6 +50,13 @@ test "msg/store-credential: tokens hash, rotate revokes old, revoke clears auth"
             let raw_rows = sql.scalar<i64>("SELECT COUNT(*) FROM credentials WHERE token_hash = ?", [sql.text(tok)])?
             assert raw_rows == 0
             let cid = sql.scalar<str>("SELECT id FROM credentials WHERE principal_id = ? AND revoked_at IS NULL", [sql.text(a.id)])?
+            let other = board.store_board.create_principal("other", "user", "member", "", "2026-01-01T00:00:00Z")?
+            let not_theirs = try {
+                let _ = board.store_board.rotate_token(other.id, cid, "2026-01-01T00:00:01Z")?
+                false
+            } catch { board.model.Error.NotFound => true, _ => false }
+            assert not_theirs
+            assert board.store_board.authenticate(tok, "2026-01-01T00:00:01Z")?.id == a.id
             let tok2 = board.store_board.rotate_token(a.id, cid, "2026-01-01T00:00:01Z")?
             let old_denied = try {
                 let _ = board.store_board.authenticate(tok, "2026-01-01T00:00:01Z")?
@@ -474,6 +481,31 @@ test "msg/route-me: me json, prefs roundtrip, trust, groups, guests and roles gu
             assert non_admin_patch
             board.store_board.move_channel_group(a.id, "", ch.id, "2026-01-01T00:00:09Z")?
             assert board.store_board.list_channel_groups(a.id)? == "[]"
+        }
+    }
+}
+
+test "msg/archived-and-restricted: reactions stop with the channel; an edit follows the posting mode" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let at = "2026-01-01T00:00:02Z"
+            let a = admin(at)?
+            let b = user("bob", at)?
+            let ch = channel(a, "general", "public", "normal")?
+            let m = board.store_board.post_message(b, mi(b, ch, "k1", "hello"))?
+            let edit = board.model.EditInput { actor: b.id.clone(), message_id: m.id.clone(), body: "changed", at: at.clone() }
+            let _ = sql.exec("UPDATE channels SET post_mode = 'admin_only'", [])?
+            let refused = try { let _ = board.store_board.edit_message(b, edit)?; "" } catch { board.model.Error.Forbidden => "forbidden", _ => "other" }
+            assert refused == "forbidden"
+            // Reactions are not posts: the mode does not stop them.
+            board.store_board.add_reaction(b, ch.id, m.id, "+1", at)?
+            let _ = sql.exec("UPDATE channels SET post_mode = 'normal', archived = 1", [])?
+            let added = try { board.store_board.add_reaction(b, ch.id, m.id, "eyes", at)?; "" } catch { board.model.Error.Conflict { code } => code, _ => "other" }
+            assert added == "channel_archived"
+            let removed = try { board.store_board.remove_reaction(b, ch.id, m.id, "+1", at)?; "" } catch { board.model.Error.Conflict { code } => code, _ => "other" }
+            assert removed == "channel_archived"
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM reactions", [])? == 1
         }
     }
 }

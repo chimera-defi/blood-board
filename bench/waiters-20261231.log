@@ -1,0 +1,23 @@
+# bench/waiters.py BOARD READERS 10, v0.2.4 against v0.2.5 (built from 6f01ae3; the release adds only a start-up change).
+open_files=8192 host cpus=12 cpu= AMD Ryzen 5 3600 6-Core Processor tmp_fs=ext4
+repeat=1 utc=2026-12-31T11:13:54Z load=18.06 23.41 24.35
+v0.2.4 waiters=0 idle_cpu=0% posts/s=21 load_cpu=2% p50=667ms p99=3712ms errors=0 loadavg=19.48
+v0.2.5 waiters=0 idle_cpu=0% posts/s=17 load_cpu=1% p50=1112ms p99=2057ms errors=0 loadavg=21.20
+v0.2.4 waiters=200 idle_cpu=17% posts/s=14 load_cpu=4% p50=684ms p99=3915ms errors=0 loadavg=20.88
+v0.2.5 waiters=200 idle_cpu=2% posts/s=235 load_cpu=11% p50=44ms p99=334ms errors=0 loadavg=21.23
+v0.2.4 waiters=1000 idle_cpu=68% posts/s=18 load_cpu=19% p50=859ms p99=1510ms errors=0 loadavg=20.81
+v0.2.5 waiters=1000 idle_cpu=7% posts/s=182 load_cpu=13% p50=46ms p99=574ms errors=0 loadavg=21.18
+repeat=2 utc=2026-12-31T11:15:37Z load=21.18 23.05 24.13
+v0.2.5 waiters=0 idle_cpu=0% posts/s=239 load_cpu=8% p50=43ms p99=299ms errors=0 loadavg=21.76
+v0.2.4 waiters=0 idle_cpu=0% posts/s=24 load_cpu=2% p50=677ms p99=1152ms errors=0 loadavg=22.89
+v0.2.5 waiters=200 idle_cpu=2% posts/s=232 load_cpu=10% p50=38ms p99=652ms errors=0 loadavg=23.02
+v0.2.4 waiters=200 idle_cpu=16% posts/s=19 load_cpu=6% p50=658ms p99=1776ms errors=0 loadavg=22.49
+v0.2.5 waiters=1000 idle_cpu=8% posts/s=214 load_cpu=16% p50=43ms p99=498ms errors=0 loadavg=22.64
+v0.2.4 waiters=1000 idle_cpu=67% posts/s=21 load_cpu=23% p50=783ms p99=882ms errors=0 loadavg=23.87
+repeat=3 utc=2026-12-31T11:17:16Z load=23.87 23.34 24.12
+v0.2.4 waiters=0 idle_cpu=0% posts/s=24 load_cpu=2% p50=670ms p99=755ms errors=0 loadavg=22.96
+v0.2.5 waiters=0 idle_cpu=0% posts/s=269 load_cpu=10% p50=40ms p99=293ms errors=0 loadavg=22.59
+v0.2.4 waiters=200 idle_cpu=16% posts/s=24 load_cpu=6% p50=679ms p99=844ms errors=0 loadavg=24.05
+v0.2.5 waiters=200 idle_cpu=2% posts/s=265 load_cpu=11% p50=40ms p99=304ms errors=0 loadavg=23.22
+v0.2.4 waiters=1000 idle_cpu=72% posts/s=21 load_cpu=23% p50=803ms p99=891ms errors=0 loadavg=23.04
+v0.2.5 waiters=1000 idle_cpu=8% posts/s=231 load_cpu=17% p50=44ms p99=316ms errors=0 loadavg=25.49

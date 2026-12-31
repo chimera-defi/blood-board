@@ -457,6 +457,34 @@ pub fn configure_connection() -> () needs { sql.sqlite.Sqlite } fails { sql.Erro
     }
 }
 
+/// Whether everything committed so far is on disk; call it before answering a write.
+///
+/// After a failed disk write the pool swaps in a fresh writer, and that one no longer syncs its
+/// commits. The checkpoint syncs whatever it wrote (and whatever the failed one left in the log)
+/// before full syncs are turned back on. If that fails too, the next call tries again.
+pub fn settled() -> bool needs { sql.Db, sql.sqlite.Sqlite } {
+    try {
+        if sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2 { return true }
+        for row in sql.query_as<CkRow>("PRAGMA wal_checkpoint(TRUNCATE)", [])? {
+            if row.busy != 0 { return false }
+        }
+        configure_connection()?
+        true
+    } catch { _ => false }
+}
+
+/// Makes this transaction write, so its commit syncs the log. A repeated post finds its row already
+/// stored, but the server that stored it may have died before its sync. The value is random because an
+/// update that changes nothing is not written.
+pub fn sync_with_commit(mut tx: sql.Tx, at: str) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO settings(key, value, updated_at) VALUES('last_repeat', lower(hex(randomblob(8))), $at) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")?
+}
+
+/// Syncs everything committed so far, for an answer that finds its row already stored.
+pub fn sync_now(at: str) -> () needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () { sync_with_commit(mut tx, at)? })?
+}
+
 pub fn rebuild_unacked_index() -> () needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("DELETE FROM coordination_unacked", [])?
     let _ = sql.exec("INSERT INTO coordination_unacked(recipient, sequence, message_id) SELECT recipient, sequence, message_id FROM coordination_messages WHERE class = 'mail'", [])?

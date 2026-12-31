@@ -491,6 +491,7 @@ pub fn upsert_task_by_key(actor: board.model.Principal, key: str, item_json: str
             let message_id = match msg_opt { Option.Some(s) => s.clone(), Option.None => r.message_id.clone() }
             let sort_order = match order_opt { Option.Some(n) => n, Option.None => r.sort_order }
             if r.title == title && r.body == body && r.status == status && r.owner_id == owner && r.message_id == message_id && r.sort_order == sort_order {
+                board.schema.sync_now(at)?
                 return to_task(r)
             }
             let new_rev = r.edit_rev + 1
@@ -534,6 +535,7 @@ pub fn task_action(actor: board.model.Principal, item_id: str, action: str, body
             if p.task_id != item_id || p.action != act || prior_hash != body_hash {
                 fail board.model.Error.Conflict { code: "idempotency_conflict" }
             }
+            board.schema.sync_now(at)?
             return get_task(actor, p.task_id)?
         },
         Option.None => {},

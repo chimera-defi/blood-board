@@ -772,3 +772,43 @@ test "http/concurrent-long-poll: post wakes a held wait; revoke during wait retu
         }
     }
 }
+
+test "http_board: the dashboard shows a private or direct channel only to those who can open it" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let at = "2026-01-01T00:00:00Z"
+            let admin = board.store_board.create_principal("admin", "user", "admin", "", at)?
+            let ann = board.store_board.create_principal("ann", "user", "member", "", at)?
+            let bob = board.store_board.create_principal("bob", "user", "member", "", at)?
+            let cat = board.store_board.create_principal("cat", "user", "member", "", at)?
+            let ann_tok = board.store_board.create_token(ann.id, at)?
+            let open = board.store_board.create_channel(admin, "open-room", "", "public", "normal", at)?
+            let secret = board.store_board.create_channel(ann, "secret-room", "", "private", "normal", at)?
+            let gone = board.store_board.create_channel(ann, "gone-room", "", "public", "normal", at)?
+            let dm = board.store_board.create_dm(ann, bob.id, at)?
+            for c in [open.clone(), secret.clone(), gone.clone(), dm.clone()] {
+                let path = "/v1/channels/${c.id}/messages"
+                let root = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"r-${c.id}\"}", "{\"body\":\"root in ${c.id}\"}", if c.id == open.id { board.store_board.create_token(admin.id, at)? } else { ann_tok.clone() }), at)?
+                assert root.status == 201
+                let id = std.text.split(root.body[(root.body.find("\"id\":\"") ?? 0u64) + 6..root.body.len()].clone(), "\"")[0].clone()
+                let _ = board.http_board.handle(req("POST", path, "", "{\"Idempotency-Key\":\"a-${c.id}\"}", "{\"body\":\"answer\",\"reply_to\":\"${id}\"}", ann_tok), at)?
+            }
+            let _ = sql.exec("UPDATE channels SET deleted_at = ? WHERE id = ?", [sql.text(at), sql.text(gone.id)])?
+            // Who may see: the open room, the private room, the direct channel.
+            for who in [(admin.id, true, false), (ann.id, true, true), (bob.id, false, true), (cat.id, false, false)] {
+                let tok = board.store_board.create_token(who.0, at)?
+                let page = board.http_board.handle(req("GET", "/", "", "{\"Authorization\":\"Bearer ${tok}\"}", "", ""), at)?
+                assert page.status == 200
+                assert page.body.contains("open-room") && page.body.contains("root in ${open.id}")
+                assert page.body.contains("secret-room") == who.1
+                assert page.body.contains(secret.id) == who.1
+                assert page.body.contains(dm.id) == who.2
+                assert !page.body.contains("gone-room") && !page.body.contains(gone.id)
+                // Messages and threads both list the root text.
+                let threads = std.text.split(page.body, "id=\"threads-table\"")[1].clone()
+                assert threads.contains(secret.id) == who.1 && threads.contains(dm.id) == who.2
+            }
+        }
+    }
+}

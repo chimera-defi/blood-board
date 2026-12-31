@@ -345,6 +345,8 @@ pub fn authenticate(raw_token: str, at: str) -> board.model.Principal needs { sq
 pub fn rotate_token(principal_id: str, old_token_id: str, at: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let _ = principal_by_id(principal_id)?
     if !old_token_id.trim().is_empty() {
+        let own = sql"SELECT COUNT(*) FROM credentials WHERE id = $old_token_id AND principal_id = $principal_id".scalar<i64>()?
+        if own == 0 { fail board.model.Error.NotFound }
         revoke_token(old_token_id, at)?
     }
     create_token(principal_id, at)?
@@ -651,6 +653,7 @@ pub fn post_message_outcome(actor: board.model.Principal, input: board.model.Mes
                 if stored_payload != payload {
                     fail board.model.Error.Conflict { code: "idempotency_conflict" }
                 }
+                board.schema.sync_with_commit(mut tx, at)?
                 return board.model.PostOutcome { message: to_message(r), duplicate: true }
             },
             Option.None => {},
@@ -665,14 +668,16 @@ pub fn post_message_outcome(actor: board.model.Principal, input: board.model.Mes
             if pr.channel_id != input.channel_id { fail invalid("invalid_reply_to", "cross-channel reply") }
             thread_id = board.rules.thread_root(pr.id, pr.thread_id, pr.thread_id.is_empty())
         }
-        let cur = tx.scalar<i64>(sql"SELECT next_seq FROM channels WHERE id = ${input.channel_id}")?
-        let seq = cur + 1
-        let _ = tx.exec(sql"UPDATE channels SET next_seq = $seq WHERE rowid = (SELECT rowid FROM channels WHERE id = ${input.channel_id})")?
+        let seq = tx.scalar<i64>(sql"UPDATE channels SET next_seq = next_seq + 1 WHERE rowid = (SELECT rowid FROM channels WHERE id = ${input.channel_id}) RETURNING next_seq")?
         let mhx = tx.scalar<str>(sql"SELECT lower(hex(randomblob(16)))")?
         let id = "m_${mhx}"
         let _ = tx.exec(sql"INSERT INTO messages(id, channel_id, seq, sender_id, body, reply_to, thread_id, attachments_json, request_id, payload_hash, progress_json, spin_off, created_at) VALUES($id, ${input.channel_id}, $seq, ${actor.id}, $body, $reply, $thread_id, $att, $key, $payload, $prog, $spin, $at)")?
-        let row = tx.query_one<MessageRow>(sql"SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at, edited_at, edit_rev, attachments_json, request_id, payload_hash, progress_json, spin_off FROM messages WHERE id = $id")?
-        board.model.PostOutcome { message: to_message(row), duplicate: false }
+        let posted = board.model.BoardMessage {
+            id: id, channel_id: input.channel_id.clone(), seq: seq, sender: actor.id.clone(), body: body.clone(),
+            reply_to: reply.clone(), thread_id: thread_id.clone(), created_at: at.clone(), edited_at: "", edit_rev: 0,
+            attachments_json: att.clone(), request_id: key.clone(), payload_hash: payload.clone(), progress_json: prog.clone(), spin_off: spin.clone(),
+        }
+        board.model.PostOutcome { message: posted, duplicate: false }
     })?
 }
 
@@ -681,6 +686,7 @@ pub fn edit_message(actor: board.model.Principal, input: board.model.EditInput) 
     let ch = visible_channel(actor, msg.channel_id)?
     if ch.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
     if msg.sender_id != actor.id && actor.role != "admin" { fail board.model.Error.Forbidden }
+    if !board.rules.posting_allowed(ch.post_mode, actor.kind == "agent", actor.role == "admin") { fail board.model.Error.Forbidden }
     match board.rules.validate_board_fields(input.body, 0) {
         board.model.Verdict.Valid => {},
         board.model.Verdict.Invalid { code, message } => { fail board.model.Error.Invalid { code: code.clone(), message: message.clone() } },
@@ -769,7 +775,7 @@ pub fn read_messages(actor: board.model.Principal, channel_id: str, after: i64, 
 pub fn add_reaction(actor: board.model.Principal, channel_id: str, message_id: str, emoji: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let msg = message_row(message_id)?
     if msg.channel_id != channel_id { fail board.model.Error.NotFound }
-    let _ = visible_channel(actor, channel_id)?
+    if visible_channel(actor, channel_id)?.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
     if emoji.trim().is_empty() { fail invalid("invalid_request", "emoji is required") }
     let _ = sql"INSERT OR IGNORE INTO reactions(message_id, emoji, principal_id, channel_id, created_at) VALUES($message_id, $emoji, ${actor.id}, $channel_id, $at)".exec()?
 }
@@ -777,7 +783,7 @@ pub fn add_reaction(actor: board.model.Principal, channel_id: str, message_id: s
 pub fn remove_reaction(actor: board.model.Principal, channel_id: str, message_id: str, emoji: str, at: str) -> () needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let msg = message_row(message_id)?
     if msg.channel_id != channel_id { fail board.model.Error.NotFound }
-    let _ = visible_channel(actor, channel_id)?
+    if visible_channel(actor, channel_id)?.archived != 0 { fail board.model.Error.Conflict { code: "channel_archived" } }
     let _ = sql"DELETE FROM reactions WHERE message_id = $message_id AND emoji = $emoji AND principal_id = ${actor.id} AND channel_id = $channel_id".exec()?
     let _ = at
 }
@@ -1104,7 +1110,7 @@ pub fn create_dm(actor: board.model.Principal, with_id: str, at: str) -> board.m
     let id = "dm_${tag[0..24]}"
     let existing = sql"SELECT id, name, description, kind, post_mode, created_by, archived, next_seq, edit_rev FROM channels WHERE id = $id LIMIT 1".query_opt<ChannelRow>()?
     match existing {
-        Option.Some(r) => return to_channel(r),
+        Option.Some(r) => { board.schema.sync_now(at)?; return to_channel(r) },
         Option.None => {},
     }
     let name = "dm_${tag[0..24]}"
