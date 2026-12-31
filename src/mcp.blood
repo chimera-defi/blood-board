@@ -357,6 +357,7 @@ pub fn run_server(profile: str) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.
                         _ => reply_error("INTERNAL_ERROR", "coordination tool failed"),
                     }
                 }
+                if write_tool && !board.schema.settled() { text = reply_error("INTERNAL_ERROR", "not on disk yet; retry with the same key") }
                 let result = if text.contains("\"success\":false") { mcp.Tool.Result.error(move text) } else { tool_result(move text) }
                 let _ = session.reply_tool(call.id, move result)
             },

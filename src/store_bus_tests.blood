@@ -246,6 +246,10 @@ test "bus/config-decision-workflow: successor remap and ack, typed decision clos
             let moved = board.store_bus.post(post_input("alice", "m1", "old-name", "note", "moved", "2026-01-01T00:00:00Z"))?
             assert moved.recipient == "new-name"
             assert moved.warnings.len() == 1
+            let again = board.store_bus.post(post_input("alice", "m1", "old-name", "note", "moved", "2026-01-01T00:00:09Z"))?
+            assert again.duplicate && again.message_id == moved.message_id && again.recipient == "new-name" && again.warnings.len() == 1
+            let changed = try { let _ = board.store_bus.post(post_input("alice", "m1", "old-name", "note", "other text", "2026-01-01T00:00:09Z"))?; false } catch { board.model.Error.Conflict { .. } => true, _ => false }
+            assert changed
             assert sql.scalar<str>("SELECT recipient FROM coordination_messages WHERE message_id = ?", [sql.text(moved.message_id)])? == "new-name"
             let acked = board.store_bus.ack(moved.message_id, "old-name", "done", "2026-01-01T00:00:01Z")?
             assert acked.acknowledged
@@ -418,6 +422,10 @@ test "bus/T08-ack-matching: filter, dry-run, refused dismissals and cap 200" {
             assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_unacked WHERE recipient = 'bob'", [])? == 0
             let again = board.store_bus.ack_matching("bob", 3, "", "done", false, "2026-01-01T00:00:06Z")?
             assert again.matched == 0
+            // Every repeat has to write something, also twice in one second: its commit is what syncs.
+            let first = sql.scalar<str>("SELECT value FROM settings WHERE key = 'last_repeat'", [])?
+            let _ = board.store_bus.ack_matching("bob", 3, "", "done", false, "2026-01-01T00:00:06Z")?
+            assert sql.scalar<str>("SELECT value FROM settings WHERE key = 'last_repeat'", [])? != first
             // >200 rows marks has_more and caps at 200
             let inputs: Vec<board.model.PostInput> = []
             for i in 0..205 {

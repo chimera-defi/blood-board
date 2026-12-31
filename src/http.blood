@@ -637,7 +637,8 @@ priv fn srv_has_data(kind: u8, res: board.model.Response) -> bool {
 }
 
 priv fn srv_handle(req: board.model.Request, state: ServerState) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } {
-    let at = try { now_iso()? } catch { _ => "1970-01-01T00:00:00Z" }
+    let ns = std.sys.Clock.wall().ns
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
     try { handle_with_state(req, "", at, state)? } catch {
         board.model.Error.Invalid { code, message } => err_json(400, code.clone(), message.clone()),
         board.model.Error.Unauthorized => err_json(401, "unauthorized", "invalid or missing token"),
@@ -720,6 +721,60 @@ priv fn srv_process_read(mut c: SrvConn, state: ServerState, mut gen: u64) needs
                 srv_respond(mut c, res, keep_alive)
             }
         },
+    }
+}
+
+// Posts and acks that only touch the database through sql.Db, so they can share one commit.
+// Routes that run pragmas or write files stay on their own.
+priv fn srv_groupable(c: SrvConn) -> bool {
+    let scan: u64 = 0u64
+    let rx: [u8] = c.rx.view_of()
+    match http.next_request_with_limits(rx, mut scan, http.ConnLimits { max_head: SRV_MAX_HEAD, max_headers: SRV_MAX_HEADERS, max_body: SRV_MAX_BODY }) {
+        http.Parsed.Whole { req } => {
+            if http.method_name(req.head.method) != "POST" { return false }
+            let path = http.path(rx, req.head)
+            path == "/v1/bus/post" || path == "/v1/bus/ack"
+                || (path.starts_with("/v1/channels/") && path.ends_with("/messages") && std.text.split(path.clone(), "/").len() == 5u64)
+        },
+        _ => false,
+    }
+}
+
+// Runs one request from each ready connection. Two or more waiting posts share one transaction and
+// one disk sync: each keeps its own savepoint, so a refused post leaves the others alone, and no
+// reply is sent until the shared commit is on disk.
+priv fn srv_process_ready(mut conns: Vec<SrvConn>, ready: Vec<u64>, mut poll: std.sys.Poller, state: ServerState, mut gen: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
+    let group: Vec<u64> = []
+    for i in ready {
+        if !conns[i].active || conns[i].phase != 0u8 || conns[i].rx.len() == 0u64 { continue }
+        if srv_groupable(conns[i]) { group.push(i) } else { srv_process_read(mut conns[i], state, mut gen)? }
+    }
+    if group.len() == 1u64 {
+        srv_process_read(mut conns[group[0]], state, mut gen)?
+    } else if group.len() > 1u64 {
+        let committed = try {
+            sql.tx_write(|mut tx: sql.Tx| {
+                provide { sql.InTx(tx.id()) } {
+                    for i in group { srv_process_read(mut conns[i], state, mut gen)? }
+                }
+            })?
+            true
+        } catch { _ => false }
+        if !committed {
+            for i in group {
+                if conns[i].phase == 0u8 { conns[i].rx = std.bytes.Bytes.new(); conns[i].closing = true }
+                srv_respond(mut conns[i], err_json(500, "internal", "internal error"), !conns[i].closing)
+            }
+        }
+    }
+    if ready.len() > 0u64 && !board.schema.settled() {
+        // Nothing in this pass can be promised. Close without an answer; a retry with the same key settles it.
+        for i in ready { if conns[i].active { srv_close_conn(mut conns[i], mut poll, state) } }
+    }
+    for i in ready {
+        if conns[i].active && conns[i].phase == 0u8 && conns[i].closing {
+            srv_close_conn(mut conns[i], mut poll, state)
+        }
     }
 }
 
@@ -907,6 +962,7 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
     while !std.sync.Atomic.load(stop, std.sync.Ordering.Acquire) {
         let n = std.sys.Poll.wait(mut poll, mut events, Option.Some(10_000_000u64))?
         let _ = n
+        let ready: Vec<u64> = []
         for ei in 0..events.len() {
             let tok = events[ei].token.raw
             if tok == 0xffff_ffff_ffff_ffffu64 {
@@ -964,25 +1020,18 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
                         srv_close_conn(mut conns[idx], mut poll, state)
                         continue
                     }
-                    if conns[idx].active && conns[idx].phase == 0u8 && conns[idx].rx.len() > 0u64 {
-                        srv_process_read(mut conns[idx], state, mut gen)?
-                    }
-                    if conns[idx].active && conns[idx].phase == 0u8 && conns[idx].closing {
-                        srv_close_conn(mut conns[idx], mut poll, state)
-                    }
+                    ready.push(idx)
                 }
             }
         }
+        srv_process_ready(mut conns, ready, mut poll, state, mut gen)?
         srv_check_waiters(mut conns, state, stop, gen)?
         srv_flush_all(mut conns, mut poll, state)
+        let buffered: Vec<u64> = []
         for i in 0..conns.len() {
-            if conns[i].active && conns[i].phase == 0u8 && conns[i].rx.len() > 0u64 {
-                srv_process_read(mut conns[i], state, mut gen)?
-            }
-            if conns[i].active && conns[i].phase == 0u8 && conns[i].closing {
-                srv_close_conn(mut conns[i], mut poll, state)
-            }
+            if conns[i].active && conns[i].phase == 0u8 && (conns[i].rx.len() > 0u64 || conns[i].closing) { buffered.push(i) }
         }
+        srv_process_ready(mut conns, buffered, mut poll, state, mut gen)?
         srv_check_timeouts(mut conns, mut poll, state)
         if snapshot_on && srv_now_ms() >= next_snapshot_ms {
             let changes = try { board.replicate.generation()? } catch { _ => -1i64 }

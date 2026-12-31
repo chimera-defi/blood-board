@@ -587,6 +587,69 @@ priv fn raw_send_str(raw: i32, s: str) needs { std.sys.Net } fails { std.sys.IoE
     std.sys.Net.send(f, std.bytes.of_str(s))?
 }
 
+fn note_body(sender: str, key: str, text: str) -> str {
+    "{\"sender\":\"${sender}\",\"key\":\"${key}\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"${text}\",\"evidence\":[]}"
+}
+
+test "http/real-server-shared-commit: a refused post leaves its neighbours alone; a failed commit fails every member" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-shared-commit")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let tok = board.store_board.create_token(admin.id.clone(), "2026-01-01T00:00:00Z")?
+                // A post from "poison" leaves a broken deferred reference, which only the commit notices.
+                sql.exec("CREATE TABLE broken(id TEXT REFERENCES channels(id) DEFERRABLE INITIALLY DEFERRED)", [])?
+                sql.exec("CREATE TRIGGER poison AFTER INSERT ON coordination_messages WHEN NEW.sender = 'poison' BEGIN INSERT INTO broken VALUES('none'); END", [])?
+                let count = "SELECT count(*) FROM coordination_messages"
+                for round in 0..2u64 {
+                    let bodies: Vec<str> = if round == 0 {
+                        [note_body("a", "1", "one"), note_body("a", "1", "changed"), note_body("", "2", "no sender"), note_body("a", "3", "three"), note_body("a", "1", "one")]
+                    } else {
+                        [note_body("a", "4", "four"), note_body("poison", "5", "five"), note_body("a", "6", "six")]
+                    }
+                    // Every request is waiting in its socket before the server starts, so one pass takes them all.
+                    let listener: std.os.Fd = http.listen(0)?
+                    defer { std.sys.Net.close(move listener) ?? () }
+                    let port: u16 = std.sys.Net.local_port(listener)?
+                    let raws: Vec<i32> = []
+                    for body in bodies { raws.push(raw_open(port, "POST", "/v1/bus/post", body, tok.clone())?) }
+                    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                    scope {
+                        let srv = fork {
+                            let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                            ok
+                        }
+                        defer std.tasks.Task.cancel(move srv)
+                        let got: Vec<str> = []
+                        for raw in raws { got.push(raw_finish(raw)?) }
+                        if round == 0 {
+                            assert got[0].contains("HTTP/1.1 201")
+                            assert got[1].contains("HTTP/1.1 409")
+                            assert got[2].contains("HTTP/1.1 400")
+                            assert got[3].contains("HTTP/1.1 201")
+                            assert got[4].contains("HTTP/1.1 200")
+                            assert sql.scalar<i64>(count, [])? == 2
+                            // The stored time keeps the shape SQLite's strftime gave it.
+                            assert sql.scalar<i64>("SELECT count(*) FROM coordination_messages WHERE created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z' AND abs(strftime('%s', created_at) - strftime('%s', 'now')) < 120", [])? == 2
+                        } else {
+                            for g in got { assert g.contains("HTTP/1.1 500") }
+                            assert sql.scalar<i64>(count, [])? == 2
+                            assert sql.scalar<i64>("SELECT count(*) FROM broken", [])? == 0
+                            // The server carries on, and a retry of a failed post goes in.
+                            assert raw_ask(port, "POST", "/v1/bus/post", note_body("a", "4", "four"), tok.clone())?.contains("HTTP/1.1 201")
+                        }
+                        std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "http/real-server-protocol: limits, malformed, keep-alive pipeline, partial reads" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("http-protocol")?

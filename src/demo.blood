@@ -127,7 +127,7 @@ priv fn open_code(db: str, args: Vec<str>) -> i64 needs { std.sys.Fs, std.sys.En
     let rest: Vec<str> = []
     for i in 1..args.len() { rest.push(args[i].clone()) }
     try {
-        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+        provide { board.wal_reuse.Fs } { provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
             board.schema.ensure_schema()?
             if cmd == "mcp" {
                 let profile = flag_value(rest, "profile")
@@ -135,7 +135,7 @@ priv fn open_code(db: str, args: Vec<str>) -> i64 needs { std.sys.Fs, std.sys.En
             } else {
                 board.cli.run(args)?
             }
-        }
+        } }
     } catch {
         _ => {
             let line = board.cli.error_json("INTERNAL_ERROR", "database open or command failed")
@@ -167,10 +167,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
             }
             let db = "${data_dir}/board.db"
             try {
-                provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+                provide { board.wal_reuse.Fs } { provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
                     let rc = board.cli.cmd_init(data_dir, has_switch(launch.args, "no-default-channels"))?
                     if rc == 0 { write_success("{\"initialized\":true,\"data_dir\":${std.json.encode(data_dir)}}") } else { rc }
-                }
+                } }
             } catch {
                 _ => write_error("init failed").to_i64(),
             }
@@ -178,9 +178,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
             let data_dir = if pos.len() > 1 { pos[1].clone() } else { "board-demo-data" }
             let db = "${data_dir}/board.db"
             try {
-                provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+                provide { board.wal_reuse.Fs } { provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
                     board.cli.cmd_demo(data_dir, 0)?
-                }
+                } }
             } catch {
                 _ => 1,
             }
@@ -190,11 +190,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
                 if !o.is_empty() { o } else if pos.len() > 1 { pos[1].clone() } else { "board-backup.db" }
             }
             try {
-                provide { sql.sqlite.Open(launch.db, trusted: true, busy_ms: 30000) } {
+                provide { board.wal_reuse.Fs } { provide { sql.sqlite.Open(launch.db, trusted: true, busy_ms: 30000) } {
                     board.schema.ensure_schema()?
                     let rc = board.cli.cmd_backup("", out)?
                     if rc == 0 { write_success("{\"backup\":${std.json.encode(out)}}") } else { rc }
-                }
+                } }
             } catch {
                 _ => write_error("backup failed").to_i64(),
             }
@@ -212,10 +212,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
         } else if cmd == "rotate-operator-token" {
             let data_dir = if pos.len() > 1 { pos[1].clone() } else { "board-data" }
             try {
-                provide { sql.sqlite.Open("${data_dir}/board.db", trusted: true, busy_ms: 30000) } {
+                provide { board.wal_reuse.Fs } { provide { sql.sqlite.Open("${data_dir}/board.db", trusted: true, busy_ms: 30000) } {
                     let rc = board.cli.cmd_rotate_token(data_dir, has_switch(launch.args, "allow-admin"))?
                     if rc == 0 { write_success("{\"rotated\":true}") } else { rc }
-                }
+                } }
             } catch {
                 _ => write_error("token rotation failed").to_i64(),
             }
@@ -259,12 +259,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Cloc
                 prep
             } else {
                 try {
-                    provide { sql.sqlite.Open("${opts.data_dir}/board.db", trusted: true, busy_ms: 30000) } {
+                    provide { board.wal_reuse.Fs } { provide { sql.sqlite.Open("${opts.data_dir}/board.db", trusted: true, busy_ms: 30000) } {
                         provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
                             let rc = board.cli.cmd_serve(opts)?
                             if rc == 0 { 0 } else { rc }
                         }
-                    }
+                    } }
                 } catch {
                     board.model.Error.Invalid { code, message } => write_code_error(code, message),
                     _ => write_error("serve failed: already using data directory or server error").to_i64(),

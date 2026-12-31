@@ -1,0 +1,61 @@
+host cpus=12 cpu= AMD Ryzen 5 3600 6-Core Processor tmp_fs=ext4
+repeat=1 utc=2026-12-31T08:13:40Z load=45.69 36.82 39.10 order=board-core msgboard
+819200 bytes (819 kB, 800 KiB) copied, 7.32885 s, 112 kB/s
+board-core writers=1 posts=2000 errors=0 ms=42840 posts_per_s=47
+board-core writers=4 posts=2000 errors=0 ms=16345 posts_per_s=122
+board-core writers=16 posts=2000 errors=0 ms=5899 posts_per_s=339
+board-core read READ ok=200 err=0 ms=1306 avg_us=6534 max_us=19296
+board-core db_base_bytes=475136 db_after_bytes=3751936 rows=6000 bytes_per_message=546.1
+msgboard writers=1 posts=2000 errors=0 ms=39477 posts_per_s=51
+msgboard writers=4 posts=2000 errors=0 ms=32051 posts_per_s=62
+msgboard writers=16 posts=2000 errors=0 ms=31590 posts_per_s=63
+msgboard read READ ok=200 err=0 ms=2359 avg_us=11795 max_us=29493
+msgboard db_base_bytes=405504 db_after_bytes=3014656 rows=6000 bytes_per_message=434.9
+repeat=2 utc=2026-12-31T08:16:45Z load=42.53 38.70 39.37 order=msgboard board-core
+819200 bytes (819 kB, 800 KiB) copied, 7.65918 s, 107 kB/s
+msgboard writers=1 posts=2000 errors=0 ms=43797 posts_per_s=46
+msgboard writers=4 posts=2000 errors=0 ms=32833 posts_per_s=61
+msgboard writers=16 posts=2000 errors=0 ms=31379 posts_per_s=64
+msgboard read READ ok=200 err=0 ms=2585 avg_us=12928 max_us=30687
+msgboard db_base_bytes=405504 db_after_bytes=3014656 rows=6000 bytes_per_message=434.9
+board-core writers=1 posts=2000 errors=0 ms=45648 posts_per_s=44
+board-core writers=4 posts=2000 errors=0 ms=18171 posts_per_s=110
+board-core writers=16 posts=2000 errors=0 ms=5631 posts_per_s=355
+board-core read READ ok=200 err=0 ms=1441 avg_us=7207 max_us=17408
+board-core db_base_bytes=475136 db_after_bytes=3760128 rows=6000 bytes_per_message=547.5
+repeat=3 utc=2026-12-31T08:19:59Z load=51.15 44.43 41.47 order=board-core msgboard
+819200 bytes (819 kB, 800 KiB) copied, 8.10333 s, 101 kB/s
+board-core writers=1 posts=2000 errors=0 ms=47881 posts_per_s=42
+board-core writers=4 posts=2000 errors=0 ms=17732 posts_per_s=113
+board-core writers=16 posts=2000 errors=0 ms=5527 posts_per_s=362
+board-core read READ ok=200 err=0 ms=1302 avg_us=6512 max_us=14837
+board-core db_base_bytes=475136 db_after_bytes=3760128 rows=6000 bytes_per_message=547.5
+msgboard writers=1 posts=2000 errors=0 ms=44887 posts_per_s=45
+msgboard writers=4 posts=2000 errors=0 ms=30265 posts_per_s=66
+msgboard writers=16 posts=2000 errors=0 ms=49259 posts_per_s=41
+msgboard read READ ok=200 err=0 ms=2837 avg_us=14185 max_us=28502
+msgboard db_base_bytes=405504 db_after_bytes=3010560 rows=6000 bytes_per_message=434.2
+repeat=4 utc=2026-12-31T08:23:32Z load=61.87 49.56 43.90 order=msgboard board-core
+819200 bytes (819 kB, 800 KiB) copied, 8.44156 s, 97.0 kB/s
+msgboard writers=1 posts=2000 errors=0 ms=47824 posts_per_s=42
+msgboard writers=4 posts=2000 errors=0 ms=31961 posts_per_s=63
+msgboard writers=16 posts=2000 errors=0 ms=29546 posts_per_s=68
+msgboard read READ ok=200 err=0 ms=2632 avg_us=13161 max_us=31156
+msgboard db_base_bytes=405504 db_after_bytes=3014656 rows=6000 bytes_per_message=434.9
+board-core writers=1 posts=2000 errors=0 ms=45576 posts_per_s=44
+board-core writers=4 posts=2000 errors=0 ms=17069 posts_per_s=117
+board-core writers=16 posts=2000 errors=0 ms=5118 posts_per_s=391
+board-core read READ ok=200 err=0 ms=2440 avg_us=12200 max_us=21897
+board-core db_base_bytes=475136 db_after_bytes=3747840 rows=6000 bytes_per_message=545.5
+repeat=5 utc=2026-12-31T08:26:48Z load=77.22 62.01 49.87 order=board-core msgboard
+819200 bytes (819 kB, 800 KiB) copied, 8.10118 s, 101 kB/s
+board-core writers=1 posts=2000 errors=0 ms=50561 posts_per_s=40
+board-core writers=4 posts=2000 errors=0 ms=18459 posts_per_s=108
+board-core writers=16 posts=2000 errors=0 ms=6006 posts_per_s=333
+board-core read READ ok=200 err=0 ms=1633 avg_us=8168 max_us=19681
+board-core db_base_bytes=475136 db_after_bytes=3751936 rows=6000 bytes_per_message=546.1
+msgboard writers=1 posts=2000 errors=0 ms=44702 posts_per_s=45
+msgboard writers=4 posts=2000 errors=0 ms=39068 posts_per_s=51
+msgboard writers=16 posts=2000 errors=0 ms=46617 posts_per_s=43
+msgboard read READ ok=200 err=0 ms=2982 avg_us=14914 max_us=35321
+msgboard db_base_bytes=405504 db_after_bytes=3018752 rows=6000 bytes_per_message=435.5
