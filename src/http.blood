@@ -745,9 +745,13 @@ priv fn srv_groupable(c: SrvConn) -> bool {
 // reply is sent until the shared commit is on disk.
 priv fn srv_process_ready(mut conns: Vec<SrvConn>, ready: Vec<u64>, mut poll: std.sys.Poller, state: ServerState, mut gen: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, sql.Error, board.model.Error } {
     let group: Vec<u64> = []
+    let wrote: Vec<u64> = []
     for i in ready {
         if !conns[i].active || conns[i].phase != 0u8 || conns[i].rx.len() == 0u64 { continue }
-        if srv_groupable(conns[i]) { group.push(i) } else { srv_process_read(mut conns[i], state, mut gen)? }
+        if srv_groupable(conns[i]) { group.push(i); wrote.push(i); continue }
+        let before = gen
+        srv_process_read(mut conns[i], state, mut gen)?
+        if gen != before { wrote.push(i) }
     }
     if group.len() == 1u64 {
         srv_process_read(mut conns[group[0]], state, mut gen)?
@@ -767,9 +771,9 @@ priv fn srv_process_ready(mut conns: Vec<SrvConn>, ready: Vec<u64>, mut poll: st
             }
         }
     }
-    if ready.len() > 0u64 && !board.schema.settled() {
-        // Nothing in this pass can be promised. Close without an answer; a retry with the same key settles it.
-        for i in ready { if conns[i].active { srv_close_conn(mut conns[i], mut poll, state) } }
+    if wrote.len() > 0u64 && !board.schema.settled() {
+        // No write in this pass can be promised. Close without an answer; a retry with the same key settles it.
+        for i in wrote { if conns[i].active { srv_close_conn(mut conns[i], mut poll, state) } }
     }
     for i in ready {
         if conns[i].active && conns[i].phase == 0u8 && conns[i].closing {

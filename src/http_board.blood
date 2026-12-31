@@ -378,7 +378,7 @@ pub fn dashboard_html() -> str {
     "${page_head()}<nav class=\"views\"><a href=\"#bus\">Bus</a><a href=\"#channels\">Channels</a><a href=\"#messages\">Messages</a><a href=\"#threads\">Threads</a></nav><section id=\"bus\"><h2>Bus</h2><p>Newest first. Filter by sender, recipient, kind, class or thread.</p></section><section id=\"channels\"><h2>Channels</h2><p>Filter by name or kind.</p></section><section id=\"messages\"><h2>Messages</h2><p>Filter by channel, sender or text.</p></section><section id=\"threads\"><h2>Threads</h2><p>Filter by channel, root sender or text.</p></section><p>API at /v1. Health: <a href=\"/v1/health\">/v1/health</a>.</p></main></body></html>"
 }
 
-pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+pub fn dashboard_bus_html(actor: board.model.Principal, query: str) -> str needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let sender = board.model.query_get(query.clone(), "sender")
     let recipient = board.model.query_get(query.clone(), "recipient")
     let kind = board.model.query_get(query.clone(), "kind")
@@ -393,9 +393,11 @@ pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite }
     }
     out.push("</tbody></table></div></section>")
 
+    // The three queries below apply board.rules.channel_visible.
+    let admin = if actor.role == "admin" { 1 } else { 0 }
     let ch_name = board.model.query_get(query.clone(), "ch_name")
     let ch_kind = board.model.query_get(query.clone(), "ch_kind")
-    let ch_rows = sql.query_as<DashChannelRow>("SELECT id, name, description, kind, archived, next_seq, created_at FROM channels WHERE (? = '' OR name LIKE '%' || ? || '%') AND (? = '' OR kind = ?) ORDER BY name LIMIT 200", [sql.text(ch_name), sql.text(ch_name), sql.text(ch_kind), sql.text(ch_kind)])?
+    let ch_rows = sql.query_as<DashChannelRow>("SELECT id, name, description, kind, archived, next_seq, created_at FROM channels c WHERE (? = '' OR name LIKE '%' || ? || '%') AND (? = '' OR kind = ?) AND c.deleted_at = '' AND (c.kind = 'public' OR (c.kind = 'private' AND ?) OR (c.kind IN ('private', 'dm') AND EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.principal_id = ?))) ORDER BY name LIMIT 200", [sql.text(ch_name), sql.text(ch_name), sql.text(ch_kind), sql.text(ch_kind), sql.int(admin), sql.text(actor.id)])?
     out.push("<section id=\"channels\"><h2>Channels</h2><form method=\"get\"><input name=\"ch_name\" placeholder=\"name\"><input name=\"ch_kind\" placeholder=\"kind\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"channels-table\" class=\"stack\"><thead><tr><th>Name</th><th>Kind</th><th>Description</th><th>Next seq</th><th>Archived</th><th>Created</th></tr></thead><tbody>")
     for c in ch_rows {
         out.push("<tr><td class=\"c-text\" data-label=\"Name\">${html_escape(c.name)}</td><td data-label=\"Kind\">${html_escape(c.kind)}</td><td data-label=\"Description\">${html_escape(c.description)}</td><td data-label=\"Next seq\">${c.next_seq}</td><td data-label=\"Archived\">${if c.archived != 0 { "yes" } else { "no" }}</td><td data-label=\"Created\">${html_escape(c.created_at)}</td></tr>")
@@ -407,7 +409,7 @@ pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite }
     let msg_q = board.model.query_get(query.clone(), "msg_q")
     let msg_limit = std.text.parse_i64(board.model.query_get(query.clone(), "msg_limit")) ?? 50
     let mlim = if msg_limit < 1 { 1 } else if msg_limit > 200 { 200 } else { msg_limit }
-    let msg_rows = sql.query_as<DashMessageRow>("SELECT id, channel_id, seq, sender_id, body, reply_to, thread_id, created_at FROM messages WHERE deleted_at = '' AND (? = '' OR channel_id = ?) AND (? = '' OR sender_id = ?) AND (? = '' OR body LIKE '%' || ? || '%') ORDER BY rowid DESC LIMIT ?", [sql.text(msg_channel), sql.text(msg_channel), sql.text(msg_sender), sql.text(msg_sender), sql.text(msg_q), sql.text(msg_q), sql.int(mlim)])?
+    let msg_rows = sql.query_as<DashMessageRow>("SELECT m.id, m.channel_id, m.seq, m.sender_id, m.body, m.reply_to, m.thread_id, m.created_at FROM messages m JOIN channels c ON c.id = m.channel_id WHERE m.deleted_at = '' AND (? = '' OR m.channel_id = ?) AND (? = '' OR m.sender_id = ?) AND (? = '' OR m.body LIKE '%' || ? || '%') AND c.deleted_at = '' AND (c.kind = 'public' OR (c.kind = 'private' AND ?) OR (c.kind IN ('private', 'dm') AND EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.principal_id = ?))) ORDER BY m.rowid DESC LIMIT ?", [sql.text(msg_channel), sql.text(msg_channel), sql.text(msg_sender), sql.text(msg_sender), sql.text(msg_q), sql.text(msg_q), sql.int(admin), sql.text(actor.id), sql.int(mlim)])?
     out.push("<section id=\"messages\"><h2>Messages</h2><form method=\"get\"><input name=\"msg_channel\" placeholder=\"channel\"><input name=\"msg_sender\" placeholder=\"sender\"><input name=\"msg_q\" placeholder=\"text\"><input name=\"msg_limit\" placeholder=\"limit\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"messages-table\" class=\"stack\"><thead><tr><th>Channel</th><th>Seq</th><th>Sender</th><th>Body</th><th>Thread</th><th>Created</th></tr></thead><tbody>")
     for m in msg_rows {
         out.push("<tr><td data-label=\"Channel\">${html_escape(m.channel_id)}</td><td data-label=\"Seq\">${m.seq}</td><td data-label=\"Sender\">${html_escape(m.sender_id)}</td><td class=\"c-text\" data-label=\"Body\">${html_escape(m.body)}</td><td data-label=\"Thread\">${html_escape(if m.thread_id.is_empty() { m.reply_to.clone() } else { m.thread_id.clone() })}</td><td data-label=\"Created\">${html_escape(m.created_at)}</td></tr>")
@@ -419,7 +421,7 @@ pub fn dashboard_bus_html(query: str) -> str needs { sql.Db, sql.sqlite.Sqlite }
     let th_q = board.model.query_get(query.clone(), "th_q")
     let th_limit = std.text.parse_i64(board.model.query_get(query.clone(), "th_limit")) ?? 50
     let tlim = if th_limit < 1 { 1 } else if th_limit > 200 { 200 } else { th_limit }
-    let th_rows = sql.query_as<DashThreadRow>("SELECT m.id, m.channel_id, m.seq, m.sender_id, m.body, m.created_at, COUNT(r.seq) AS replies, MAX(r.seq) AS last_seq FROM messages m JOIN messages r ON r.channel_id = m.channel_id AND r.thread_id = m.id AND r.deleted_at = '' WHERE m.deleted_at = '' AND m.thread_id = '' AND (? = '' OR m.channel_id = ?) AND (? = '' OR m.sender_id = ?) AND (? = '' OR m.body LIKE '%' || ? || '%') GROUP BY m.id, m.channel_id, m.seq, m.sender_id, m.body, m.created_at ORDER BY last_seq DESC LIMIT ?", [sql.text(th_channel), sql.text(th_channel), sql.text(th_sender), sql.text(th_sender), sql.text(th_q), sql.text(th_q), sql.int(tlim)])?
+    let th_rows = sql.query_as<DashThreadRow>("SELECT m.id, m.channel_id, m.seq, m.sender_id, m.body, m.created_at, COUNT(r.seq) AS replies, MAX(r.seq) AS last_seq FROM messages m JOIN messages r ON r.channel_id = m.channel_id AND r.thread_id = m.id AND r.deleted_at = '' JOIN channels c ON c.id = m.channel_id WHERE m.deleted_at = '' AND m.thread_id = '' AND (? = '' OR m.channel_id = ?) AND (? = '' OR m.sender_id = ?) AND (? = '' OR m.body LIKE '%' || ? || '%') AND c.deleted_at = '' AND (c.kind = 'public' OR (c.kind = 'private' AND ?) OR (c.kind IN ('private', 'dm') AND EXISTS (SELECT 1 FROM channel_members cm WHERE cm.channel_id = c.id AND cm.principal_id = ?))) GROUP BY m.id, m.channel_id, m.seq, m.sender_id, m.body, m.created_at ORDER BY last_seq DESC LIMIT ?", [sql.text(th_channel), sql.text(th_channel), sql.text(th_sender), sql.text(th_sender), sql.text(th_q), sql.text(th_q), sql.int(admin), sql.text(actor.id), sql.int(tlim)])?
     out.push("<section id=\"threads\"><h2>Threads</h2><form method=\"get\"><input name=\"th_channel\" placeholder=\"channel\"><input name=\"th_sender\" placeholder=\"root sender\"><input name=\"th_q\" placeholder=\"text\"><input name=\"th_limit\" placeholder=\"limit\"><button type=\"submit\">Filter</button></form><div class=\"wrap\"><table id=\"threads-table\" class=\"stack\"><thead><tr><th>Thread</th><th>Channel</th><th>Seq</th><th>Root sender</th><th>Root text</th><th>Replies</th><th>Last seq</th></tr></thead><tbody>")
     for t in th_rows {
         out.push("<tr><td data-label=\"Thread\">${html_escape(t.id)}</td><td data-label=\"Channel\">${html_escape(t.channel_id)}</td><td data-label=\"Seq\">${t.seq}</td><td data-label=\"Root sender\">${html_escape(t.sender_id)}</td><td class=\"c-text\" data-label=\"Root text\">${html_escape(t.body)}</td><td data-label=\"Replies\">${t.replies}</td><td data-label=\"Last seq\">${t.last_seq}</td></tr>")
@@ -527,11 +529,11 @@ pub fn handle(req: board.model.Request, at: str) -> board.model.Response needs {
             if !bearer.trim().is_empty() { bearer } else { header_get(req.headers_json.clone(), "X-Msgboard-Token") }
         }
         let who_dash: Option<board.model.Principal> = try { Option.Some(board.store_board.authenticate(raw_dash.trim(), at.clone())?) } catch { board.model.Error.Unauthorized => Option.None, board.model.Error.NotFound => Option.None, _ => ? }
-        match who_dash {
-            Option.Some(_) => {},
+        let viewer = match who_dash {
+            Option.Some(p) => p,
             Option.None => return unauthorized(),
         }
-        let html = try { dashboard_bus_html(req.query.clone())? } catch { _ => dashboard_html() }
+        let html = try { dashboard_bus_html(viewer, req.query.clone())? } catch { _ => dashboard_html() }
         return board.model.Response { status: 200, content_type: "text/html; charset=utf-8", body: html, headers_json: "{}" }
     }
     if req.method == "GET" && path == "/embed" {

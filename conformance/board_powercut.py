@@ -194,11 +194,11 @@ def main():
     synced = {f: bytearray(b) for f, b in start.items()}
     pending = {f: [] for f in start}
     near = [i for i, e in enumerate(evs) if e[0] == "cut"]
-    points = set(rnd.sample(range(len(evs)), min(cuts, len(evs))))
+    points = set(rnd.sample(range(len(evs)), min(cuts, len(evs)))) | {len(evs)}  # and once after the last reply
     points |= {min(len(evs) - 1, i + rnd.randrange(-3, 12)) for i in near for _ in range(12) if i >= 3}
     points |= {i + n for i in restarts for n in range(60) if i + n < len(evs)}  # the first repeats are answered here
     acked, checked, worst = {}, 0, 0
-    for i, e in enumerate(evs):
+    for i, e in enumerate(evs + [None]):
         if i in points:
             at = top / "image"
             shutil.rmtree(at, ignore_errors=True)
@@ -217,9 +217,11 @@ def main():
             lost = [k for k, v in acked.items() if k not in rows]
             torn = [k for k, v in acked.items() if k in rows and rows[k] != v]
             if ok != "ok" or lost or torn:
-                raise SystemExit(f"FAIL at event {i} of {len(evs)} ({e[0]} {e[1]}): integrity {ok}, {len(lost)} lost, {len(torn)} torn of {len(acked)} acknowledged; kept in {at}")
+                raise SystemExit(f"FAIL at event {i} of {len(evs)} ({e and e[:2]}): integrity {ok}, {len(lost)} lost, {len(torn)} torn of {len(acked)} acknowledged; kept in {at}")
             checked += 1
             worst = max(worst, sum(map(len, pending.values())))
+        if not e:
+            break
         kind, f, _, b = e
         if kind == "reply":
             if re.match(rb"HTTP/1.1 20[01] ", b) and b"_id\"" in b:
