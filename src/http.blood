@@ -1194,7 +1194,6 @@ pub fn route_messages(actor: board.model.Principal, channel_id: str, query: str)
 
 pub fn route_post_message(actor: board.model.Principal, channel_id: str, idempotency_key: str, body_json: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let body = jstr(body_json, "body")? ?? ""
-    let prior = board.store_board.find_by_request(actor.id.clone(), idempotency_key.clone())?
     let input = board.model.MessageInput {
         sender: actor.id.clone(),
         channel_id: channel_id.clone(),
@@ -1206,10 +1205,11 @@ pub fn route_post_message(actor: board.model.Principal, channel_id: str, idempot
         spin_off: jstr(body_json, "spin_off")? ?? "",
         at: at.clone(),
     }
-    let m = board.store_board.post_message(actor, input)?
-    let status: u16 = if prior is Option.Some(_) { 200 } else { 201 }
+    let outcome = board.store_board.post_message_outcome(actor, input)?
+    let m = outcome.message
+    let status: u16 = if outcome.duplicate { 200 } else { 201 }
     let r = json_resp(status, "{\"id\":${board.model.json_escape(m.id)},\"channel_id\":${board.model.json_escape(m.channel_id)},\"seq\":${m.seq},\"body\":${board.model.json_escape(m.body)}}")
-    if prior is Option.Some(_) {
+    if outcome.duplicate {
         board.model.Response { status: r.status, content_type: r.content_type, body: r.body, headers_json: "{\"Idempotent-Replayed\":\"true\"}" }
     } else { r }
 }

@@ -340,6 +340,11 @@ pub struct PostInput {
     pub at: str,
 }
 
+pub struct PostOutcome {
+    pub message: BoardMessage,
+    pub duplicate: bool,
+}
+
 pub struct MessageInput {
     pub sender: str,
     pub channel_id: str,
