@@ -78,6 +78,7 @@ test "msg/store-blobs: upload ready, blob on disk, conflict on different bytes, 
             let blob_file = "${t.path()}/blobs/objects/${dir}/${a.id}"
             assert std.sys.Fs.exists(blob_file)?
             let same = board.store_assets.put_attachment(alice, "c1", "u1", "a.txt", "text/plain", "", 5u64, data, "2026-01-01T00:00:02Z")?
+            assert sql.scalar<str>("SELECT updated_at FROM settings WHERE key = 'last_repeat'", [])? == "2026-01-01T00:00:02Z"
             assert same.id == a.id
             let conflict = try {
                 let other = std.bytes.of_str("world")

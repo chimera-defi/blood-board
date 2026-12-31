@@ -47,6 +47,8 @@ test "msg/activity: mentions, replies, DMs, followed channels, unread, cursor an
             let c2 = channel(a, "followed", "public")?
             let pch = channel(a, "secret", "private")?
             let dm = board.store_board.create_dm(a, b.id, "2026-01-01T00:00:00Z")?
+            assert board.store_board.create_dm(b, a.id, "2026-01-01T00:00:01Z")?.id == dm.id
+            assert sql.scalar<str>("SELECT updated_at FROM settings WHERE key = 'last_repeat'", [])? == "2026-01-01T00:00:01Z"
             let root = board.store_board.post_message(b, mi(b, c1, "k1", "root by bob", "2026-01-01T00:00:01Z"))?
             let r = mi(a, c1, "k2", "reply to bob", "2026-01-01T00:00:02Z")
             r.reply_to = root.id.clone()
@@ -289,6 +291,7 @@ test "msg/route-tasks: upsert by key, replay, visibility, list filters, paging, 
             let t1 = board.store_board_more.upsert_task_by_key(b, "k1", "{\"channel_id\":\"${c.id}\",\"title\":\"First\",\"body\":\"Body one\"}", "2026-01-01T00:00:01Z")?
             assert t1.status == "open" && t1.edit_rev == 0 && t1.owner_id == b.id
             let replay = board.store_board_more.upsert_task_by_key(b, "k1", "{\"channel_id\":\"${c.id}\",\"title\":\"First\",\"body\":\"Body one\"}", "2026-01-01T00:00:02Z")?
+            assert sql.scalar<str>("SELECT updated_at FROM settings WHERE key = 'last_repeat'", [])? == "2026-01-01T00:00:02Z"
             assert replay.id == t1.id && replay.edit_rev == 0
             let updated = board.store_board_more.upsert_task_by_key(b, "k1", "{\"channel_id\":\"${c.id}\",\"title\":\"First updated\",\"body\":\"Body one\"}", "2026-01-01T00:00:03Z")?
             assert updated.id == t1.id && updated.edit_rev == 1 && updated.title == "First updated"
@@ -345,6 +348,7 @@ test "msg/task-actions: idempotent answer closes and posts message, replay/confl
             let msg_count = sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE body = 'my answer'", [])?
             assert msg_count == 1
             let replay = board.store_board_more.task_action(b, t1.id.clone(), "answer", "{\"body\":\"my answer\"}", "ak1", "2026-01-01T00:00:04Z")?
+            assert sql.scalar<str>("SELECT updated_at FROM settings WHERE key = 'last_repeat'", [])? == "2026-01-01T00:00:04Z"
             assert replay.id == t1.id && replay.message_id == answered.message_id
             assert sql.scalar<i64>("SELECT COUNT(*) FROM messages WHERE body = 'my answer'", [])? == 1
             let conflict = try {

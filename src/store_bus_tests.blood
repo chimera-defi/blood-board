@@ -278,6 +278,7 @@ test "bus/config-decision-workflow: successor remap and ack, typed decision clos
             assert sql.scalar<str>("SELECT sender FROM coordination_messages WHERE sequence = ?", [sql.int(cp.message_sequence)])? == "camp-bot"
             assert sql.scalar<str>("SELECT note FROM coordination_acks WHERE recipient = 'tester' AND message_id IN (SELECT message_id FROM coordination_messages WHERE sequence = ?)", [sql.int(cp.message_sequence)])? == "Workflow checkpoint persisted; no consumer action required."
             let retry = board.store_bus.workflow_checkpoint_put(board.model.CheckpointWrite { campaign: "camp2", actor: "tester", expected_revision: 0, body: "checkpoint one", prev_digest: "", digest: "", promote: false }, "2026-01-01T00:00:06Z")?
+            assert sql.scalar<str>("SELECT updated_at FROM settings WHERE key = 'last_repeat'", [])? == "2026-01-01T00:00:06Z"
             assert retry.revision == 1
             assert retry.message_sequence == cp.message_sequence
         }

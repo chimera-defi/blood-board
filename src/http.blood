@@ -985,6 +985,9 @@ priv fn srv_snapshot_ms(seconds: f64) -> u64 {
 
 priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomic<bool>, replica: str, data_dir: str, snapshot_ms: u64, drain_ms: u64) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, sql.Db, sql.sqlite.Sqlite } fails { std.sys.IoError, http.RouteConflict, sql.Error, board.model.Error } {
     board.store_assets.forget_downloads()?
+    // A server that died before its last sync leaves rows that reads here would show as stored.
+    // On a full disk this fails and the server still starts, for reads.
+    try { board.schema.sync_now(now_iso()?)? } catch { _ => () }
     let lraw: i32 = listener.borrow().raw_fd()
     {
         let ltmp: std.os.Fd = std.os.from_raw(lraw)
@@ -1111,6 +1114,10 @@ priv fn serve_loop(listener: std.os.Fd, state: ServerState, stop: std.sync.Atomi
         }
         srv_process_ready(mut conns, buffered, mut poll, state, mut notes)?
         if wrote || notes.len() > 0u64 { mark = srv_db_mark(db_path) }
+        if buffered.len() > 0u64 {
+            if notes.len() > 0u64 { srv_check_waiters(mut conns, state, stop, notes, recheck_ms)?; notes = [] }
+            srv_flush_all(mut conns, mut poll, state)
+        }
         srv_check_timeouts(mut conns, mut poll, state)
         if snapshot_on && srv_now_ms() >= next_snapshot_ms {
             let changes = try { board.replicate.generation()? } catch { _ => -1i64 }

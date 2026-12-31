@@ -1193,6 +1193,7 @@ pub fn workflow_checkpoint_put(req: board.model.CheckpointWrite, at: str) -> boa
             Option.None => {},
         }
         if latest_rev > 0 && req.expected_revision == 0 && latest_body == req.body {
+            board.schema.sync_with_commit(mut tx, at)?
             board.model.Checkpoint { campaign: req.campaign.clone(), actor: req.actor.clone(), revision: latest_rev, body: req.body.clone(), prev_digest: req.prev_digest.clone(), digest: latest_digest, message_sequence: latest_sequence, created_at: latest_created }
         } else {
             if latest_rev > 0 && req.expected_revision != latest_rev {

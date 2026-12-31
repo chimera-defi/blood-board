@@ -406,6 +406,7 @@ pub fn put_attachment(actor: board.model.Principal, channel_id: str, upload_id: 
     match existing {
         Option.Some(r) => {
             if r.checksum_sha256 == computed && r.bytes == actual.to_i64() {
+                board.schema.sync_now(at)?
                 return attachment_from_row(r)
             }
             fail board.model.Error.Conflict { code: "idempotency_conflict" }

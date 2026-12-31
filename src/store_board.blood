@@ -1110,7 +1110,7 @@ pub fn create_dm(actor: board.model.Principal, with_id: str, at: str) -> board.m
     let id = "dm_${tag[0..24]}"
     let existing = sql"SELECT id, name, description, kind, post_mode, created_by, archived, next_seq, edit_rev FROM channels WHERE id = $id LIMIT 1".query_opt<ChannelRow>()?
     match existing {
-        Option.Some(r) => return to_channel(r),
+        Option.Some(r) => { board.schema.sync_now(at)?; return to_channel(r) },
         Option.None => {},
     }
     let name = "dm_${tag[0..24]}"

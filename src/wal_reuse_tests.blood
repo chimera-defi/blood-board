@@ -218,5 +218,20 @@ test "wal_reuse/zero-tail: the first sync writes back a last frame whose page en
         let after = read_bytes(p.clone())?
         assert after.len() == 262_244u64
         for i in 0..after.len() { assert after.view_of()[i] == 0x5au8 }
+
+        // The page can also end inside a read that is all zeros because the rest of the log is unused.
+        let long = wal_image(262_144u64)
+        while long.len() < 524_388u64 { long.push_byte(0u8) }
+        let q = t.join("long.db-wal")?
+        write_bytes(q.clone(), move long)?
+        provide { Stamp } {
+            provide { board.wal_reuse.Fs } {
+                let fd = std.sys.Fs.open(q.clone(), std.sys.OpenHow.ReadWriteCreateNoFollow)?
+                defer std.sys.Fs.close(move fd) ?? ()
+                std.sys.Fs.sync(fd, .Ordered)?
+            }
+        }
+        let after_long = read_bytes(q.clone())?
+        for i in 0..524_288u64 { assert after_long.view_of()[i] == 0x5au8 }
     }
 }
