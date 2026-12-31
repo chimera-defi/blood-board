@@ -91,7 +91,10 @@ test "bus/capture-bodies-spool: copy capture stores body and ack, never unread, 
             assert std.sys.Fs.exists(path)?
             let spooled_text = std.sys.Fs.read_text(path)?
             assert !spooled_text.contains("sk-abcdefghijklmnopqrstuvwxyz")
+            // As a failed sync leaves the connection: the file may go only after the row is synced.
+            let _ = sql.exec("PRAGMA synchronous = NORMAL", [])?
             assert board.store_bus.retry_spool(spool)? == 1
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
             assert !std.sys.Fs.exists(path)?
             assert sql.scalar<str>("SELECT body FROM bus_bodies WHERE sequence = 3", [])? == "body withheld"
 

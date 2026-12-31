@@ -831,7 +831,8 @@ pub fn retry_spool(dir: str) -> u64 needs { std.sys.Fs, sql.Db, sql.sqlite.Sqlit
                 Option.Some(rec) => {
                     let ok = try {
                         let _ = capture(capture_from_spool(rec))?
-                        true
+                        // The file is the only other copy: keep it unless the row is on disk.
+                        board.schema.settled()
                     } catch {
                         _ => false,
                     }

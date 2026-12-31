@@ -1020,3 +1020,94 @@ test "http/bus-post-batch: decision_request validation and decision close match 
         }
     }
 }
+
+priv layer FailOuterCommit: sql.Db needs { sql.Db } {
+    fn commit(tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    ..
+}
+
+test "http/real-server-group-commit: 12 posts waiting before serve get 201 with gapless sequences; a failed shared commit answers 500 to all and stores nothing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("http-group-commit")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("board.db")?
+        provide { sql.sqlite.Open(db, trusted: true, busy_ms: 30000) } {
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                board.schema.ensure_schema()?
+                let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+                let tok = board.store_board.create_token(admin.id.clone(), "2026-01-01T00:00:00Z")?
+                let listener: std.os.Fd = http.listen(0)?
+                defer { std.sys.Net.close(move listener) ?? () }
+                let port: u16 = std.sys.Net.local_port(listener)?
+                let raws: Vec<i32> = []
+                for i in 0..12u64 { raws.push(raw_open(port, "POST", "/v1/bus/post", note_body("a", "g${i}", "one"), tok.clone())?) }
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    let got: Vec<str> = []
+                    for raw in raws { got.push(raw_finish(raw)?) }
+                    for k in 1..13u64 {
+                        let hits: u64 = 0u64
+                        for g in got { if g.contains("\"sequence\":${k},") || g.contains("\"sequence\":${k}}") { hits += 1u64 } }
+                        assert hits == 1u64
+                    }
+                    for g in got { assert g.contains("HTTP/1.1 201") }
+                    assert sql.scalar<i64>("SELECT count(*) FROM coordination_messages", [])? == 12
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+            }
+        }
+
+        // Same server code with a commit that fails: every reply in the group is 500 and no row is stored.
+        let db2 = t.join("board2.db")?
+        provide { sql.sqlite.Open(db2, trusted: true, busy_ms: 30000) } {
+            board.schema.ensure_schema()?
+            let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(admin.id.clone(), "2026-01-01T00:00:00Z")?
+            provide { FailOuterCommit } {
+                provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                    let listener: std.os.Fd = http.listen(0)?
+                    defer { std.sys.Net.close(move listener) ?? () }
+                    let port: u16 = std.sys.Net.local_port(listener)?
+                    let raws: Vec<i32> = []
+                    for i in 0..4u64 { raws.push(raw_open(port, "POST", "/v1/bus/post", note_body("a", "f${i}", "one"), tok.clone())?) }
+                    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                    scope {
+                        let srv = fork {
+                            let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                            ok
+                        }
+                        defer std.tasks.Task.cancel(move srv)
+                        let got: Vec<str> = []
+                        for raw in raws { got.push(raw_finish(raw)?) }
+                        for g in got { assert g.contains("HTTP/1.1 500") }
+                        std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                    }
+                }
+            }
+            assert sql.scalar<i64>("SELECT count(*) FROM coordination_messages", [])? == 0
+            // Commit works again on a new server: the next post goes in.
+            let listener: std.os.Fd = http.listen(0)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port: u16 = std.sys.Net.local_port(listener)?
+            provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, board.http.BoardHttpApp } {
+                let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let srv = fork {
+                        let ok: bool = try { board.http.serve_listener(listener, stop)?; true } catch { _ => false }
+                        ok
+                    }
+                    defer std.tasks.Task.cancel(move srv)
+                    assert raw_ask(port, "POST", "/v1/bus/post", note_body("a", "after", "ok"), tok.clone())?.contains("HTTP/1.1 201")
+                    std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                }
+            }
+        }
+    }
+}
