@@ -23,6 +23,7 @@ DATA="$TMP/data"
 TOKEN=$(cat "$DATA/operator.token")
 DB="$DATA/board.db"
 
+# Call this directly, not in $( ): a subshell would lose the PIDS that cleanup kills. The port is left in $port.
 start_server() {
   not_port=${1:-}
   "$BIN" --db "$DB" serve --data-dir "$DATA" --port 0 >"$DATA/server.$not_port.log" 2>&1 &
@@ -33,7 +34,6 @@ start_server() {
     if [ -s "$DATA/server.port" ]; then
       port=$(cat "$DATA/server.port")
       if [ "$port" != "$not_port" ] && curl -fsS "http://127.0.0.1:$port/v1/health" >/dev/null 2>&1; then
-        echo "$port"
         return 0
       fi
     fi
@@ -45,12 +45,14 @@ start_server() {
   return 1
 }
 
-P1=$(start_server "")
+start_server ""
+P1=$port
 # Second server on the same database: drop the first server's lock file so the
 # second process can bind the same data directory and file (the first keeps its
 # lock on the unlinked inode).
 rm -f "$DATA/.server.lock.lock"
-P2=$(start_server "$P1")
+start_server "$P1"
+P2=$port
 BASE1="http://127.0.0.1:$P1"
 BASE2="http://127.0.0.1:$P2"
 
