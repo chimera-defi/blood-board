@@ -1185,16 +1185,22 @@ priv fn object_fields(text: str) -> Vec<JsonField> {
     }
 }
 
-// The new keys replace the old ones, as a dict update does.
+// A dict update: a replaced key keeps its place, and a repeated key keeps its last value.
 priv fn merge_object_json(old_text: str, new_text: str) -> str {
-    let add = object_fields(new_text)
+    let all = object_fields(old_text)
+    for f in object_fields(new_text) { all.push(JsonField { name: f.name.clone(), raw: f.raw.clone() }) }
+    let names: Vec<str> = []
     let parts: Vec<str> = []
-    for kept in object_fields(old_text) {
-        let replaced = false
-        for f in add { if f.name == kept.name { replaced = true } }
-        if !replaced { parts.push("${board.model.json_escape(kept.name)}:${kept.raw}") }
+    for first in all {
+        let done = false
+        for n in names { if n == first.name { done = true } }
+        if !done {
+            names.push(first.name.clone())
+            let raw = first.raw.clone()
+            for later in all { if later.name == first.name { raw = later.raw.clone() } }
+            parts.push("${board.model.json_escape(first.name)}:${raw}")
+        }
     }
-    for f in add { parts.push("${board.model.json_escape(f.name)}:${f.raw}") }
     "{${std.text.join(parts, ",")}}"
 }
 
