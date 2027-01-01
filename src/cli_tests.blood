@@ -310,6 +310,9 @@ test "msg/cli-serve-lock: layout, two-process flock and CLI uses running server"
         let rst = std.sys.Fs.stat("${data}/operator.token")?
         assert (rst.mode & 0o777u16) == 0o600
         let script = r#"set -e
+mkdir -p "$1/bin"
+printf '#!/bin/sh\necho "$@" > "%s"\n' "$1/wake.called" > "$1/bin/systemctl"
+chmod +x "$1/bin/systemctl"
 ./board --db "$1/board.db" serve --data-dir "$1" --port 0 >"$1/serve.log" 2>&1 &
 pid=$!
 cleanup() { kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; }
@@ -324,8 +327,15 @@ set -e
 echo "second_rc=$rc"
 cat "$1/second.out"
 cp "$1/operator.token" "$(dirname "$2")/operator.token"
-BOARD_URL="http://127.0.0.1:$port" ./board --db "$2" post --sender alice --recipient bob --idempotency-key srv-1 --kind note --summary "via server"
+BOARD_URL="http://127.0.0.1:$port" BOARD_DB="$1/board.db" BOARD_WAKE_DB="$1/board.db" BOARD_WAKE_SERVICE="board-wake.service" PATH="$1/bin:$PATH" ./board --db "$2" post --sender alice --recipient bob --idempotency-key srv-1 --kind note --summary "via server" --wake-hint
 BOARD_URL="http://127.0.0.1:$port" ./board --db "$2" read --recipient bob
+cat "$1/wake.called"
+set +e
+kill -TERM $pid 2>/dev/null || true
+wait $pid 2>/dev/null
+term_rc=$?
+set -e
+echo "term_rc=$term_rc"
 "#
         let sh = std.sys.argv_command(["/bin/sh", "-c", script, "sh", data.clone(), other_db.clone()])
         sh.stdout = std.sys.Stream.Capture
@@ -337,6 +347,8 @@ BOARD_URL="http://127.0.0.1:$port" ./board --db "$2" read --recipient bob
         assert out.stdout.contains("already using") || out.stdout.contains("SERVER_LOCKED")
         assert out.stdout.contains("via server")
         assert out.stdout.contains("\"sequence\":1")
+        assert out.stdout.contains("--user start board-wake.service")
+        assert out.stdout.contains("term_rc=0")
         provide { sql.sqlite.Open("${data}/board.db", trusted: true, busy_ms: 30000) } {
             board.schema.ensure_schema()?
             assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE idempotency_key = 'srv-1'", [])? == 1

@@ -37,6 +37,9 @@ pub const SRV_MAX_HEAD: u64 = 8192;
 pub const SRV_MAX_HEADERS: u64 = 32;
 pub const SRV_IDLE_MS: u64 = 60000;
 pub const SRV_WRITE_MS: u64 = 30000;
+pub const MAX_READERS: u64 = 2;
+pub const MAX_QUEUE_WAIT_NS: u64 = 15_000_000_000;
+pub const MAX_QUERY_NS: u64 = 10_000_000_000;
 
 pub struct ServerState {
     pub shutting_down: std.sync.Atomic<bool>,
@@ -44,6 +47,8 @@ pub struct ServerState {
     pub queued: std.sync.Atomic<u64>,
     pub active_polls: std.sync.Atomic<u64>,
     pub active_uploads: std.sync.Atomic<u64>,
+    pub active_readers: std.sync.Atomic<u64>,
+    pub writer_locked: std.sync.Atomic<u64>,
 }
 
 pub fn server_state_new() -> ServerState {
@@ -53,6 +58,8 @@ pub fn server_state_new() -> ServerState {
         queued: std.sync.Atomic.new<u64>(0u64),
         active_polls: std.sync.Atomic.new<u64>(0u64),
         active_uploads: std.sync.Atomic.new<u64>(0u64),
+        active_readers: std.sync.Atomic.new<u64>(0u64),
+        writer_locked: std.sync.Atomic.new<u64>(0u64),
     }
 }
 
@@ -116,6 +123,41 @@ pub fn state_enter_upload(state: ServerState) -> bool {
 
 pub fn state_leave_upload(state: ServerState) {
     let _ = std.sync.Atomic.fetch_sub(state.active_uploads, 1u64, std.sync.Ordering.AcqRel)
+}
+
+pub fn state_enter_reader(state: ServerState, timeout_ns: u64) -> bool needs { std.sys.Clock } {
+    let start = std.perf.now_ns()
+    loop {
+        if state_is_shutting_down(state) { return false }
+        let prev = std.sync.Atomic.fetch_add(state.active_readers, 1u64, std.sync.Ordering.AcqRel)
+        if prev < MAX_READERS { return true }
+        let _ = std.sync.Atomic.fetch_sub(state.active_readers, 1u64, std.sync.Ordering.AcqRel)
+        if std.perf.now_ns() - start >= timeout_ns { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+    }
+}
+
+pub fn state_leave_reader(state: ServerState) {
+    let _ = std.sync.Atomic.fetch_sub(state.active_readers, 1u64, std.sync.Ordering.AcqRel)
+}
+
+pub fn state_acquire_writer(state: ServerState, timeout_ns: u64) -> bool needs { std.sys.Clock } {
+    let start = std.perf.now_ns()
+    loop {
+        if state_is_shutting_down(state) { return false }
+        let (_, ok) = std.sync.Atomic.compare_exchange(state.writer_locked, 0u64, 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if ok { return true }
+        if std.perf.now_ns() - start >= timeout_ns { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+    }
+}
+
+pub fn state_release_writer(state: ServerState) {
+    std.sync.Atomic.store(state.writer_locked, 0u64, std.sync.Ordering.Release)
+}
+
+pub fn query_over_budget(start_ns: u64, budget_ns: u64) -> bool {
+    std.perf.now_ns() - start_ns >= budget_ns
 }
 
 priv fn overload_json(status: u16, code: str, message: str, retry: str) -> board.model.Response {
@@ -1270,6 +1312,10 @@ pub fn handle(request: board.model.Request, actor_id: str, at: str) -> board.mod
 }
 
 pub fn handle_with_state(request: board.model.Request, actor_id: str, at: str, state: ServerState) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    handle_with_state_limits(request, actor_id, at, state, MAX_QUEUE_WAIT_NS, MAX_QUERY_NS)?
+}
+
+pub fn handle_with_state_limits(request: board.model.Request, actor_id: str, at: str, state: ServerState, queue_wait_ns: u64, query_budget_ns: u64) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     if state_is_shutting_down(state) { return shutdown_json() }
     if !state_enter_queue(state) { return overload_json(503, "overloaded", "too many queued requests", "1") }
     defer state_leave_queue(state)
@@ -1281,6 +1327,13 @@ pub fn handle_with_state(request: board.model.Request, actor_id: str, at: str, s
         if !state_enter_write(state) { return overload_json(503, "overloaded", "write queue full", "1") }
     }
     defer { if write { state_leave_write(state) } }
+    if write {
+        if !state_acquire_writer(state, queue_wait_ns) {
+            if state_is_shutting_down(state) { return shutdown_json() }
+            return overload_json(503, "too_slow", "write queue timeout", "1")
+        }
+    }
+    defer { if write { state_release_writer(state) } }
     let q = request.query.clone()
     let wait_raw = board.model.query_get(q.clone(), "wait")
     let is_read_poll = path == "/v1/bus/read" && !wait_raw.is_empty() && wait_raw != "0"
@@ -1290,13 +1343,26 @@ pub fn handle_with_state(request: board.model.Request, actor_id: str, at: str, s
         if !state_enter_poll(state) { return overload_json(429, "too_many_polls", "too many open polls", "1") }
     }
     defer { if is_poll { state_leave_poll(state) } }
+    let is_reader = !write && !is_poll
+    if is_reader {
+        if !state_enter_reader(state, queue_wait_ns) {
+            if state_is_shutting_down(state) { return shutdown_json() }
+            return overload_json(503, "too_slow", "reader pool timeout", "1")
+        }
+    }
+    defer { if is_reader { state_leave_reader(state) } }
     let is_upload = path.starts_with("/v1/storage/") && (method == "PUT" || method == "POST")
     if is_upload {
         if request.body.len() > board.model.MAX_ATTACHMENT_BYTES { return err_json(413, "too_large", "body too large") }
         if !state_enter_upload(state) { return overload_json(429, "too_many", "too many concurrent uploads", "1") }
     }
     defer { if is_upload { state_leave_upload(state) } }
-    handle_inner(request, actor_id, at, state)?
+    let started = std.perf.now_ns()
+    let res = handle_inner(request, actor_id, at, state)?
+    // Never answer 503 after a commit, or because a poll waited as asked. These three POSTs only read.
+    let commits = write && path != "/v1/bus/status" && path != "/v1/bus/asks" && path != "/v1/bus/consume"
+    if !commits && !is_poll && query_over_budget(started, query_budget_ns) { return overload_json(503, "too_slow", "query time budget exceeded", "1") }
+    res
 }
 
 priv fn handle_inner(request: board.model.Request, actor_id: str, at: str, state: ServerState) -> board.model.Response needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
@@ -1547,7 +1613,7 @@ pub fn manifest_webmanifest() -> str {
     "{\"name\":\"Blood board\",\"short_name\":\"board\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#ffffff\",\"theme_color\":\"#111111\"}"
 }
 
-pub layer BoardHttpAppWith(move state: ServerState): http.App needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } {
+pub layer BoardHttpAppWith(state: view ServerState): http.App needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.sqlite.Sqlite } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let methods: Vec<http.Method> = [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Delete, http.Method.Patch]
         b.add(http.Method.Get, "/", 0u32)?
