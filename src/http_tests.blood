@@ -471,6 +471,8 @@ test "msg/load-shed: 1000 queued requests are shed with 503 overloaded and Retry
             let tok = board.store_board.create_token(admin.id, "2026-01-01T00:00:00Z")?
             let held = board.http.handle_with_state_limits(board.model.Request { path: "/v1/bus/read".clone(), query: "recipient=bob&after=0&wait=1".clone(), headers_json: "{\"Authorization\":\"Bearer ${tok}\"}".clone(), ..hreq }, "", "2026-01-01T00:00:01Z", st3, board.http.MAX_QUEUE_WAIT_NS, 0u64)?
             assert held.status == 200
+            let in_body = board.http.handle_with_state_limits(board.model.Request { method: "POST".clone(), path: "/v1/bus/read".clone(), headers_json: "{\"Authorization\":\"Bearer ${tok}\"}".clone(), body: "{\"recipient\":\"bob\",\"wait\":1}".clone(), query: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:01Z", st3, board.http.MAX_QUEUE_WAIT_NS, 0u64)?
+            assert in_body.status == 200
             let committed = board.http.handle_with_state_limits(post_req(wbody, tok), "", "2026-01-01T00:00:01Z", st3, board.http.MAX_QUEUE_WAIT_NS, 0u64)?
             assert committed.status == 201
             let sbody = "{\"recipient\":\"bob\"}"

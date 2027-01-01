@@ -1336,9 +1336,9 @@ pub fn handle_with_state_limits(request: board.model.Request, actor_id: str, at:
     defer { if write { state_release_writer(state) } }
     let q = request.query.clone()
     let wait_raw = board.model.query_get(q.clone(), "wait")
-    let is_read_poll = path == "/v1/bus/read" && !wait_raw.is_empty() && wait_raw != "0"
-    let is_act_poll = path == "/v1/activity" && (wait_raw == "1" || wait_raw == "true")
-    let is_poll = is_read_poll || is_act_poll
+    // The live loop's rule, so a wait in a bus read's body counts too.
+    let waits = srv_wait_kind(method.clone(), path.clone(), srv_wait_seconds(path.clone(), q.clone(), request.body.clone())) != 0u8
+    let is_poll = waits || (path == "/v1/activity" && (wait_raw == "1" || wait_raw == "true"))
     if is_poll {
         if !state_enter_poll(state) { return overload_json(429, "too_many_polls", "too many open polls", "1") }
     }
