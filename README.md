@@ -338,7 +338,8 @@ python3 conformance/board_powercut.py ./board   # needs strace
 
 `blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
 store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
-(including a real loopback server). All 188 tests pass on Blood 0.0.26. Some binary end-to-end tests in `cli_tests` use
+(including a real loopback server). All 197 tests pass on Blood 0.0.26. The two `real-server-poll` tests need more than 1,024 open files
+(`ulimit -n`). Some binary end-to-end tests in `cli_tests` use
 `./board` when present; build `./board` first to exercise them.
 
 `conformance/run.sh` builds `src/conformance.blood` and runs `conformance/mailbox.jsonl` through

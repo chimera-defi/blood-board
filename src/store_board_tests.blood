@@ -509,3 +509,22 @@ test "msg/archived-and-restricted: reactions stop with the channel; an edit foll
         }
     }
 }
+
+test "store_board: a duplicate principal, join, channel or rename is a Conflict" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let at = "2026-01-01T00:00:00Z"
+            let a = admin(at)?
+            let _ = user("bob", at)?
+            let who = try { let _ = user("bob", at)?; "" } catch { board.model.Error.Conflict { code } => code, _ => "other" }
+            let invite = board.store_board.create_invite(a, "member", 0, "", at)?
+            let joined = try { let _ = board.store_board.join_invite(invite, "bob", at)?; "" } catch { board.model.Error.Conflict { code } => code, _ => "other" }
+            let _ = channel(a, "general", "public", "normal")?
+            let made = try { let _ = channel(a, "general", "public", "normal")?; "" } catch { board.model.Error.Conflict { code } => code, _ => "other" }
+            let other = channel(a, "random", "public", "normal")?
+            let renamed = try { let _ = board.store_board.patch_channel(a, other.id, "{\"name\":\"general\"}", at)?; "" } catch { board.model.Error.Conflict { code } => code, _ => "other" }
+            assert "${who} ${joined} ${made} ${renamed}" == "principal_exists principal_exists channel_exists channel_exists"
+        }
+    }
+}

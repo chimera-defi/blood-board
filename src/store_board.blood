@@ -299,8 +299,8 @@ pub fn create_principal(name: str, kind: str, role: str, owner_id: str, at: str)
     let ins = try {
         sql"INSERT INTO principals(id, kind, role, owner_id, name, created_at) VALUES($id, $k, $r, $owner_id, $clean, $at)".exec()?
     } catch {
-        sql.Error.Constraint => { fail board.model.Error.Conflict { code: "principal_exists" } },
-        _ => { fail sql.Error.Constraint },
+        sql.Error.Constraint | sql.Error.UniqueViolation => { fail board.model.Error.Conflict { code: "principal_exists" } },
+        e => { fail e },
     }
     let _ = ins
     principal_by_id(id)?
@@ -429,7 +429,7 @@ pub fn join_invite(code: str, name: str, at: str) -> board.model.Principal needs
         let ins = try {
             tx.exec(sql"INSERT INTO principals(id, kind, role, owner_id, name, created_at) VALUES($id, 'user', ${inv.role}, '', ${name.trim()}, $at)")?
         } catch {
-            sql.Error.Constraint => { fail board.model.Error.Conflict { code: "principal_exists" } },
+            sql.Error.Constraint | sql.Error.UniqueViolation => { fail board.model.Error.Conflict { code: "principal_exists" } },
             e => { fail e },
         }
         let _ = ins
@@ -490,7 +490,7 @@ pub fn create_channel(actor: board.model.Principal, name: str, description: str,
         let ins = try {
             tx.exec(sql"INSERT INTO channels(id, name, description, kind, private, post_mode, created_by, created_at) VALUES($id, $clean, $description, $k, $private_flag, $m, ${actor.id}, $at)")?
         } catch {
-            sql.Error.Constraint => { fail board.model.Error.Conflict { code: "channel_exists" } },
+            sql.Error.Constraint | sql.Error.UniqueViolation => { fail board.model.Error.Conflict { code: "channel_exists" } },
             e => { fail e },
         }
         let _ = ins
@@ -540,7 +540,7 @@ pub fn patch_channel(actor: board.model.Principal, channel_id: str, patch_json: 
     let res = try {
         sql"UPDATE channels SET name = $new_name, description = $new_desc, kind = $new_kind, private = $private_flag, post_mode = $new_mode, edit_rev = edit_rev + 1 WHERE id = $channel_id".exec()?
     } catch {
-        sql.Error.Constraint => { fail board.model.Error.Conflict { code: "channel_exists" } },
+        sql.Error.Constraint | sql.Error.UniqueViolation => { fail board.model.Error.Conflict { code: "channel_exists" } },
         e => { fail e },
     }
     let _ = res
