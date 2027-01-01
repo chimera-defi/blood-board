@@ -1710,6 +1710,10 @@ pub layer BoardHttpApp: http.App needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.
         b.add(http.Method.Put, "/v1/storage/*path", 27u32)?
         b.add(http.Method.Delete, "/v1/storage/*path", 28u32)?
         b.add(http.Method.Get, "/v1/downloads/*path", 29u32)?
+        b.add(http.Method.Get, "/v1/bus/disposition", 135u32)?
+        b.add(http.Method.Post, "/v1/bus/disposition", 136u32)?
+        b.add(http.Method.Get, "/v1/bus/replace", 137u32)?
+        b.add(http.Method.Post, "/v1/bus/replace", 138u32)?
         let _ = methods
     }
     fn handle(mut req: http.Request) -> http.Response {
