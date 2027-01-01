@@ -401,6 +401,16 @@ pub fn route_bus_ack(body: str, query: str, at: str) -> board.model.Response nee
     json_resp(200, "{\"acknowledged\":${out.acknowledged},\"duplicate\":${out.duplicate},\"acknowledged_at\":${board.model.json_escape(out.acknowledged_at)},\"stored_note\":${board.model.json_escape(out.stored_note)},\"requested_note_ignored\":${out.requested_note_ignored}}")
 }
 
+pub fn route_bus_disposition(body: str, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let d = board.store_bus.record_disposition(pick_str(query, body, "message_id", "id")?, pick_str(query, body, "recipient", "")?, pick_str(query, body, "disposition", "")?, pick_str(query, body, "reason_code", "")?, pick_str(query, body, "detail", "")?, pick_str(query, body, "job_id", "")?, at)?
+    json_resp(200, "{\"message_id\":${board.model.json_escape(d.message_id)},\"recipient\":${board.model.json_escape(d.recipient)},\"disposition\":${board.model.json_escape(d.disposition)},\"reason_code\":${board.model.json_escape(d.reason_code)},\"job_id\":${board.model.json_escape(d.job_id)},\"duplicate\":${d.duplicate}}")
+}
+
+pub fn route_bus_replace(body: str, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let r = board.store_bus.replace_message(pick_str(query, body, "sender", "")?, pick_str(query, body, "key", "idempotency_key")?, pick_str(query, body, "kind", "")?, pick_str(query, body, "summary", "")?, pick_raw(query, body, "evidence", "evidence_json", "[]")?, pick_str(query, body, "expected_sha256", "")?, at)?
+    json_resp(200, "{\"message_id\":${board.model.json_escape(r.message_id)},\"sequence\":${r.sequence},\"recipient\":${board.model.json_escape(r.recipient)},\"message_sha256\":${board.model.json_escape(r.message_sha256)},\"replaced\":${r.replaced}}")
+}
+
 pub fn route_bus_status(query: str, body: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let recipient = pick_str(query, body, "recipient", "")?
     let st = board.bus_wire.status_with_watch(recipient, at, "")?
@@ -467,6 +477,14 @@ pub fn bus_route_state(method: str, path: str, query: str, body: str, at: str, s
     if path == "/v1/bus/checkpoint" {
         if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
         return Option.Some(route_bus_checkpoint(body, query, at)?)
+    }
+    if path == "/v1/bus/disposition" {
+        if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
+        return Option.Some(route_bus_disposition(body, query, at)?)
+    }
+    if path == "/v1/bus/replace" {
+        if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
+        return Option.Some(route_bus_replace(body, query, at)?)
     }
     Option.None
 }
@@ -765,10 +783,10 @@ priv fn srv_may_write(method: str, path: str) -> bool {
 }
 
 // What a finished write tells the waiting readers: a bus post's answer names its recipients, a channel
-// post is known by its path, an ack adds nothing to read, and "*" is anything else.
+// post is known by its path, an ack, a disposition or a replace adds nothing to read, and "*" is anything else.
 priv fn srv_write_note(method: str, path: str, res: board.model.Response) -> str {
     if path == "/v1/bus/post" { return res.body.clone() }
-    if path == "/v1/bus/ack" { return "ack" }
+    if path == "/v1/bus/ack" || path == "/v1/bus/disposition" || path == "/v1/bus/replace" { return "ack" }
     if method == "POST" && path.starts_with("/v1/channels/") && path.ends_with("/messages") { return path.clone() }
     "*"
 }
@@ -1479,7 +1497,7 @@ pub fn validate_idempotency(method: str, key: str) -> board.model.Verdict {
 }
 
 pub fn html_guide() -> str {
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Blood board guide</title></head><body><h1>Blood board</h1><p>Msgboard API at /v1, bus routes at /v1/bus/{post,read,ack,status,asks,consume,checkpoint}.</p></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Blood board guide</title></head><body><h1>Blood board</h1><p>Msgboard API at /v1, bus routes at /v1/bus/{post,read,ack,status,asks,consume,checkpoint,disposition,replace}.</p></body></html>"
 }
 
 pub fn manifest_webmanifest() -> str {
@@ -1624,6 +1642,10 @@ pub layer BoardHttpAppWith(move state: ServerState): http.App needs { std.sys.Fs
         b.add(http.Method.Put, "/v1/channels/{id}/attachments/{upload_id}", 132u32)?
         b.add(http.Method.Get, "/v1/attachments/{id}", 133u32)?
         b.add(http.Method.Get, "/v1/attachments/{id}/info", 134u32)?
+        b.add(http.Method.Get, "/v1/bus/disposition", 135u32)?
+        b.add(http.Method.Post, "/v1/bus/disposition", 136u32)?
+        b.add(http.Method.Get, "/v1/bus/replace", 137u32)?
+        b.add(http.Method.Post, "/v1/bus/replace", 138u32)?
         let _ = methods
     }
 

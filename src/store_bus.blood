@@ -41,6 +41,16 @@ priv struct PostExistingRow {
 }
 
 @derive(sql.Row)
+priv struct ReplaceRow {
+    pub sequence: i64,
+    pub message_id: str,
+    pub recipient: str,
+    pub task_id: str,
+    pub kind: str,
+    pub message_sha256: str,
+}
+
+@derive(sql.Row)
 priv struct AckRow {
     pub message_id: str,
     pub recipient: str,
@@ -1089,19 +1099,56 @@ pub fn checkpoint(recipient: str, sequence: i64, at: str) -> () needs { sql.Db, 
 }
 
 pub fn record_disposition(message_id: str, recipient: str, disposition: str, reason_code: str, detail: str, job_id: str, at: str) -> board.model.Disposition needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    let clean_detail = detail.replace("\r", "").replace("\n", "")
+    // As the Python bus does it: newlines become spaces and a long detail is cut, not refused.
+    let clean_detail = board.bus_wire.truncate_chars(detail.replace("\n", " "), 400)
     check_verdict(board.rules.validate_disposition(disposition, reason_code, clean_detail))?
     sql.tx_write(|mut tx: sql.Tx| -> board.model.Disposition {
         let exists = tx.query_opt<DispositionRow>(sql"SELECT message_id, recipient, disposition, reason_code, detail, job_id, created_at FROM coordination_dispositions WHERE message_id = $message_id AND recipient = $recipient LIMIT 1")?
         match exists {
-            Option.Some(d) => board.model.Disposition { message_id: d.message_id.clone(), recipient: d.recipient.clone(), disposition: d.disposition.clone(), reason_code: d.reason_code.clone(), detail: d.detail.clone(), job_id: d.job_id.clone(), created_at: d.created_at.clone() },
+            Option.Some(d) => {
+                board.schema.sync_with_commit(mut tx, at)?
+                board.model.Disposition { message_id: d.message_id.clone(), recipient: d.recipient.clone(), disposition: d.disposition.clone(), reason_code: d.reason_code.clone(), detail: d.detail.clone(), job_id: d.job_id.clone(), created_at: d.created_at.clone(), duplicate: true }
+            },
             Option.None => {
                 let m = tx.scalar_opt<i64>(sql"SELECT sequence FROM coordination_messages WHERE message_id = $message_id AND recipient = $recipient")?
                 if m is Option.None { fail board.model.Error.NotFound }
                 let _ = tx.exec(sql"INSERT INTO coordination_dispositions(message_id, recipient, disposition, reason_code, detail, job_id, created_at) VALUES($message_id, $recipient, $disposition, $reason_code, $clean_detail, $job_id, $at)")?
-                board.model.Disposition { message_id: message_id.clone(), recipient: recipient.clone(), disposition: disposition.clone(), reason_code: reason_code.clone(), detail: clean_detail, job_id: job_id.clone(), created_at: at.clone() }
+                board.model.Disposition { message_id: message_id.clone(), recipient: recipient.clone(), disposition: disposition.clone(), reason_code: reason_code.clone(), detail: clean_detail, job_id: job_id.clone(), created_at: at.clone(), duplicate: false }
             },
         }
+    })?
+}
+
+/// Rewrites the kind, summary and evidence of a posted message, found by sender and idempotency key.
+/// Id, sequence, recipient, task, time, acks and dispositions stay. Content the row already has is
+/// left alone whatever `expected_sha256` says, so a retry after a lost answer succeeds; otherwise a
+/// non-empty `expected_sha256` must be the stored digest.
+pub fn replace_message(sender: str, key: str, kind: str, summary: str, evidence_json: str, expected_sha256: str, at: str) -> board.model.Replaced needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let reserved_json = setting_or("bus_reserved_senders_json", "[]")?
+    if board.rules.is_reserved_sender_in(sender, reserved_json) { fail invalid_input("reserved sender") }
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.Replaced {
+        let prior = tx.query_opt<ReplaceRow>(sql"SELECT sequence, message_id, recipient, task_id, kind, message_sha256 FROM coordination_messages WHERE sender = $sender AND idempotency_key = $key LIMIT 1")?
+        let row = match prior {
+            Option.Some(r) => r,
+            Option.None => fail board.model.Error.NotFound,
+        }
+        let recipient = row.recipient.clone()
+        let task_id = row.task_id.clone()
+        check_verdict(board.rules.validate_bus_fields(sender, key, recipient, task_id, kind, summary, evidence_json))?
+        // A decision closes its request when posted, so it is never written over another row.
+        if kind_is_decision(row.kind) || kind_is_decision(kind) { fail invalid_input("a decision is posted, not replaced") }
+        if kind == "decision_request" { check_verdict(board.rules.validate_decision_request(evidence_json))? }
+        let evidence = board.rules.canonical_evidence_json(evidence_json)?
+        let digest = board.rules.message_sha256(key, sender, recipient, task_id, kind, summary, evidence)?
+        let replaced = digest != row.message_sha256
+        let sequence = row.sequence
+        if replaced {
+            if !expected_sha256.is_empty() && expected_sha256 != row.message_sha256 { fail board.model.Error.Conflict { code: "MESSAGE_CHANGED" } }
+            let _ = tx.exec(sql"UPDATE coordination_messages SET kind = $kind, summary = $summary, evidence_json = $evidence, message_sha256 = $digest WHERE sequence = $sequence")?
+        } else {
+            board.schema.sync_with_commit(mut tx, at)?
+        }
+        board.model.Replaced { message_id: row.message_id.clone(), sequence: sequence, recipient: recipient, message_sha256: digest, replaced: replaced }
     })?
 }
 

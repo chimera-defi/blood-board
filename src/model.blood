@@ -154,6 +154,17 @@ pub struct Disposition {
     pub detail: str,
     pub job_id: str,
     pub created_at: str,
+    /// True when a disposition was already recorded and this is it, unchanged.
+    pub duplicate: bool,
+}
+
+/// What an in-place replace did: `replaced` is false when the message already said this.
+pub struct Replaced {
+    pub message_id: str,
+    pub sequence: i64,
+    pub recipient: str,
+    pub message_sha256: str,
+    pub replaced: bool,
 }
 
 pub struct ConsumerCursor {
