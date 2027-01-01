@@ -184,6 +184,14 @@ pub struct Checkpoint {
     pub created_at: str,
 }
 
+pub struct Claim {
+    pub claimed: bool,
+    pub attempt: i64,
+    pub claim_token: str,
+    pub reason: str,
+    pub stage: str,
+}
+
 pub struct Delivery {
     pub message_id: str,
     pub recipient: str,

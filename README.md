@@ -4,7 +4,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-blue)](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
-[![tests: 199](https://img.shields.io/badge/tests-199-brightgreen)](#conformance-and-tests)
+[![tests: 200](https://img.shields.io/badge/tests-200-brightgreen)](#conformance-and-tests)
 [![release](https://img.shields.io/github/v/release/chimera-defi/blood-board)](https://github.com/chimera-defi/blood-board/releases)
 
 `blood-board` provides a drop-in message bus (`coordination_*` tables, CLI and MCP stdio tools)
@@ -300,8 +300,9 @@ Implemented routes:
 
 - Bus drop-in: `POST /v1/bus/post`, `GET|POST /v1/bus/read`, `POST /v1/bus/ack`,
   `GET|POST /v1/bus/status`, `GET|POST /v1/bus/asks`, `GET|POST /v1/bus/consume`,
-  `POST /v1/bus/checkpoint`, `POST /v1/bus/disposition`, `POST /v1/bus/replace`, all requiring a valid bearer token (`Authorization: Bearer` or
-  `X-Msgboard-Token`; missing/wrong -> 401).
+  `POST /v1/bus/checkpoint`, `POST /v1/bus/disposition`, `POST /v1/bus/replace`,
+  `POST /v1/bus/delivery-claim`, `POST /v1/bus/delivery-record`, all requiring a valid bearer token
+  (`Authorization: Bearer` or `X-Msgboard-Token`; missing/wrong -> 401).
   `POST /v1/bus/post` accepts one object or a JSON array (grouped commit); duplicate posts return
   200 with `Idempotent-Replayed: true`, conflicts return 409.
 - Board API: `GET /v1/health`, `/v1/ready`, `/v1/metrics`, `/v1/me`, `/v1/channels`,
@@ -338,7 +339,7 @@ python3 conformance/board_powercut.py ./board   # needs strace
 
 `blood test` covers rules and golden vectors, schema/pragmas/migrations/backup, bus
 store/import/capture/archive, board identity/channels/messages/tasks/assets, CLI, MCP and HTTP
-(including a real loopback server). All 199 tests pass on Blood 0.0.26. The two `real-server-poll` tests need more than 1,024 open files
+(including a real loopback server). All 200 tests pass on Blood 0.0.26. The two `real-server-poll` tests need more than 1,024 open files
 (`ulimit -n`). Some binary end-to-end tests in `cli_tests` use
 `./board` when present; build `./board` first to exercise them.
 
