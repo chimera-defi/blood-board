@@ -224,7 +224,7 @@ test "bus/store-batch-consume-disposition-checkpoint-delivery: smoke the write v
             let cp = board.store_bus.workflow_checkpoint_put(board.model.CheckpointWrite { campaign: "camp", actor: "tester", expected_revision: 0, body: "checkpoint body", prev_digest: "", digest: "", promote: false }, "2026-01-01T00:00:05Z")?
             assert cp.revision == 1
             assert board.store_bus.workflow_checkpoint_get("camp")?.revision == 1
-            let claim = board.store_bus.claim_delivery(p1.message_id, "bob", "test-provider", "test-route", 60, "2026-01-01T00:00:06Z")?
+            let claim = board.store_bus.claim_delivery(p1.message_id, "bob", "test-provider", "test-route", 60, "", -1, 0, false, "2026-01-01T00:00:06Z")?
             assert claim.attempt == 1
             let rec = board.store_bus.record_delivery(p1.message_id, "bob", 1, claim.claim_token, "ACKED", "{\"ok\":true}", "2026-01-01T00:00:07Z")?
             assert rec.stage == "ACKED"
@@ -671,17 +671,14 @@ test "bus/T15-delivery: lease expiry, retry, UNKNOWN block, terminal and evidenc
         provide { sql.sqlite.Memory } {
             board.schema.ensure_schema()?
             let p1 = board.store_bus.post(post_input("alice", "d1", "bob", "note", "deliver me", "2026-01-01T00:00:00Z"))?
-            let c1 = board.store_bus.claim_delivery(p1.message_id, "bob", "prov", "route", 60, "2026-01-01T00:00:00Z")?
-            assert c1.attempt == 1 && c1.stage == "CLAIMED"
-            let dup = try {
-                let _ = board.store_bus.claim_delivery(p1.message_id, "bob", "prov", "route", 60, "2026-01-01T00:00:10Z")?
-                false
-            } catch { board.model.Error.Conflict { code } => code == "DELIVERY_CLAIMED", _ => false }
-            assert dup
+            let c1 = board.store_bus.claim_delivery(p1.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:00:00Z")?
+            assert c1.claimed && c1.attempt == 1 && c1.claim_token.len() == 32
+            let dup = board.store_bus.claim_delivery(p1.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:00:10Z")?
+            assert !dup.claimed && dup.attempt == 1
             let wrong_token = try {
                 let _ = board.store_bus.record_delivery(p1.message_id, "bob", 1, "bad-token", "BRIDGE_RECEIVED", "{\"a\":1}", "2026-01-01T00:00:11Z")?
                 false
-            } catch { board.model.Error.Forbidden => true, _ => false }
+            } catch { board.model.Error.Conflict { code } => code == "DELIVERY_TOKEN_MISMATCH", _ => false }
             assert wrong_token
             let r1 = board.store_bus.record_delivery(p1.message_id, "bob", 1, c1.claim_token, "BRIDGE_RECEIVED", "{\"a\":1}", "2026-01-01T00:00:12Z")?
             assert r1.stage == "BRIDGE_RECEIVED"
@@ -696,16 +693,13 @@ test "bus/T15-delivery: lease expiry, retry, UNKNOWN block, terminal and evidenc
                 false
             } catch { board.model.Error.Conflict { code } => code == "DELIVERY_TERMINAL", _ => false }
             assert terminal_rec
-            let terminal_claim = try {
-                let _ = board.store_bus.claim_delivery(p1.message_id, "bob", "prov", "route", 60, "2026-01-01T00:02:00Z")?
-                false
-            } catch { board.model.Error.Conflict { code } => code == "DELIVERY_TERMINAL", _ => false }
-            assert terminal_claim
+            let terminal_claim = board.store_bus.claim_delivery(p1.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:02:00Z")?
+            assert !terminal_claim.claimed && terminal_claim.attempt == 1
 
             let p2 = board.store_bus.post(post_input("alice", "d2", "bob", "note", "retry me", "2026-01-01T00:00:16Z"))?
-            let c2a = board.store_bus.claim_delivery(p2.message_id, "bob", "prov", "route", 60, "2026-01-01T00:00:17Z")?
+            let c2a = board.store_bus.claim_delivery(p2.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:00:17Z")?
             let _ = board.store_bus.record_delivery(p2.message_id, "bob", 1, c2a.claim_token, "FAILED_RETRYABLE", "{\"x\":1}", "2026-01-01T00:00:18Z")?
-            let c2b = board.store_bus.claim_delivery(p2.message_id, "bob", "prov", "route", 60, "2026-01-01T00:00:19Z")?
+            let c2b = board.store_bus.claim_delivery(p2.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:00:19Z")?
             assert c2b.attempt == 2
             let _ = board.store_bus.record_delivery(p2.message_id, "bob", 2, c2b.claim_token, "ACKED", "{\"ok\":1}", "2026-01-01T00:00:20Z")?
             let conflict_final = try {
@@ -715,31 +709,46 @@ test "bus/T15-delivery: lease expiry, retry, UNKNOWN block, terminal and evidenc
             assert conflict_final
 
             let p3 = board.store_bus.post(post_input("alice", "d3", "bob", "note", "unknown", "2026-01-01T00:00:22Z"))?
-            let c3 = board.store_bus.claim_delivery(p3.message_id, "bob", "prov", "route", 60, "2026-01-01T00:00:23Z")?
+            let c3 = board.store_bus.claim_delivery(p3.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:00:23Z")?
             let _ = board.store_bus.record_delivery(p3.message_id, "bob", 1, c3.claim_token, "UNKNOWN", "{\"u\":1}", "2026-01-01T00:00:24Z")?
-            let unknown_block = try {
-                let _ = board.store_bus.claim_delivery(p3.message_id, "bob", "prov", "route", 60, "2026-01-01T00:02:00Z")?
-                false
-            } catch { board.model.Error.Conflict { .. } => true, _ => false }
-            assert unknown_block
+            let blocked = board.store_bus.claim_delivery(p3.message_id, "bob", "prov", "route", 60, "", -1, 0, true, "2026-01-01T00:02:00Z")?
+            assert !blocked.claimed && blocked.reason == "resend_blocked" && blocked.stage == "UNKNOWN"
+            let again = board.store_bus.claim_delivery(p3.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:02:00Z")?
+            assert again.claimed && again.attempt == 2
 
             let p4 = board.store_bus.post(post_input("alice", "d4", "bob", "note", "expire", "2026-01-01T00:00:25Z"))?
-            let c4a = board.store_bus.claim_delivery(p4.message_id, "bob", "prov", "route", 60, "2026-01-01T00:00:26Z")?
-            let live = try {
-                let _ = board.store_bus.claim_delivery(p4.message_id, "bob", "prov", "route", 60, "2026-01-01T00:00:50Z")?
-                false
-            } catch { board.model.Error.Conflict { code } => code == "DELIVERY_CLAIMED", _ => false }
-            assert live
-            let c4b = board.store_bus.claim_delivery(p4.message_id, "bob", "prov", "route", 60, "2026-01-01T00:01:30Z")?
+            let c4a = board.store_bus.claim_delivery(p4.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:00:26Z")?
+            let live = board.store_bus.claim_delivery(p4.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:00:50Z")?
+            assert !live.claimed && live.attempt == 1
+            let c4b = board.store_bus.claim_delivery(p4.message_id, "bob", "prov", "route", 60, "", -1, 0, false, "2026-01-01T00:01:30Z")?
             assert c4b.attempt == 2
             assert c4b.claim_token != c4a.claim_token
             assert board.store_bus.list_deliveries(p4.message_id, "bob")?.len() == 2
-            let bad_claim = try { let _ = board.store_bus.claim_delivery(p4.message_id, "bob", "", "route", 60, "2026-01-01T00:01:31Z")?; false } catch { _ => true }
+            let bad_claim = try { let _ = board.store_bus.claim_delivery(p4.message_id, "bob", "", "route", 60, "", -1, 0, false, "2026-01-01T00:01:31Z")?; false } catch { _ => true }
             assert bad_claim
-            let bad_stage = try { let _ = board.store_bus.record_delivery(p4.message_id, "bob", 2, c4b.claim_token, "CLAIMED", "{\"a\":1}", "2026-01-01T00:01:32Z")?; false } catch { _ => true }
+            let bad_stage = try { let _ = board.store_bus.record_delivery(p4.message_id, "bob", 2, c4b.claim_token, "SENT", "{\"a\":1}", "2026-01-01T00:01:32Z")?; false } catch { _ => true }
             assert bad_stage
             let empty_evidence = try { let _ = board.store_bus.record_delivery(p4.message_id, "bob", 2, c4b.claim_token, "PASTED", "{}", "2026-01-01T00:01:33Z")?; false } catch { _ => true }
             assert empty_evidence
+
+            let p5 = board.store_bus.post(post_input("alice", "d5", "bob", "note", "attempts", "2026-01-01T00:01:40Z"))?
+            let c5 = board.store_bus.claim_delivery(p5.message_id, "bob", "prov", "route", 60, "as-1", 3, 1, false, "2026-01-01T00:01:41Z")?
+            let _ = board.store_bus.record_delivery(p5.message_id, "bob", 1, c5.claim_token, "PASTED", "{\"k\":1,\"o\":{\"x\":true}}", "2026-01-01T00:01:42Z")?
+            let over = board.store_bus.record_delivery(p5.message_id, "bob", 1, c5.claim_token, "FAILED_RETRYABLE", "{\"k\":2,\"n\":null}", "2026-01-01T00:01:43Z")?
+            assert over.evidence_json == "{\"o\":{\"x\":true},\"k\":2,\"n\":null}"
+            let spent = board.store_bus.claim_delivery(p5.message_id, "bob", "prov", "route", 60, "", -1, 1, false, "2026-01-01T00:01:44Z")?
+            assert !spent.claimed && spent.reason == "max_attempts_reached" && spent.stage == "FAILED_RETRYABLE"
+            let rows = board.store_bus.list_deliveries(p5.message_id, "bob")?
+            assert rows[0].assignment_id == "as-1" && rows[0].assignment_epoch == 3
+            let p6 = board.store_bus.post(post_input("alice", "d6", "bob", "note", "sent", "2026-01-01T00:01:50Z"))?
+            let c6 = board.store_bus.claim_delivery(p6.message_id, "bob", "prov", "route", 60, "", -1, 0, true, "2026-01-01T00:01:51Z")?
+            let _ = board.store_bus.record_delivery(p6.message_id, "bob", 1, c6.claim_token, "PASTED", "{\"a\":1}", "2026-01-01T00:01:52Z")?
+            let sent = board.store_bus.claim_delivery(p6.message_id, "bob", "prov", "route", 60, "", -1, 0, true, "2026-01-01T00:05:00Z")?
+            assert !sent.claimed && sent.reason == "already_delivered" && sent.stage == "PASTED"
+            let p7 = board.store_bus.post(post_input("alice", "d7", "bob", "note", "lapsed", "2026-01-01T00:06:00Z"))?
+            let _ = board.store_bus.claim_delivery(p7.message_id, "bob", "prov", "route", 60, "", -1, 0, true, "2026-01-01T00:06:01Z")?
+            let lapsed = board.store_bus.claim_delivery(p7.message_id, "bob", "prov", "route", 60, "", -1, 0, true, "2026-01-01T00:09:00Z")?
+            assert !lapsed.claimed && lapsed.reason == "resend_blocked" && lapsed.stage == "CLAIMED"
         }
     }
 }

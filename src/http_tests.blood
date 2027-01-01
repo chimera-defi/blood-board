@@ -360,6 +360,8 @@ test "http/real-server: binds 127.0.0.1 and serves every bus route then stops" {
                     assert rd.contains("200") && rd.contains("\"duplicate\":false")
                     let rd_get = raw_ask(port, "GET", "/v1/bus/disposition", "", tok.clone())?
                     assert rd_get.contains("405")
+                    let dc = raw_ask(port, "POST", "/v1/bus/delivery-claim", "{\"message_id\":\"${mid}\",\"recipient\":\"bob\",\"provider\":\"p\",\"route\":\"r\"}", tok.clone())?
+                    assert dc.contains("200") && dc.contains("\"claimed\":true")
                     let rr = raw_ask(port, "POST", "/v1/bus/replace", "{\"sender\":\"alice\",\"key\":\"nope\",\"kind\":\"note\",\"summary\":\"x\",\"evidence\":[]}", tok.clone())?
                     assert rr.contains("404")
                     let r4 = raw_ask(port, "GET", "/v1/bus/status?recipient=bob", "", tok.clone())?
@@ -410,6 +412,7 @@ test "http/bus-auth: every bus route and dashboard Bus view require a valid bear
             check_bus_auth("GET", "/v1/bus/asks?recipient=bob", "", tok.clone())?
             check_bus_auth("GET", "/v1/bus/consume?recipient=bob&limit=10", "", tok.clone())?
             check_bus_auth("POST", "/v1/bus/checkpoint", "{\"recipient\":\"bob\",\"sequence\":1}", tok.clone())?
+            check_bus_auth("POST", "/v1/bus/delivery-claim", "{\"message_id\":\"${p.message_id}\",\"recipient\":\"bob\",\"provider\":\"p\",\"route\":\"r\"}", tok.clone())?
             check_bus_auth("POST", "/v1/bus/disposition", "{\"message_id\":\"${p.message_id}\",\"recipient\":\"bob\",\"disposition\":\"CONSUMED\",\"reason_code\":\"ok\"}", tok.clone())?
             check_bus_auth("POST", "/v1/bus/replace", "{\"sender\":\"alice\",\"key\":\"auth0\",\"kind\":\"question\",\"summary\":\"auth seed rewritten\",\"evidence\":[]}", tok.clone())?
             check_bus_auth("GET", "/", "", tok)?
@@ -1256,6 +1259,43 @@ test "http/bus-disposition: recorded once, detail cleaned as the old bus does, u
 
 priv fn replace_body(summary: str, expected: str) -> str {
     "{\"sender\":\"agent-host\",\"idempotency_key\":\"task-done:t:2\",\"kind\":\"TASK_COMPLETED\",\"summary\":\"${summary}\",\"evidence\":[],\"expected_sha256\":\"${expected}\"}"
+}
+
+test "http/bus-delivery: claim and record answer as the old bus does" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let p = board.store_bus.post(board.model.PostInput { sender: "alice", key: "dv1", recipient: "bob", task_id: "", kind: "note", summary: "one", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let base = "\"message_id\":\"${p.message_id}\",\"recipient\":\"bob\""
+            let claim = "{${base},\"provider\":\"claude\",\"route\":\"crss\",\"assignment_epoch\":null,\"max_attempts\":null,\"block_resend\":false}"
+
+            let first = bus_call("POST", "/v1/bus/delivery-claim", claim.clone(), tok.clone())?
+            let token = sql.scalar<str>("SELECT claim_token FROM coordination_deliveries", [])?
+            assert first.status == 200 && first.body == "{\"claimed\":true,\"attempt\":1,\"claim_token\":\"${token}\"}"
+            assert sql.scalar<str>("SELECT claimed_until FROM coordination_deliveries", [])? == "2026-01-01T00:01:35+00:00"
+            let held = bus_call("POST", "/v1/bus/delivery-claim", claim.clone(), tok.clone())?
+            assert held.status == 200 && held.body == "{\"claimed\":false,\"attempt\":1,\"claim_token\":null}"
+            let resend = bus_call("POST", "/v1/bus/delivery-claim", "{${base},\"provider\":\"claude\",\"route\":\"crss\",\"block_resend\":true}", tok.clone())?
+            assert resend.body == "{\"claimed\":false,\"attempt\":1,\"claim_token\":null}"
+
+            let bad = bus_call("POST", "/v1/bus/delivery-claim", "{${base},\"provider\":\"claude\",\"route\":\"crss\",\"max_attempts\":0}", tok.clone())?
+            assert bad.status == 400 && bad.body.contains("max_attempts must be >= 1")
+            let none = bus_call("POST", "/v1/bus/delivery-claim", "{\"message_id\":\"nope\",\"recipient\":\"bob\",\"provider\":\"claude\",\"route\":\"crss\"}", tok.clone())?
+            assert none.status == 404
+
+            let wrong = bus_call("POST", "/v1/bus/delivery-record", "{${base},\"attempt\":1,\"claim_token\":\"x\",\"stage\":\"PASTED\",\"evidence\":{\"a\":1}}", tok.clone())?
+            assert wrong.status == 409 && wrong.body.contains("DELIVERY_TOKEN_MISMATCH")
+            let empty = bus_call("POST", "/v1/bus/delivery-record", "{${base},\"attempt\":1,\"claim_token\":\"${token}\",\"stage\":\"PASTED\",\"evidence\":{}}", tok.clone())?
+            assert empty.status == 400 && empty.body.contains("delivery evidence must be a non-empty dict")
+            let done = bus_call("POST", "/v1/bus/delivery-record", "{${base},\"attempt\":1,\"claim_token\":\"${token}\",\"stage\":\"ACKED\",\"evidence\":{\"a\":1}}", tok.clone())?
+            assert done.status == 200 && done.body == "{\"ok\":true}"
+            assert sql.scalar<str>("SELECT evidence_json FROM coordination_deliveries", [])? == "{\"a\":1}"
+            let after = bus_call("POST", "/v1/bus/delivery-claim", claim, tok.clone())?
+            assert after.body == "{\"claimed\":false,\"attempt\":1,\"claim_token\":null}"
+        }
+    }
 }
 
 test "http/bus-replace: rewrites a message in place with the digest the old bus computes" {

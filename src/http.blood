@@ -411,6 +411,40 @@ pub fn route_bus_replace(body: str, query: str, at: str) -> board.model.Response
     json_resp(200, "{\"message_id\":${board.model.json_escape(r.message_id)},\"sequence\":${r.sequence},\"recipient\":${board.model.json_escape(r.recipient)},\"message_sha256\":${board.model.json_escape(r.message_sha256)},\"replaced\":${r.replaced}}")
 }
 
+// A count that may be left out. Text that is no number is an error, not "left out".
+priv fn pick_count(query: str, body: str, key: str, message: str) -> Option<i64> fails { board.model.Error } {
+    let s = pick_raw(query, body, key, "", "")?.trim()
+    if s.is_empty() || s == "null" { return Option.None }
+    let parsed: Option<i64> = try { Option.Some(std.text.parse_i64(s)?) } catch { _ => Option.None }
+    if parsed is Option.None { fail board.model.Error.Invalid { code: "INVALID_INPUT", message: message.clone() } }
+    parsed
+}
+
+pub fn route_bus_delivery_claim(body: str, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let bad_epoch = "assignment_epoch must be a non-negative int"
+    let epoch = match pick_count(query, body, "assignment_epoch", bad_epoch)? {
+        Option.Some(v) => if v < 0 { return err_json(400, "INVALID_INPUT", bad_epoch) } else { v },
+        Option.None => -1,
+    }
+    let bad_max = "max_attempts must be >= 1"
+    let max = match pick_count(query, body, "max_attempts", bad_max)? {
+        Option.Some(v) => if v < 1 { return err_json(400, "INVALID_INPUT", bad_max) } else { v },
+        Option.None => 0,
+    }
+    let ttl = pick_count(query, body, "ttl_seconds", "ttl_seconds must be positive")? ?? 90
+    let c = board.store_bus.claim_delivery(pick_str(query, body, "message_id", "id")?, pick_str(query, body, "recipient", "")?, pick_str(query, body, "provider", "")?, pick_str(query, body, "route", "")?, ttl, pick_str(query, body, "assignment_id", "")?, epoch, max, pick_bool(query, body, "block_resend", "", false)?, at)?
+    let attempt = if c.attempt > 0 { "${c.attempt}" } else { "null" }
+    let token = if c.claimed { board.model.json_escape(c.claim_token) } else { "null" }
+    let reason = if c.reason.is_empty() { "" } else { ",\"reason\":${board.model.json_escape(c.reason)}" }
+    let stage = if c.stage.is_empty() { "" } else { ",\"stage\":${board.model.json_escape(c.stage)}" }
+    json_resp(200, "{\"claimed\":${c.claimed},\"attempt\":${attempt},\"claim_token\":${token}${reason}${stage}}")
+}
+
+pub fn route_bus_delivery_record(body: str, query: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    let _ = board.store_bus.record_delivery(pick_str(query, body, "message_id", "id")?, pick_str(query, body, "recipient", "")?, pick_count(query, body, "attempt", "attempt must be an int")? ?? 0, pick_str(query, body, "claim_token", "")?, pick_str(query, body, "stage", "")?, pick_raw(query, body, "evidence", "evidence_json", "{}")?, at)?
+    json_resp(200, "{\"ok\":true}")
+}
+
 pub fn route_bus_status(query: str, body: str, at: str) -> board.model.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
     let recipient = pick_str(query, body, "recipient", "")?
     let st = board.bus_wire.status_with_watch(recipient, at, "")?
@@ -485,6 +519,14 @@ pub fn bus_route_state(method: str, path: str, query: str, body: str, at: str, s
     if path == "/v1/bus/replace" {
         if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
         return Option.Some(route_bus_replace(body, query, at)?)
+    }
+    if path == "/v1/bus/delivery-claim" {
+        if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
+        return Option.Some(route_bus_delivery_claim(body, query, at)?)
+    }
+    if path == "/v1/bus/delivery-record" {
+        if method != "POST" { return Option.Some(err_json(405, "method_not_allowed", "POST required")) }
+        return Option.Some(route_bus_delivery_record(body, query, at)?)
     }
     Option.None
 }
@@ -783,10 +825,11 @@ priv fn srv_may_write(method: str, path: str) -> bool {
 }
 
 // What a finished write tells the waiting readers: a bus post's answer names its recipients, a channel
-// post is known by its path, an ack, a disposition or a replace adds nothing to read, and "*" is anything else.
+// post is known by its path, an ack, disposition, replace or delivery write adds nothing to read, and "*" is
+// anything else.
 priv fn srv_write_note(method: str, path: str, res: board.model.Response) -> str {
     if path == "/v1/bus/post" { return res.body.clone() }
-    if path == "/v1/bus/ack" || path == "/v1/bus/disposition" || path == "/v1/bus/replace" { return "ack" }
+    if path == "/v1/bus/ack" || path == "/v1/bus/disposition" || path == "/v1/bus/replace" || path.starts_with("/v1/bus/delivery-") { return "ack" }
     if method == "POST" && path.starts_with("/v1/channels/") && path.ends_with("/messages") { return path.clone() }
     "*"
 }
@@ -1497,7 +1540,7 @@ pub fn validate_idempotency(method: str, key: str) -> board.model.Verdict {
 }
 
 pub fn html_guide() -> str {
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Blood board guide</title></head><body><h1>Blood board</h1><p>Msgboard API at /v1, bus routes at /v1/bus/{post,read,ack,status,asks,consume,checkpoint,disposition,replace}.</p></body></html>"
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Blood board guide</title></head><body><h1>Blood board</h1><p>Msgboard API at /v1, bus routes at /v1/bus/{post,read,ack,status,asks,consume,checkpoint,disposition,replace,delivery-claim,delivery-record}.</p></body></html>"
 }
 
 pub fn manifest_webmanifest() -> str {
@@ -1646,6 +1689,10 @@ pub layer BoardHttpAppWith(move state: ServerState): http.App needs { std.sys.Fs
         b.add(http.Method.Post, "/v1/bus/disposition", 136u32)?
         b.add(http.Method.Get, "/v1/bus/replace", 137u32)?
         b.add(http.Method.Post, "/v1/bus/replace", 138u32)?
+        b.add(http.Method.Get, "/v1/bus/delivery-claim", 139u32)?
+        b.add(http.Method.Post, "/v1/bus/delivery-claim", 140u32)?
+        b.add(http.Method.Get, "/v1/bus/delivery-record", 141u32)?
+        b.add(http.Method.Post, "/v1/bus/delivery-record", 142u32)?
         let _ = methods
     }
 
@@ -1714,6 +1761,10 @@ pub layer BoardHttpApp: http.App needs { std.sys.Fs, std.sys.Clock, sql.Db, sql.
         b.add(http.Method.Post, "/v1/bus/disposition", 136u32)?
         b.add(http.Method.Get, "/v1/bus/replace", 137u32)?
         b.add(http.Method.Post, "/v1/bus/replace", 138u32)?
+        b.add(http.Method.Get, "/v1/bus/delivery-claim", 139u32)?
+        b.add(http.Method.Post, "/v1/bus/delivery-claim", 140u32)?
+        b.add(http.Method.Get, "/v1/bus/delivery-record", 141u32)?
+        b.add(http.Method.Post, "/v1/bus/delivery-record", 142u32)?
         let _ = methods
     }
     fn handle(mut req: http.Request) -> http.Response {

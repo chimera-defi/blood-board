@@ -1162,72 +1162,111 @@ priv fn nonempty_object_json(text: str) -> bool {
     }
 }
 
-priv fn merge_object_json(old_text: str, new_text: str) -> str {
-    let old = old_text.trim()
-    let add = new_text.trim()
-    if old.is_empty() || old == "{}" { return add.clone() }
-    if old.len() >= 1 && add.len() >= 1 && old.byte(old.len() - 1) == 125u8 && add.byte(0) == 123u8 {
-        let out = old[0..old.len() - 1].clone()
-        out.push(",")
-        out.push(add[1..add.len()])
-        return out
-    }
-    add.clone()
+priv struct JsonField {
+    pub name: str,
+    pub raw: str,
 }
 
-pub fn claim_delivery(message_id: str, recipient: str, provider: str, route: str, ttl_seconds: i64, now: str) -> board.model.Delivery needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    if provider.trim().is_empty() || route.trim().is_empty() || ttl_seconds <= 0 { fail invalid_input("provider, route and positive ttl required") }
-    sql.tx_write(|mut tx: sql.Tx| -> board.model.Delivery {
-        let terminal = tx.scalar_opt<i64>(sql"SELECT 1 FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND stage IN ('ACKED','FAILED_FINAL') LIMIT 1")?
-        if terminal is Option.Some(_) { fail board.model.Error.Conflict { code: "DELIVERY_TERMINAL" } }
-        let live = tx.query_opt<DeliveryRow>(sql"SELECT message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient ORDER BY attempt DESC LIMIT 1")?
-        match live {
-            Option.Some(d) => {
-                if d.stage == "UNKNOWN" {
-                    fail board.model.Error.Conflict { code: "DELIVERY_UNKNOWN" }
-                }
-                if d.stage != "FAILED_RETRYABLE" && d.claimed_until > now {
-                    fail board.model.Error.Conflict { code: "DELIVERY_CLAIMED" }
-                }
-                let attempt = d.attempt + 1
-                let token_src = "${message_id}:${recipient}:${attempt}:${now}"
-                let token = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token_src).view_of()))
-                let until = tx.scalar<str>(sql"SELECT replace(datetime($now, '+' || $ttl_seconds || ' seconds'), ' ', 'T') || 'Z'")?
-                let _ = tx.exec(sql"INSERT INTO coordination_deliveries(message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at) VALUES($message_id, $recipient, $attempt, $provider, $route, 'CLAIMED', $token, $until, '{}', '', 0, $now)")?
-                board.model.Delivery { message_id: message_id.clone(), recipient: recipient.clone(), attempt: attempt, provider: provider.clone(), route: route.clone(), stage: "CLAIMED", claim_token: token, claimed_until: until, evidence_json: "{}", assignment_id: "", assignment_epoch: 0, created_at: now.clone() }
-            },
+// A JSON object's fields in order; text that is no object has none.
+priv fn object_fields(text: str) -> Vec<JsonField> {
+    let out: Vec<JsonField> = []
+    try {
+        let bytes = std.bytes.of_str(text)
+        let c = std.json.Cursor.new(bytes.view_of())
+        while true {
+            match c.next_field()? {
+                Option.Some(f) => out.push(JsonField { name: f.key_str()?, raw: std.bytes.to_str(f.value.raw()?) ?? "null" }),
+                Option.None => break,
+            }
+        }
+        out
+    } catch {
+        _ => [],
+    }
+}
+
+// The new keys replace the old ones, as a dict update does.
+priv fn merge_object_json(old_text: str, new_text: str) -> str {
+    let add = object_fields(new_text)
+    let parts: Vec<str> = []
+    for kept in object_fields(old_text) {
+        let replaced = false
+        for f in add { if f.name == kept.name { replaced = true } }
+        if !replaced { parts.push("${board.model.json_escape(kept.name)}:${kept.raw}") }
+    }
+    for f in add { parts.push("${board.model.json_escape(f.name)}:${f.raw}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+// Delivery claims and records, with the old bus's answers: a refused claim is an answer, not an error.
+priv fn no_claim(attempt: i64, reason: str, stage: str) -> board.model.Claim {
+    board.model.Claim { claimed: false, attempt: attempt, claim_token: "", reason: reason.clone(), stage: stage.clone() }
+}
+
+// An assignment_epoch below 0 and a max_attempts of 0 mean "not given".
+pub fn claim_delivery(message_id: str, recipient: str, provider: str, route: str, ttl_seconds: i64, assignment_id: str, assignment_epoch: i64, max_attempts: i64, block_resend: bool, now: str) -> board.model.Claim needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    if ttl_seconds <= 0 { fail invalid_input("ttl_seconds must be positive") }
+    if assignment_epoch >= 0 && assignment_id.trim().is_empty() { fail invalid_input("assignment_id is required when assignment_epoch is given") }
+    if provider.trim().is_empty() || route.trim().is_empty() { fail invalid_input("provider and route are required") }
+    let epoch = if assignment_epoch < 0 { 0 } else { assignment_epoch }
+    sql.tx_write(|mut tx: sql.Tx| -> board.model.Claim {
+        let last = tx.query_opt<DeliveryRow>(sql"SELECT message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient ORDER BY attempt DESC LIMIT 1")?
+        let attempt = match last {
             Option.None => {
-                let m = tx.scalar_opt<i64>(sql"SELECT sequence FROM coordination_messages WHERE message_id = $message_id AND recipient = $recipient")?
+                let m = tx.scalar_opt<i64>(sql"SELECT sequence FROM coordination_messages WHERE message_id = $message_id")?
                 if m is Option.None { fail board.model.Error.NotFound }
-                let token_src = "${message_id}:${recipient}:1:${now}"
-                let token = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token_src).view_of()))
-                let until = tx.scalar<str>(sql"SELECT replace(datetime($now, '+' || $ttl_seconds || ' seconds'), ' ', 'T') || 'Z'")?
-                let _ = tx.exec(sql"INSERT INTO coordination_deliveries(message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at) VALUES($message_id, $recipient, 1, $provider, $route, 'CLAIMED', $token, $until, '{}', '', 0, $now)")?
-                board.model.Delivery { message_id: message_id.clone(), recipient: recipient.clone(), attempt: 1, provider: provider.clone(), route: route.clone(), stage: "CLAIMED", claim_token: token, claimed_until: until, evidence_json: "{}", assignment_id: "", assignment_epoch: 0, created_at: now.clone() }
+                1
+            },
+            Option.Some(d) => {
+                if block_resend {
+                    let sent = tx.scalar_opt<str>(sql"SELECT stage FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND stage IN ('BRIDGE_RECEIVED','NATIVE_SENT','PASTED','QUEUED','ACCEPTED','TURN_STARTED','ACKED') ORDER BY attempt LIMIT 1")?
+                    if sent is Option.Some(stage) { return no_claim(d.attempt, "already_delivered", stage) }
+                    let unknown = tx.scalar_opt<i64>(sql"SELECT 1 FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND stage = 'UNKNOWN' LIMIT 1")?
+                    if unknown is Option.Some(_) { return no_claim(d.attempt, "resend_blocked", "UNKNOWN") }
+                    let stale = tx.scalar_opt<i64>(sql"SELECT 1 FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND stage = 'CLAIMED' AND COALESCE(julianday(claimed_until) > julianday($now), 0) = 0 LIMIT 1")?
+                    if stale is Option.Some(_) { return no_claim(d.attempt, "resend_blocked", "CLAIMED") }
+                }
+                if max_attempts > 0 && d.stage == "FAILED_RETRYABLE" {
+                    let used = tx.scalar<i64>(sql"SELECT COUNT(*) FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient")?
+                    if used >= max_attempts { return no_claim(d.attempt, "max_attempts_reached", "FAILED_RETRYABLE") }
+                }
+                let terminal = tx.scalar_opt<i64>(sql"SELECT 1 FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND stage IN ('ACKED','FAILED_FINAL') LIMIT 1")?
+                if terminal is Option.Some(_) { return no_claim(d.attempt, "", "") }
+                if d.stage != "FAILED_RETRYABLE" {
+                    let held = tx.scalar_opt<i64>(sql"SELECT 1 FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND attempt = ${d.attempt} AND julianday(claimed_until) > julianday($now)")?
+                    if held is Option.Some(_) { return no_claim(d.attempt, "", "") }
+                }
+                d.attempt + 1
             },
         }
+        let token = tx.scalar<str>(sql"SELECT lower(hex(randomblob(16)))")?
+        let until = tx.scalar<str>(sql"SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00', $now, '+' || $ttl_seconds || ' seconds')")?
+        let _ = tx.exec(sql"INSERT INTO coordination_deliveries(message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at) VALUES($message_id, $recipient, $attempt, $provider, $route, 'CLAIMED', $token, $until, '{}', $assignment_id, $epoch, $now)")?
+        board.model.Claim { claimed: true, attempt: attempt, claim_token: token, reason: "", stage: "" }
     })?
 }
 
 pub fn record_delivery(message_id: str, recipient: str, attempt: i64, claim_token: str, stage: str, evidence_json: str, now: str) -> board.model.Delivery needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
-    let allowed = stage == "BRIDGE_RECEIVED" || stage == "NATIVE_SENT" || stage == "PASTED" || stage == "QUEUED" || stage == "ACCEPTED" || stage == "TURN_STARTED" || stage == "ACKED" || stage == "UNKNOWN" || stage == "FAILED_RETRYABLE" || stage == "FAILED_FINAL"
-    if !allowed || claim_token.is_empty() || !nonempty_object_json(evidence_json) { fail invalid_input("invalid delivery stage, token or evidence") }
+    let allowed = stage == "CLAIMED" || stage == "BRIDGE_RECEIVED" || stage == "NATIVE_SENT" || stage == "PASTED" || stage == "QUEUED" || stage == "ACCEPTED" || stage == "TURN_STARTED" || stage == "ACKED" || stage == "UNKNOWN" || stage == "FAILED_RETRYABLE" || stage == "FAILED_FINAL"
+    if claim_token.is_empty() { fail invalid_input("claim_token is required") }
+    if !allowed { fail invalid_input("invalid delivery stage") }
+    if !nonempty_object_json(evidence_json) { fail invalid_input("delivery evidence must be a non-empty dict") }
     sql.tx_write(|mut tx: sql.Tx| -> board.model.Delivery {
         let row = tx.query_opt<DeliveryRow>(sql"SELECT message_id, recipient, attempt, provider, route, stage, claim_token, claimed_until, evidence_json, assignment_id, assignment_epoch, created_at FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND attempt = $attempt LIMIT 1")?
         let d = match row {
             Option.Some(x) => x,
             Option.None => fail board.model.Error.NotFound,
         }
-        if d.claim_token != claim_token { fail board.model.Error.Forbidden }
+        if d.claim_token != claim_token { fail board.model.Error.Conflict { code: "DELIVERY_TOKEN_MISMATCH" } }
         if d.stage == "ACKED" || d.stage == "FAILED_FINAL" { fail board.model.Error.Conflict { code: "DELIVERY_TERMINAL" } }
         if stage == "ACKED" || stage == "FAILED_FINAL" {
             let other = if stage == "ACKED" { "FAILED_FINAL" } else { "ACKED" }
             let conflict = tx.scalar_opt<i64>(sql"SELECT 1 FROM coordination_deliveries WHERE message_id = $message_id AND recipient = $recipient AND attempt != $attempt AND stage = $other LIMIT 1")?
             if conflict is Option.Some(_) { fail board.model.Error.Conflict { code: "DELIVERY_FINAL_CONFLICT" } }
         }
-        let merged_evidence = merge_object_json(d.evidence_json, evidence_json)
-        let _ = tx.exec(sql"UPDATE coordination_deliveries SET stage = $stage, evidence_json = $merged_evidence WHERE message_id = $message_id AND recipient = $recipient AND attempt = $attempt")?
-        board.model.Delivery { message_id: d.message_id.clone(), recipient: d.recipient.clone(), attempt: d.attempt, provider: d.provider.clone(), route: d.route.clone(), stage: stage.clone(), claim_token: d.claim_token.clone(), claimed_until: d.claimed_until.clone(), evidence_json: merged_evidence.clone(), assignment_id: d.assignment_id.clone(), assignment_epoch: d.assignment_epoch, created_at: d.created_at.clone() }
+        let merged = merge_object_json(d.evidence_json, evidence_json)
+        let _ = tx.exec(sql"UPDATE coordination_deliveries SET stage = $stage, evidence_json = $merged WHERE message_id = $message_id AND recipient = $recipient AND attempt = $attempt")?
+        board.model.Delivery { message_id: d.message_id.clone(), recipient: d.recipient.clone(), attempt: d.attempt, provider: d.provider.clone(), route: d.route.clone(), stage: stage.clone(), claim_token: d.claim_token.clone(), claimed_until: d.claimed_until.clone(), evidence_json: merged, assignment_id: d.assignment_id.clone(), assignment_epoch: d.assignment_epoch, created_at: d.created_at.clone() }
     })?
 }
 
