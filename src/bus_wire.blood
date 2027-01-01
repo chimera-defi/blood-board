@@ -294,7 +294,7 @@ priv fn evidence_task_result(raw: str) -> TaskResultValue {
     empty
 }
 
-priv fn truncate_chars(text: str, max: u64) -> str {
+pub fn truncate_chars(text: str, max: u64) -> str {
     if std.text.char_count(text) <= max { return text.clone() }
     let out = ""
     let n: u64 = 0

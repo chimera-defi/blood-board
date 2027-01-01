@@ -355,6 +355,13 @@ test "http/real-server: binds 127.0.0.1 and serves every bus route then stops" {
                     let ack_body = "{\"message_id\":\"${mid}\",\"recipient\":\"bob\",\"note\":\"done\"}"
                     let r3 = raw_ask(port, "POST", "/v1/bus/ack", ack_body, tok.clone())?
                     assert r3.contains("200") && r3.contains("\"acknowledged\":true")
+                    let disp_body = "{\"message_id\":\"${mid}\",\"recipient\":\"bob\",\"disposition\":\"CONSUMED\",\"reason_code\":\"ok\"}"
+                    let rd = raw_ask(port, "POST", "/v1/bus/disposition", disp_body, tok.clone())?
+                    assert rd.contains("200") && rd.contains("\"duplicate\":false")
+                    let rd_get = raw_ask(port, "GET", "/v1/bus/disposition", "", tok.clone())?
+                    assert rd_get.contains("405")
+                    let rr = raw_ask(port, "POST", "/v1/bus/replace", "{\"sender\":\"alice\",\"key\":\"nope\",\"kind\":\"note\",\"summary\":\"x\",\"evidence\":[]}", tok.clone())?
+                    assert rr.contains("404")
                     let r4 = raw_ask(port, "GET", "/v1/bus/status?recipient=bob", "", tok.clone())?
                     assert r4.contains("200") && r4.contains("AGENT_COORDINATION_STATUS_V1")
                     let r5 = raw_ask(port, "GET", "/v1/bus/asks?recipient=bob&include_resolved=true", "", tok.clone())?
@@ -403,6 +410,8 @@ test "http/bus-auth: every bus route and dashboard Bus view require a valid bear
             check_bus_auth("GET", "/v1/bus/asks?recipient=bob", "", tok.clone())?
             check_bus_auth("GET", "/v1/bus/consume?recipient=bob&limit=10", "", tok.clone())?
             check_bus_auth("POST", "/v1/bus/checkpoint", "{\"recipient\":\"bob\",\"sequence\":1}", tok.clone())?
+            check_bus_auth("POST", "/v1/bus/disposition", "{\"message_id\":\"${p.message_id}\",\"recipient\":\"bob\",\"disposition\":\"CONSUMED\",\"reason_code\":\"ok\"}", tok.clone())?
+            check_bus_auth("POST", "/v1/bus/replace", "{\"sender\":\"alice\",\"key\":\"auth0\",\"kind\":\"question\",\"summary\":\"auth seed rewritten\",\"evidence\":[]}", tok.clone())?
             check_bus_auth("GET", "/", "", tok)?
         }
     }
@@ -1207,4 +1216,89 @@ test "http/shares_commit: spec" {
     assert !board.http.shares_commit("POST", "/v1/channels")
     assert !board.http.shares_commit("POST", "/v1/bus/posts")
     assert !board.http.shares_commit("POST", "/v1/channels/messages")
+}
+
+priv fn bus_call(method: str, path: str, body: str, tok: str) -> board.model.Response needs { std.sys.Clock, std.sys.Fs, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, board.model.Error } {
+    board.http.handle(board.model.Request { method: method.clone(), path: path.clone(), query: "".clone(), headers_json: "{\"Authorization\":\"Bearer ${tok}\"}", body: body.clone(), token: "".clone() }, "", "2026-01-01T00:00:05Z")?
+}
+
+priv fn disposition_body(message_id: str, disposition: str, detail: str) -> str {
+    "{\"message_id\":\"${message_id}\",\"recipient\":\"bob\",\"disposition\":\"${disposition}\",\"reason_code\":\"why\",\"detail\":\"${detail}\",\"job_id\":\"job-1\"}"
+}
+
+test "http/bus-disposition: recorded once, detail cleaned as the old bus does, unknown values refused" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let p = board.store_bus.post(board.model.PostInput { sender: "alice", key: "d1", recipient: "bob", task_id: "", kind: "note", summary: "one", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let q = board.store_bus.post(board.model.PostInput { sender: "alice", key: "d2", recipient: "bob", task_id: "", kind: "note", summary: "two", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:01Z" })?
+
+            let first = bus_call("POST", "/v1/bus/disposition", disposition_body(p.message_id, "ROUTED", "a\\nb"), tok.clone())?
+            assert first.status == 200
+            assert first.body == "{\"message_id\":\"${p.message_id}\",\"recipient\":\"bob\",\"disposition\":\"ROUTED\",\"reason_code\":\"why\",\"job_id\":\"job-1\",\"duplicate\":false}"
+            assert sql.scalar<str>("SELECT detail FROM coordination_dispositions WHERE message_id = ?", [sql.text(p.message_id)])? == "a b"
+            let again = bus_call("POST", "/v1/bus/disposition", disposition_body(p.message_id, "IGNORED", "later"), tok.clone())?
+            assert again.status == 200 && again.body.contains("\"disposition\":\"ROUTED\"") && again.body.contains("\"duplicate\":true")
+
+            let long = bus_call("POST", "/v1/bus/disposition", disposition_body(q.message_id, "CONSUMED", std.text.repeat("é", 500)), tok.clone())?
+            assert long.status == 200
+            assert sql.scalar<str>("SELECT detail FROM coordination_dispositions WHERE message_id = ?", [sql.text(q.message_id)])? == std.text.repeat("é", 400)
+
+            let unknown = bus_call("POST", "/v1/bus/disposition", disposition_body(p.message_id, "DONE", ""), tok.clone())?
+            assert unknown.status == 400 && unknown.body.contains("INVALID_INPUT")
+            let missing = bus_call("POST", "/v1/bus/disposition", disposition_body("msg-none", "CONSUMED", ""), tok)?
+            assert missing.status == 404
+        }
+    }
+}
+
+priv fn replace_body(summary: str, expected: str) -> str {
+    "{\"sender\":\"agent-host\",\"idempotency_key\":\"task-done:t:2\",\"kind\":\"TASK_COMPLETED\",\"summary\":\"${summary}\",\"evidence\":[],\"expected_sha256\":\"${expected}\"}"
+}
+
+test "http/bus-replace: rewrites a message in place with the digest the old bus computes" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            board.schema.ensure_schema()?
+            let a = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(a.id, "2026-01-01T00:00:00Z")?
+            let p = board.store_bus.post(board.model.PostInput { sender: "agent-host", key: "task-done:t:2", recipient: "bob", task_id: "t", kind: "TASK_FAILED", summary: "provisional", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:00Z" })?
+            let _ = board.store_bus.ack(p.message_id, "bob", "seen", "2026-01-01T00:00:01Z")?
+            let old_sha = sql.scalar<str>("SELECT message_sha256 FROM coordination_messages WHERE sequence = 1", [])?
+
+            // The body and digest come from Python's json.dumps and the old bus's canonical_json.
+            let python_body = r#"{"sender": "agent-host", "idempotency_key": "task-done:t:2", "kind": "TASK_FAILED", "summary": "Task t FAILED. caf\u00e9 \ud83d\ude00 \u2028 \u007f ~ \"q\" back\\ slash\nsecond\tline </x>", "evidence": [{"type": "task_result", "value": {"turn": 2, "task_id": "t", "exit_code": 1, "session_id": null, "ok": false, "note": "\u00e9\u00e0 \ud83d\ude80", "Z": 1, "a": 2}}]}"#
+            let done = bus_call("POST", "/v1/bus/replace", python_body.clone(), tok.clone())?
+            assert done.status == 200
+            assert done.body == "{\"message_id\":\"${p.message_id}\",\"sequence\":1,\"recipient\":\"bob\",\"message_sha256\":\"03fa0ae8c6b5d206d99b994c9108fef67a7eb5d3db604f2808207a5adc660596\",\"replaced\":true}"
+            assert sql.scalar<i64>("SELECT count(*) FROM coordination_messages", [])? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM coordination_acks WHERE message_id = ?", [sql.text(p.message_id)])? == 1
+            assert sql.scalar<i64>("SELECT count(*) FROM bus_messages_fts WHERE bus_messages_fts MATCH 'slash'", [])? == 1
+            let created = sql.scalar<str>("SELECT created_at FROM coordination_messages WHERE sequence = 1", [])?
+            assert created == "2026-01-01T00:00:00Z"
+
+            // A retry after a lost answer still names the digest from before the write.
+            let rest = python_body[1..python_body.len()].clone()
+            let retry = bus_call("POST", "/v1/bus/replace", "{\"expected_sha256\":\"${old_sha}\",${rest}", tok.clone())?
+            assert retry.status == 200 && retry.body.contains("\"replaced\":false")
+
+            let stale = bus_call("POST", "/v1/bus/replace", replace_body("other", old_sha), tok.clone())?
+            assert stale.status == 409 && stale.body.contains("MESSAGE_CHANGED")
+            let fresh = bus_call("POST", "/v1/bus/replace", replace_body("other", "03fa0ae8c6b5d206d99b994c9108fef67a7eb5d3db604f2808207a5adc660596"), tok.clone())?
+            assert fresh.status == 200 && fresh.body.contains("\"replaced\":true")
+
+            // Posting what the row now says is a duplicate, not a conflict.
+            let re = board.store_bus.post(board.model.PostInput { sender: "agent-host", key: "task-done:t:2", recipient: "bob", task_id: "t", kind: "TASK_COMPLETED", summary: "other", evidence_json: "[]", wake_hint: false, at: "2026-01-01T00:00:09Z" })?
+            assert re.duplicate
+
+            let long = bus_call("POST", "/v1/bus/replace", replace_body(std.text.repeat("s", 4001), ""), tok.clone())?
+            assert long.status == 400
+            let decision = bus_call("POST", "/v1/bus/replace", "{\"sender\":\"agent-host\",\"key\":\"task-done:t:2\",\"kind\":\"decision\",\"summary\":\"yes\",\"evidence\":[]}", tok.clone())?
+            assert decision.status == 400
+            let missing = bus_call("POST", "/v1/bus/replace", "{\"sender\":\"agent-host\",\"key\":\"none\",\"kind\":\"note\",\"summary\":\"x\",\"evidence\":[]}", tok)?
+            assert missing.status == 404
+        }
+    }
 }

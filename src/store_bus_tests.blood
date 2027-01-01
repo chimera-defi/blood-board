@@ -492,12 +492,12 @@ test "bus/T10-disposition: insert once unchanged and backlog categories" {
             let q1 = board.store_bus.post(post_input("alice", "q1", "bob", "question", "ask", "2026-01-01T00:00:02Z"))?
             let d1 = board.store_bus.record_disposition(j1.message_id, "bob", "CONSUMED", "ok", "line1\nline2", "job-9", "2026-01-01T00:00:03Z")?
             assert d1.disposition == "CONSUMED"
-            assert d1.detail == "line1line2"
+            assert d1.detail == "line1 line2"
             assert d1.job_id == "job-9"
             let d2 = board.store_bus.record_disposition(j1.message_id, "bob", "IGNORED", "other", "changed", "job-x", "2026-01-01T00:00:04Z")?
             assert d2.disposition == "CONSUMED"
             assert d2.reason_code == "ok"
-            assert d2.detail == "line1line2"
+            assert d2.detail == "line1 line2"
             assert d2.job_id == "job-9"
             assert d2.created_at == d1.created_at
             assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_dispositions WHERE message_id = ? AND recipient = 'bob'", [sql.text(j1.message_id)])? == 1
@@ -505,11 +505,7 @@ test "bus/T10-disposition: insert once unchanged and backlog categories" {
             assert invalid_disp
             let blank_reason = try { let _ = board.store_bus.record_disposition(n1.message_id, "bob", "IGNORED", "  ", "", "", "2026-01-01T00:00:05Z")?; false } catch { _ => true }
             assert blank_reason
-            let long_detail = try { let _ = board.store_bus.record_disposition(n1.message_id, "bob", "IGNORED", "ok", std.text.repeat("x", 401), "", "2026-01-01T00:00:05Z")?; false } catch { _ => true }
-            assert long_detail
-            let four_hundred = std.text.repeat("x", 400)
-            four_hundred.push("\n")
-            let n1d = board.store_bus.record_disposition(n1.message_id, "bob", "IGNORED", "no", four_hundred, "", "2026-01-01T00:00:06Z")?
+            let n1d = board.store_bus.record_disposition(n1.message_id, "bob", "IGNORED", "no", std.text.repeat("x", 401), "", "2026-01-01T00:00:06Z")?
             assert n1d.detail.len() == 400
             let page = board.store_bus.read(board.model.ReadQuery { recipient: "bob", after_sequence: 0, limit: 10, include_acknowledged: true, order: board.model.Order.Asc, message_id: "", sequence: 0 })?
             assert page.messages[0].backlog_category == "admitted_requests"
