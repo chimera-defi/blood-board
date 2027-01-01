@@ -442,6 +442,44 @@ test "msg/load-shed: 1000 queued requests are shed with 503 overloaded and Retry
                 i += 1
             }
             assert board.http.state_enter_queue(st)
+            let st2 = board.http.server_state_new()
+            assert board.http.MAX_READERS == 2u64
+            assert board.http.MAX_QUEUE_WAIT_NS == 15000000000u64
+            assert board.http.MAX_QUERY_NS == 10000000000u64
+            assert board.http.state_enter_reader(st2, 0u64)
+            assert board.http.state_enter_reader(st2, 0u64)
+            assert !board.http.state_enter_reader(st2, 0u64)
+            let greq = board.model.Request { method: "GET".clone(), path: "/v1/bus/read".clone(), query: "recipient=bob&after=0&limit=10".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }
+            let shed_r = board.http.handle_with_state_limits(greq, "", "2026-01-01T00:00:00Z", st2, 0u64, board.http.MAX_QUERY_NS)?
+            assert shed_r.status == 503 && shed_r.body.contains("too_slow") && shed_r.headers_json.contains("Retry-After")
+            board.http.state_leave_reader(st2)
+            board.http.state_leave_reader(st2)
+            let st3 = board.http.server_state_new()
+            assert board.http.state_acquire_writer(st3, 0u64)
+            assert !board.http.state_acquire_writer(st3, 0u64)
+            let wreq = post_req("{\"sender\":\"alice\",\"key\":\"ls2\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"wait\",\"evidence\":[]}", "")
+            let shed_w = board.http.handle_with_state_limits(wreq, "", "2026-01-01T00:00:00Z", st3, 0u64, board.http.MAX_QUERY_NS)?
+            assert shed_w.status == 503 && shed_w.body.contains("too_slow") && shed_w.headers_json.contains("Retry-After")
+            board.http.state_release_writer(st3)
+            assert board.http.state_acquire_writer(st3, 0u64)
+            board.http.state_release_writer(st3)
+            let hreq = board.model.Request { method: "GET".clone(), path: "/v1/health".clone(), query: "".clone(), headers_json: "{}".clone(), body: "".clone(), token: "".clone() }
+            let budget = board.http.handle_with_state_limits(hreq, "", "2026-01-01T00:00:00Z", st3, board.http.MAX_QUEUE_WAIT_NS, 0u64)?
+            assert budget.status == 503 && budget.body.contains("too_slow")
+            let wbody = "{\"sender\":\"alice\",\"key\":\"ls3\",\"recipient\":\"bob\",\"kind\":\"note\",\"summary\":\"committed\",\"evidence\":[]}"
+            let admin = board.store_board.create_principal("admin", "user", "admin", "", "2026-01-01T00:00:00Z")?
+            let tok = board.store_board.create_token(admin.id, "2026-01-01T00:00:00Z")?
+            let held = board.http.handle_with_state_limits(board.model.Request { path: "/v1/bus/read".clone(), query: "recipient=bob&after=0&wait=1".clone(), headers_json: "{\"Authorization\":\"Bearer ${tok}\"}".clone(), ..hreq }, "", "2026-01-01T00:00:01Z", st3, board.http.MAX_QUEUE_WAIT_NS, 0u64)?
+            assert held.status == 200
+            let in_body = board.http.handle_with_state_limits(board.model.Request { method: "POST".clone(), path: "/v1/bus/read".clone(), headers_json: "{\"Authorization\":\"Bearer ${tok}\"}".clone(), body: "{\"recipient\":\"bob\",\"wait\":1}".clone(), query: "".clone(), token: "".clone() }, "", "2026-01-01T00:00:01Z", st3, board.http.MAX_QUEUE_WAIT_NS, 0u64)?
+            assert in_body.status == 200
+            let committed = board.http.handle_with_state_limits(post_req(wbody, tok), "", "2026-01-01T00:00:01Z", st3, board.http.MAX_QUEUE_WAIT_NS, 0u64)?
+            assert committed.status == 201
+            let sbody = "{\"recipient\":\"bob\"}"
+            let sreq = board.model.Request { method: "POST".clone(), path: "/v1/bus/status".clone(), query: "".clone(), headers_json: "{\"Authorization\":\"Bearer ${tok}\"}".clone(), body: sbody.clone(), token: "".clone() }
+            let slow_status = board.http.handle_with_state_limits(sreq, "", "2026-01-01T00:00:02Z", st3, board.http.MAX_QUEUE_WAIT_NS, 0u64)?
+            assert slow_status.status == 503 && slow_status.body.contains("too_slow")
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM coordination_messages WHERE idempotency_key = 'ls3'", [])? == 1
         }
     }
 }
